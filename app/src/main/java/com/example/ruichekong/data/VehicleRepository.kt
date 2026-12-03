@@ -19,6 +19,7 @@ import com.chery.sdk.CommandUncertainException
 import com.chery.sdk.ControlAction
 import com.chery.sdk.ControlEventType
 import com.chery.sdk.DeviceBindRequiredException
+import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.RateLimitException
 import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
@@ -155,7 +156,13 @@ class VehicleRepository(
             preloadVehicleArtwork(upgraded, snap.settings)
             snap.vehicleState?.let { st ->
                 val nextPt = detectPowertrain(st, snap.permissions, upgraded)
-                val nextCaps = resolveVehicleControlCapabilities(st, snap.permissions, nextPt, isDemoMode = false)
+                val nextCaps = resolveVehicleControlCapabilities(
+                    state = st,
+                    permissions = snap.permissions,
+                    powertrain = nextPt,
+                    isDemoMode = false,
+                    vehiclePlatform = upgraded.platform,
+                )
                 _uiState.update { cur ->
                     if (cur.selectedVehicle?.vinKey == upgraded.vinKey) {
                         cur.copy(powertrain = nextPt, controlCapabilities = nextCaps)
@@ -184,12 +191,14 @@ class VehicleRepository(
                     permissions = zyPerms,
                     isDemoMode = false,
                     seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                    vehiclePlatform = vehicle.platform,
                 ),
                 controlCapabilities = resolveVehicleControlCapabilities(
                     state = st,
                     permissions = zyPerms,
                     powertrain = nextPt,
                     isDemoMode = false,
+                    vehiclePlatform = vehicle.platform,
                 ),
             )
         }
@@ -266,6 +275,90 @@ class VehicleRepository(
         }
     }
 
+    private suspend fun applyLegacyV2Permissions(vehicle: VehicleInfo, nodes: List<PermissionNode>) {
+        if (nodes.isEmpty()) return
+        var applied = false
+        _uiState.update { cur ->
+            if (cur.isDemoMode || cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
+            applied = true
+            val st = cur.vehicleState
+            val nextPt = st?.let { detectPowertrain(it, nodes, cur.selectedVehicle) } ?: cur.powertrain
+            cur.copy(
+                permissions = nodes,
+                powertrain = nextPt,
+                cabinCapabilities = resolveCabinCapabilities(
+                    state = st,
+                    permissions = nodes,
+                    isDemoMode = false,
+                    seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                    vehiclePlatform = vehicle.platform,
+                ),
+                controlCapabilities = resolveVehicleControlCapabilities(
+                    state = st,
+                    permissions = nodes,
+                    powertrain = nextPt,
+                    isDemoMode = false,
+                    vehiclePlatform = vehicle.platform,
+                ),
+            )
+        }
+        if (applied) {
+            preferencesStore.saveLastPermissions(nodes)
+            val snap = _uiState.value
+            snap.vehicleState?.let { st ->
+                preferencesStore.saveLastVehicleState(
+                    snap.selectedVehicle,
+                    st,
+                    snap.settings,
+                    isDemo = false,
+                    permissions = nodes,
+                )
+                scheduleWidgetRefresh()
+            }
+        }
+    }
+
+    /**
+     * 第 2 代雄狮（platform=1）只读采集一次 `/cheryAppData/baseData/vehicle/permissionList` 原始结构：
+     * 兼容外层列表包装键以补足 SDK 权限树为空的问题，并写入脱敏诊断日志，绝不下发任何控车指令。
+     */
+    private fun probeLegacyV2PermissionsAsync(vehicle: VehicleInfo) {
+        if (!cherySdk.session.hasNtspSdk || vehicle.platform != PlatformKind.LEGACY_TSP_V2 || vehicle.vin.isBlank()) return
+        if (!probedLegacyV2PermsVinKeys.add(vehicle.vinKey)) return
+        appScope.launch {
+            val extra = buildMap<String, Any?> {
+                put("appRoleTypeList", listOf(1))
+                if (vehicle.vehicleTypeId.isNotBlank()) {
+                    put("vehicleTypeId", vehicle.vehicleTypeId)
+                }
+            }
+            runCatching {
+                cherySdk.callLegacyV2Data(
+                    "/cheryAppData/baseData/vehicle/permissionList",
+                    vehicle.vin,
+                    extra,
+                ).first
+            }.onSuccess { payload ->
+                val nodes = parseLegacyV2Permissions(payload)
+                diagnosticLogger.info(
+                    "LEGACY_V2_PERMS",
+                    "vin=${vehicle.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
+                )
+                diagnosticLogger.info(
+                    "LEGACY_V2_PERMS_NODES",
+                    "vin=${vehicle.vinMasked} count=${nodes.size} nodes=[${nodes.take(40).joinToString(",") { "${it.code}:${it.text}" }}]",
+                )
+                applyLegacyV2Permissions(vehicle, nodes)
+            }.onFailure { err ->
+                probedLegacyV2PermsVinKeys.remove(vehicle.vinKey)
+                diagnosticLogger.warn(
+                    "LEGACY_V2_PERMS",
+                    "vin=${vehicle.vinMasked} failed=${RuiLogSanitizer.describeThrowable(err)}",
+                )
+            }
+        }
+    }
+
     private fun scheduleWidgetRefresh() {
         widgetUpdateJob?.cancel()
         widgetUpdateJob = appScope.launch {
@@ -289,28 +382,49 @@ class VehicleRepository(
     }
 
     /**
-     * 登录后按需读取一次奇瑞 BFF detail-simple，补全列表接口仅返回内部代号（如 T18 / T18FL3）时的完整官方车系名，
-     * 确保首页车名、实车模型图与桌面小组件全链路精准匹配（如瑞虎 8 PRO）。
+     * 登录后按需读取一次奇瑞 BFF detail-simple（若全空则只读回退 SDK 1.4.0 getTspVehicleInfo），
+     * 补全列表接口仅返回内部代号（如 T18 / T18FL3 / T28PHEV）时的完整官方车系名，
+     * 确保首页车名、实车模型图与桌面小组件全链路精准匹配。
      */
     private fun enrichVehicleModelFromDetailAsync(vehicle: VehicleInfo) {
         if (!cherySdk.session.hasNtspSdk || vehicle.vin.isBlank()) return
         if (!enrichedDetailVinKeys.add(vehicle.vinKey)) return
         appScope.launch {
-            val payload = runCatching {
+            val detailPayload = runCatching {
                 cherySdk.getVehicleDetailSimple(vehicle.vin).first
             }.onFailure { err ->
                 diagnosticLogger.warn(
                     "DETAIL",
                     "detail-simple failed vin=${vehicle.vinMasked} ${RuiLogSanitizer.describeThrowable(err)}",
                 )
-            }.getOrNull() ?: return@launch
-            val detailName = extractBestModelNameFromDetailPayload(payload)
-            diagnosticLogger.info(
-                "DETAIL",
-                "detail-simple vin=${vehicle.vinMasked} extracted=$detailName payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 700)}",
-            )
-            if (detailName == null) return@launch
-            upgradeVehicleModelNameIfBetter(vehicle.vinKey, detailName)
+            }.getOrNull()
+            var bestName = detailPayload?.let(::extractBestModelNameFromDetailPayload)
+            if (detailPayload != null) {
+                diagnosticLogger.info(
+                    "DETAIL",
+                    "detail-simple vin=${vehicle.vinMasked} extracted=$bestName payload=${RuiLogSanitizer.sanitizePayload(detailPayload, maxChars = 700)}",
+                )
+            }
+            if (bestName == null) {
+                val tspPayload = runCatching {
+                    cherySdk.getTspVehicleInfo(vehicle.vin).first
+                }.onFailure { err ->
+                    diagnosticLogger.warn(
+                        "DETAIL",
+                        "tspVehicleInfo failed vin=${vehicle.vinMasked} ${RuiLogSanitizer.describeThrowable(err)}",
+                    )
+                }.getOrNull()
+                if (tspPayload != null) {
+                    bestName = extractBestModelNameFromDetailPayload(tspPayload)
+                    diagnosticLogger.info(
+                        "DETAIL",
+                        "tspVehicleInfo vin=${vehicle.vinMasked} extracted=$bestName payload=${RuiLogSanitizer.sanitizePayload(tspPayload, maxChars = 700)}",
+                    )
+                }
+            }
+            if (bestName != null) {
+                upgradeVehicleModelNameIfBetter(vehicle.vinKey, bestName)
+            }
         }
     }
 
@@ -389,6 +503,7 @@ class VehicleRepository(
             if (!ui.isLoggedIn || ui.isDemoMode) return@launch
             ui.selectedVehicle?.let { v ->
                 enrichVehicleModelFromDetailAsync(v)
+                probeLegacyV2PermissionsAsync(v)
                 probeZhiyunControlMenuAsync(v)
                 probeZhiyunUserInfoAsync(v)
             }
@@ -427,12 +542,14 @@ class VehicleRepository(
                     permissions = cur.permissions,
                     isDemoMode = false,
                     seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                    vehiclePlatform = vehicle.platform,
                 ),
                 controlCapabilities = resolveVehicleControlCapabilities(
                     state = merged,
                     permissions = cur.permissions,
                     powertrain = nextPowertrain,
                     isDemoMode = false,
+                    vehiclePlatform = vehicle.platform,
                 ),
             )
         }
@@ -481,9 +598,16 @@ class VehicleRepository(
     // 认证与账号管理（支持套一 NTSP + 套二 智云 v0300）
     // ------------------------------------------------------------------
 
-    suspend fun sendNtspSms(phone: String): Result<Unit> = runCatching {
-        diagnosticLogger.info("AUTH", "sendNtspSms phone=${RuiLogSanitizer.maskPhone(phone)}")
-        cherySdk.sendSms(phone.trim())
+    suspend fun sendNtspSms(
+        phone: String,
+        extraParams: Map<String, Any?> = emptyMap(),
+        extraHeaders: Map<String, String> = emptyMap(),
+    ): Result<Unit> = runCatching {
+        diagnosticLogger.info(
+            "AUTH",
+            "sendNtspSms phone=${RuiLogSanitizer.maskPhone(phone)} extraParams=${extraParams.size} extraHeaders=${extraHeaders.size}",
+        )
+        cherySdk.sendSms(phone.trim(), extraParams = extraParams, extraHeaders = extraHeaders)
         diagnosticLogger.info("AUTH", "sendNtspSms ok")
     }.onFailure { err ->
         diagnosticLogger.error("AUTH", "sendNtspSms failed", err)
@@ -561,6 +685,7 @@ class VehicleRepository(
         enrichedDetailVinKeys.clear()
         probedZhiyunMenuVinKeys.clear()
         probedZhiyunUserInfoVinKeys.clear()
+        probedLegacyV2PermsVinKeys.clear()
         val session = cherySdk.session
         // 若同账号刚通过新平台拿到过真实车名（如「艾瑞泽8」）而智云列表仅回退「智云车辆 #1」，按相同 vinKey 保留真实车名
         val prevSnap = _uiState.value
@@ -620,6 +745,7 @@ class VehicleRepository(
         RuiWidgetScheduler.syncSchedule(context, currentSettings, forceUpdate = true)
         if (chosen != null) {
             enrichVehicleModelFromDetailAsync(chosen)
+            probeLegacyV2PermissionsAsync(chosen)
             probeZhiyunControlMenuAsync(chosen)
             probeZhiyunUserInfoAsync(chosen)
             refreshFromCloud(mode = CacheMode.LIVE, refreshVehiclesFirst = false)
@@ -635,6 +761,7 @@ class VehicleRepository(
                 enrichedDetailVinKeys.clear()
                 probedZhiyunMenuVinKeys.clear()
                 probedZhiyunUserInfoVinKeys.clear()
+                probedLegacyV2PermsVinKeys.clear()
                 activeControlJob?.cancelAndJoin()
                 _uiState.update {
                     it.copy(
@@ -729,6 +856,7 @@ class VehicleRepository(
             }
             scheduleWidgetRefresh()
             enrichVehicleModelFromDetailAsync(vehicle)
+            probeLegacyV2PermissionsAsync(vehicle)
             probeZhiyunControlMenuAsync(vehicle)
             probeZhiyunUserInfoAsync(vehicle)
             refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = false)
@@ -874,11 +1002,13 @@ class VehicleRepository(
                 preferencesStore.saveSelectedVehicle(latestTarget)
                 preloadVehicleArtwork(latestTarget, settings)
             }
-            // 1) 新平台若本次权限树临时报错返回空，保留同车辆已有权限树；2) 智云车辆不走 NTSP 权限接口，保留已解析的 969 权限树
+            // 1) 新平台若本次权限树临时报错返回空，保留同车辆已有权限树；
+            // 2) 智云车辆保留已解析的 969 权限树；
+            // 3) 二代雄狮若 SDK 内置权限解析返回空，保留本仓库递归解析的 permissionList 权限树。
             val keepExistingPerms = curSnap.selectedVehicle?.vinKey == latestTarget.vinKey &&
                 curSnap.permissions.isNotEmpty() &&
                 (
-                    (dash.permissions.isEmpty() && dash.errors.containsKey("permissions")) ||
+                    (dash.permissions.isEmpty() && (dash.errors.containsKey("permissions") || latestTarget.platform == PlatformKind.LEGACY_TSP_V2)) ||
                         latestTarget.platform == PlatformKind.ZHIYUN_V0300
                     )
             val effectivePermissions = if (keepExistingPerms) curSnap.permissions else dash.permissions
@@ -888,6 +1018,7 @@ class VehicleRepository(
                 permissions = effectivePermissions,
                 powertrain = pt,
                 isDemoMode = false,
+                vehiclePlatform = latestTarget.platform,
             )
             val latestVehicles = vehicles.map { v ->
                 if (v.vinKey == latestTarget.vinKey && shouldUpgradeVehicleModelName(v.vehicleName, latestTarget.vehicleName)) {
@@ -912,9 +1043,13 @@ class VehicleRepository(
                         permissions = effectivePermissions,
                         isDemoMode = false,
                         seatOverride = settings.seatLayoutOverrides[latestTarget.vinKey] ?: SeatLayoutOverride.Auto,
+                        vehiclePlatform = latestTarget.platform,
                     ),
                     controlCapabilities = controlCaps,
                 )
+            }
+            if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && effectivePermissions.isEmpty()) {
+                probeLegacyV2PermissionsAsync(latestTarget)
             }
             preferencesStore.saveLastPermissions(effectivePermissions)
             preferencesStore.saveLastVehicleState(
@@ -1024,25 +1159,31 @@ class VehicleRepository(
                     runDemoControl(action, actionLabel)
                     return@withContext _uiState.value.controlProgress
                 }
+                val sendingMsg = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2 && preControlState?.online == false) {
+                    "正在唤醒车辆并发送指令…"
+                } else {
+                    "正在发送指令…"
+                }
                 _uiState.update {
                     it.copy(
                         bannerMessage = null,
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
-                            message = "正在发送指令…",
+                            message = sendingMsg,
                             inProgress = true,
                         ),
                     )
                 }
                 val wireAction = resolveWireControlAction(vehicle.platform, action)
-                val wireTag = if (wireAction === action) {
-                    action.javaClass.simpleName
-                } else {
-                    "${action.javaClass.simpleName}->Raw(windowState=0)"
+                val wireTag = when {
+                    wireAction === action -> action.javaClass.simpleName
+                    wireAction is ControlAction.Raw ->
+                        "${action.javaClass.simpleName}->Raw(${wireAction.kindOrPath}=${wireAction.params})"
+                    else -> "${action.javaClass.simpleName}->${wireAction.javaClass.simpleName}"
                 }
                 diagnosticLogger.info(
                     "CTRL",
-                    "start action=$wireTag label=$actionLabel vin=${vehicle.vinMasked} platform=${vehicle.platform}",
+                    "start action=$wireTag label=$actionLabel vin=${vehicle.vinMasked} platform=${vehicle.platform} online=${preControlState?.online} lock=${preControlState?.doorLocked} eng=${preControlState?.engineRunning}",
                 )
                 cherySdk.controlFlow(vehicle.vin, wireAction).collect { ev ->
                     when (ev.type) {
@@ -1138,6 +1279,7 @@ class VehicleRepository(
                                     permissions = curPermissions,
                                     powertrain = pt,
                                     isDemoMode = false,
+                                    vehiclePlatform = vehicle.platform,
                                 )
                                 _uiState.update {
                                     it.copy(
@@ -1150,6 +1292,7 @@ class VehicleRepository(
                                             isDemoMode = false,
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
+                                            vehiclePlatform = vehicle.platform,
                                         ),
                                         controlCapabilities = controlCaps,
                                         controlProgress = it.controlProgress.copy(
@@ -1187,7 +1330,12 @@ class VehicleRepository(
                                     cabinComfort = syncCabinComfortFromState(reverted, it.cabinComfort),
                                     controlProgress = it.controlProgress.copy(
                                         phase = ev.type,
-                                        message = formatControlFailureMessage(actionLabel, ev.message),
+                                        message = formatControlFailureMessage(
+                                            actionLabel = actionLabel,
+                                            rawMessage = ev.message,
+                                            action = action,
+                                            doorLocked = preControlState?.doorLocked,
+                                        ),
                                         elapsedMs = ev.elapsedMs,
                                         inProgress = false,
                                     ),
@@ -1301,19 +1449,18 @@ class VehicleRepository(
                 }
             } catch (e: AuthExpiredException) {
                 diagnosticLogger.error("CTRL", "auth/param failed action=${action.javaClass.simpleName}", e)
-                val userMsg = when {
-                    e.message?.contains("请求参数格式不正确") == true &&
-                        action is ControlAction.Climate &&
-                        vehicle.platform == PlatformKind.LEGACY_TSP_V2 ->
-                        "二代平台空调协议参数待适配，暂无法远程开启"
-                    e.message?.contains("请求参数格式不正确") == true &&
-                        (action is ControlAction.EngineStart || action is ControlAction.EngineStop) &&
-                        vehicle.platform == PlatformKind.LEGACY_TSP_V2 ->
-                        "二代平台远程启停协议参数待适配，暂无法执行"
-                    e.message?.contains("请求参数格式不正确") == true ->
-                        "当前车型暂不支持该项远控"
-                    else ->
-                        "登录已过期，请在「我的」重新登录"
+                val classified = classifyControlAuthFailure(e, action, vehicle.platform)
+                val userMsg = if (!classified.isParamFormatRejected && cherySdk.session.refreshToken.isNotBlank()) {
+                    // 仅刷新会话凭证（纯鉴权读操作），严禁自动重发物理车控指令，刷新成功后引导用户再点一次
+                    val renewed = runCatching { cherySdk.renewNtspSession(forceAppRefresh = true) }.isSuccess
+                    diagnosticLogger.info("CTRL", "session-renew-after-auth-fail renewed=$renewed")
+                    if (renewed) {
+                        "登录凭证已自动刷新，请重新点击执行"
+                    } else {
+                        classified.userMessage
+                    }
+                } else {
+                    classified.userMessage
                 }
                 _uiState.update {
                     it.copy(
@@ -1417,6 +1564,7 @@ class VehicleRepository(
                                     permissions = curPermissions,
                                     powertrain = pt,
                                     isDemoMode = false,
+                                    vehiclePlatform = vehicle?.platform,
                                 )
                                 _uiState.update {
                                     it.copy(
@@ -1429,6 +1577,7 @@ class VehicleRepository(
                                             isDemoMode = false,
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
+                                            vehiclePlatform = vehicle?.platform,
                                         ),
                                         controlCapabilities = controlCaps,
                                         controlProgress = it.controlProgress.copy(
@@ -1733,6 +1882,7 @@ class VehicleRepository(
                         isDemoMode = cur.isDemoMode,
                         seatOverride = optimistic.seatLayoutOverrides[cur.selectedVehicle?.vinKey]
                             ?: SeatLayoutOverride.Auto,
+                        vehiclePlatform = cur.selectedVehicle?.platform,
                     )
                 } else {
                     cur.cabinCapabilities
@@ -2017,10 +2167,16 @@ class VehicleRepository(
                     }
                     permOutcome.isSuccess -> {
                         val payload = permOutcome.getOrNull()
+                        val nodes = parseLegacyV2Permissions(payload)
                         diagnosticLogger.info(
                             "LEGACY_V2_PERMS",
                             "vin=${selected.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
                         )
+                        diagnosticLogger.info(
+                            "LEGACY_V2_PERMS_NODES",
+                            "vin=${selected.vinMasked} count=${nodes.size} nodes=[${nodes.take(40).joinToString(",") { "${it.code}:${it.text}" }}]",
+                        )
+                        applyLegacyV2Permissions(selected, nodes)
                     }
                     else -> {
                         probedLegacyV2PermsVinKeys.remove(selected.vinKey)
@@ -2231,10 +2387,54 @@ internal fun resolveWireControlAction(
     action
 }
 
+internal data class ControlAuthFailure(
+    val isParamFormatRejected: Boolean,
+    val userMessage: String,
+)
+
+/**
+ * 区分第 2 代雄狮网关将参数校验失败复用为 `401: 请求参数格式不正确` 与真正的令牌失效：
+ * - 参数校验失败给出按动作细分的准确中文提示，绝不误导用户反复重新登录；
+ * - 真正令牌失效交由上层仅刷新会话凭证（绝不自动重发物理控车）。
+ */
+internal fun classifyControlAuthFailure(
+    error: Throwable,
+    action: ControlAction,
+    platform: PlatformKind,
+): ControlAuthFailure {
+    val msg = error.message.orEmpty()
+    val isParamReject = msg.contains("请求参数格式不正确")
+    if (!isParamReject) {
+        return ControlAuthFailure(
+            isParamFormatRejected = false,
+            userMessage = "登录已过期，请在「我的」重新登录",
+        )
+    }
+    val text = if (platform == PlatformKind.LEGACY_TSP_V2) {
+        when (action) {
+            is ControlAction.Climate -> "二代平台空调协议参数待适配，暂无法远程开启"
+            is ControlAction.EngineStart, ControlAction.EngineStop -> "二代平台远程启停协议参数待适配，暂无法执行"
+            ControlAction.TailgateOpen, ControlAction.TailgateClose -> "二代平台尾门协议参数待适配，暂无法执行"
+            is ControlAction.ChargeStartStop -> "二代平台充电控制协议参数待适配，暂无法执行"
+            is ControlAction.SeatThermal, is ControlAction.MultiSeatThermal, is ControlAction.SteeringWheelHeat ->
+                "二代平台座舱加热协议参数待适配，暂无法执行"
+            else -> "当前车型暂不支持该项远控"
+        }
+    } else {
+        "当前车型暂不支持该项远控"
+    }
+    return ControlAuthFailure(isParamFormatRejected = true, userMessage = text)
+}
+
 /**
  * 将云端回执的原始失败描述整理为清晰中文，避免向界面直接展示 `[1] 1` 这类无语义原始错误码。
  */
-internal fun formatControlFailureMessage(actionLabel: String, rawMessage: String?): String {
+internal fun formatControlFailureMessage(
+    actionLabel: String,
+    rawMessage: String?,
+    action: ControlAction? = null,
+    doorLocked: Boolean? = null,
+): String {
     val trimmed = rawMessage?.trim().orEmpty()
     val prefix = actionLabel.takeIf { it.isNotBlank() } ?: "指令"
     if (trimmed.contains("/vehicleCommand/airState") && trimmed.contains("请求参数格式不正确")) {
@@ -2252,5 +2452,11 @@ internal fun formatControlFailureMessage(actionLabel: String, rawMessage: String
         .replace(Regex("\\[[^\\]]*\\]"), "")
         .replace(Regex("[\\d\\s_.:;,-]+"), "")
     if (meaningfulAscii.length >= 4) return trimmed
+    val isWindowAction = action === ControlAction.WindowOpen ||
+        action === ControlAction.WindowVent ||
+        action === ControlAction.WindowClose
+    if (isWindowAction && doorLocked == false) {
+        return "${prefix}被拒，请先锁车并确认门盖已关后重试"
+    }
     return "${prefix}执行失败，请检查车辆状态后重试"
 }

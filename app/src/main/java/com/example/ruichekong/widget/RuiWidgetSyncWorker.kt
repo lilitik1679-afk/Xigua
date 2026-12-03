@@ -141,9 +141,17 @@ class RuiWidgetSyncWorker(
         val startMs = SystemClock.elapsedRealtime()
         app.diagnosticLogger.info("WIDGET_SYNC", "start source=${source.name} hasWidgets=$hasWidgets")
         return try {
-            val vehicle = store.loadSelectedVehicle()
+            var vehicle = store.loadSelectedVehicle()
                 ?: sdk.getVehicles(false).firstOrNull()?.also { store.saveSelectedVehicle(it) }
                 ?: return Result.success()
+            if (vehicle.platform == com.chery.sdk.PlatformKind.LEGACY_TSP_V2 && !vehicle.supportControl) {
+                runCatching { sdk.getVehicles(true) }.getOrNull()
+                    ?.firstOrNull { it.vin == vehicle.vin }
+                    ?.also { upgraded ->
+                        vehicle = upgraded
+                        store.saveSelectedVehicle(upgraded)
+                    }
+            }
             sdk.registerVehicle(vehicle)
             if (manual) notify(app, vehicle.vinKey, false, "正在刷新…", 20_000L)
             // 小组件不展示位置，后台拉取不请求定位，减少耗时与流量。

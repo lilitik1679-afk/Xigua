@@ -1,5 +1,6 @@
 package com.example.ruichekong
 
+import com.chery.sdk.AuthExpiredException
 import com.chery.sdk.ControlAction
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
@@ -20,6 +21,7 @@ import com.example.ruichekong.data.SeatLayoutOverride
 import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
 import com.example.ruichekong.data.SeatThermalState
+import com.example.ruichekong.data.classifyControlAuthFailure
 import com.example.ruichekong.data.detectPowertrain
 import com.example.ruichekong.data.effectiveTyreBar
 import com.example.ruichekong.data.effectiveWidgetSlots
@@ -31,6 +33,7 @@ import com.example.ruichekong.data.formatVehicleSyncStatus
 import com.example.ruichekong.data.inferPowertrainHintFromVehicle
 import com.example.ruichekong.data.isRemoteControlSupported
 import com.example.ruichekong.data.matchCarModelPreset
+import com.example.ruichekong.data.parseLegacyV2Permissions
 import com.example.ruichekong.data.parseZhiyunAuthorityPermissions
 import com.example.ruichekong.data.primaryRangeKm
 import com.example.ruichekong.data.resolvedEvRangeStandard
@@ -47,6 +50,7 @@ import com.example.ruichekong.data.widgetSnapshotOf
 import com.example.ruichekong.ui.components.RuiMiniMapMath
 import com.example.ruichekong.ui.components.RuiMiniMapSpec
 import com.example.ruichekong.data.summarizeWindowsState
+import com.example.ruichekong.widget.formatWidgetControlFailureNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -1640,5 +1644,82 @@ class PowertrainDetectionTest {
             )
             assertEquals("powertrain hint failed for ${c.raw}", c.expectedHint, inferPowertrainHintFromVehicle(v))
         }
+    }
+
+    @Test
+    fun optimizesLegacyV2PermissionsWireMappingAuthErrorsAndWidgetNotices() {
+        // 1. 递归解析二代 permissionList（兼容外层包装键、过滤明确 enabled=false，但不误杀数值型 state="0"）
+        val wrappedPermsPayload = mapOf(
+            "permissionList" to listOf(
+                mapOf("permissionCode" to "doorState", "permissionName" to "车门解闭锁", "state" to "0"),
+                mapOf("funcCode" to "windowState", "funcName" to "远程控窗", "enabled" to true),
+                mapOf("command" to "findCar", "menuName" to "寻车闪灯鸣笛"),
+                mapOf("code" to "airState", "text" to "远程空调"),
+                mapOf("code" to "sentinelSwitch", "text" to "哨兵模式", "enabled" to false),
+                mapOf("code" to "doorState", "text" to "车门解闭锁", "id" to ""),
+            ),
+        )
+        val parsed = parseLegacyV2Permissions(wrappedPermsPayload)
+        assertEquals(4, parsed.size)
+        assertTrue(parsed.any { it.code == "doorState" && it.text == "车门解闭锁" })
+        assertTrue(parsed.any { it.code == "windowState" })
+        assertTrue(parsed.any { it.code == "findCar" })
+        assertTrue(parsed.any { it.code == "airState" })
+        assertFalse(parsed.any { it.code == "sentinelSwitch" })
+
+        val v2Caps = resolveVehicleControlCapabilities(
+            state = null,
+            permissions = parsed,
+            powertrain = PowertrainType.ICE,
+            isDemoMode = false,
+            vehiclePlatform = PlatformKind.LEGACY_TSP_V2,
+        )
+        assertTrue(v2Caps.lock)
+        assertTrue(v2Caps.windows)
+        assertTrue(v2Caps.findCar)
+        assertTrue(v2Caps.climate)
+        assertFalse(v2Caps.sentinel)
+        assertFalse(v2Caps.frontDefrost)
+        assertFalse(v2Caps.chargeControl)
+
+        // 2. SDK 1.4.0 仍默认发 windowState="2"，二代关窗必须继续覆写为已实车验证成功的 "0"
+        val wiredClose = resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose)
+        assertTrue(wiredClose is ControlAction.Raw)
+        assertEquals("windowState", (wiredClose as ControlAction.Raw).kindOrPath)
+        assertEquals(mapOf("windowState" to "0"), wiredClose.params)
+        assertEquals(ControlAction.Lock, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.Lock))
+        assertEquals(ControlAction.WindowOpen, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowOpen))
+        assertEquals(ControlAction.WindowClose, resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.WindowClose))
+
+        // 3. 精准区分二代 401 参数校验拒绝 vs 真正的令牌失效
+        val paramErr = AuthExpiredException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确")
+        val acFailure = classifyControlAuthFailure(paramErr, ControlAction.Climate(true), PlatformKind.LEGACY_TSP_V2)
+        assertTrue(acFailure.isParamFormatRejected)
+        assertTrue(acFailure.userMessage.contains("空调协议参数待适配"))
+
+        val engFailure = classifyControlAuthFailure(paramErr, ControlAction.EngineStop, PlatformKind.LEGACY_TSP_V2)
+        assertTrue(engFailure.isParamFormatRejected)
+        assertTrue(engFailure.userMessage.contains("远程启停协议参数待适配"))
+
+        val realExpired = classifyControlAuthFailure(
+            AuthExpiredException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/doorState 令牌失效 (1001): token expired"),
+            ControlAction.Lock,
+            PlatformKind.LEGACY_TSP_V2,
+        )
+        assertFalse(realExpired.isParamFormatRejected)
+        assertTrue(realExpired.userMessage.contains("重新登录"))
+
+        // 4. 车窗未锁车被车端拒码 [1] 1 时给出明确前置引导，已锁车则保持常规提示
+        val unlockedWinFail = formatControlFailureMessage("一键降窗", "[1] 1", ControlAction.WindowOpen, doorLocked = false)
+        assertTrue(unlockedWinFail.contains("请先锁车"))
+        val lockedWinFail = formatControlFailureMessage("一键降窗", "[1] 1", ControlAction.WindowOpen, doorLocked = true)
+        assertTrue(lockedWinFail.contains("请检查车辆状态"))
+
+        // 5. 桌面小组件精准传达二代失败原因而非笼统「失败」
+        assertEquals("二代空调协议待适配", formatWidgetControlFailureNotice("开空调", acFailure.userMessage))
+        assertEquals("二代启停协议待适配", formatWidgetControlFailureNotice("远程熄火", engFailure.userMessage))
+        assertEquals("凭证已刷新，请再点一次", formatWidgetControlFailureNotice("锁车", "登录凭证已自动刷新，请重新点击执行"))
+        assertEquals("请先锁车后重试", formatWidgetControlFailureNotice("开窗透气", unlockedWinFail))
+        assertEquals("锁车失败", formatWidgetControlFailureNotice("锁车", ""))
     }
 }

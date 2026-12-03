@@ -161,7 +161,7 @@ private suspend fun executeWidgetControlSingleShot(
             result.phase == ControlEventType.STATE_SYNCED || result.phase == ControlEventType.SUCCESS ->
                 ((if (demo) "演示 · " else "") + "${command.label}成功") to SUCCESS_NOTICE_MS
             repo.uiState.value.rateLimitRemainingSec > 0 -> "操作频繁，请稍后再试" to ERROR_NOTICE_MS
-            else -> "${command.label}失败" to ERROR_NOTICE_MS
+            else -> formatWidgetControlFailureNotice(command.label, result.message) to ERROR_NOTICE_MS
         }
         reportFinal(message, duration)
         app.diagnosticLogger.info(
@@ -197,5 +197,24 @@ class RuiWidgetControlWorker(context: Context, params: WorkerParameters) : Corou
             tapElapsedMs = inputData.getLong("tap_elapsed_ms", SystemClock.elapsedRealtime()),
         )
         return Result.success()
+    }
+}
+
+/**
+ * 将车控失败详情压缩为适合桌面小组件单行展示的精准中文提示，避免吞掉二代协议/登录/锁车前置原因。
+ */
+internal fun formatWidgetControlFailureNotice(commandLabel: String, progressMessage: String?): String {
+    val msg = progressMessage?.trim().orEmpty()
+    return when {
+        msg.contains("登录凭证已自动刷新") -> "凭证已刷新，请再点一次"
+        msg.contains("登录已过期") || msg.contains("重新登录") -> "登录已过期，请打开瑞行"
+        msg.contains("空调协议参数待适配") -> "二代空调协议待适配"
+        msg.contains("远程启停协议参数待适配") -> "二代启停协议待适配"
+        msg.contains("协议参数待适配") -> "二代${commandLabel}待适配"
+        msg.contains("先锁车") -> "请先锁车后重试"
+        msg.contains("暂不支持") -> "当前车型暂不支持"
+        msg.contains("网络") -> "网络波动，请稍后重试"
+        msg.any { it in '\u4E00'..'\u9FFF' } && msg.length <= 14 -> msg
+        else -> "${commandLabel}失败"
     }
 }

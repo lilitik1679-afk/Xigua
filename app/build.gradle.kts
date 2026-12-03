@@ -44,7 +44,7 @@ composeCompiler {
 }
 
 dependencies {
-    implementation(files("libs/chery-android-sdk-1.3.0.aar"))
+    implementation(files("libs/chery-android-sdk-1.4.0.aar"))
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.kotlinx.coroutines.android)

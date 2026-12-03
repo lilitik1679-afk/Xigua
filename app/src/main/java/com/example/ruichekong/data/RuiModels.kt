@@ -840,7 +840,7 @@ fun resolveCabinCapabilities(
     }
 
     // 方向盘加热：权限树有声明、或实时上报不为 null（已过滤 255/null）且无权限冲突
-    // 第 2 代雄狮（platform=1）SDK v1.3.0 暂未映射独立前后挡除霜与一键极冷，避免展示无法执行的入口
+    // 第 2 代雄狮（platform=1）SDK v1.4.0 暂未映射独立前后挡除霜与一键极冷，避免展示无法执行的入口
     val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
     val steeringHeat = steeringPerm || state?.steeringHeatOn == true || (!hasPermissionsTree && state?.steeringHeatOn != null)
     val frontDefrost = !isLegacyV2 && (frontDefrostPerm || state?.frontDefrostOn != null || !hasPermissionsTree)
@@ -1067,6 +1067,69 @@ fun parseZhiyunAuthorityPermissions(payload: Any?): List<PermissionNode> {
     }
     collectEnabledLeaves(payload, 0, inRemoteMonitor = false)
     return result.distinctBy { "${it.id}:${it.text}" }
+}
+
+/**
+ * 递归解析第 2 代雄狮（platform=1 / cloudrivechery）`/cheryAppData/baseData/vehicle/permissionList` 原始响应。
+ * 兼容外层任意列表包装键（如 `permissionList` / `list` / `menuList` / `rows` / `data`）及常见字段别名，
+ * 补足 SDK 默认仅遍历 `children`/`childList`/`subList` 导致二代权限树常为空的问题。
+ */
+fun parseLegacyV2Permissions(payload: Any?): List<PermissionNode> {
+    val result = mutableListOf<PermissionNode>()
+    fun isExplicitlyDisabled(node: Map<*, *>): Boolean {
+        for (k in listOf("enabled", "enable", "hasPermission", "isOpen", "allow", "canUse")) {
+            val v = node[k] ?: continue
+            if (v == false) return true
+            if (v is String && v.trim().equals("false", ignoreCase = true)) return true
+        }
+        return false
+    }
+    fun walk(node: Any?, depth: Int) {
+        if (node == null || depth > 12) return
+        when (node) {
+            is Iterable<*> -> {
+                for (item in node) walk(item, depth + 1)
+            }
+            is Map<*, *> -> {
+                if (isExplicitlyDisabled(node)) return
+                val code = (
+                    node["code"]
+                        ?: node["permissionCode"]
+                        ?: node["funcCode"]
+                        ?: node["command"]
+                        ?: node["cmd"]
+                        ?: node["menuCode"]
+                    )?.toString()?.trim().orEmpty()
+                val text = (
+                    node["text"]
+                        ?: node["name"]
+                        ?: node["permissionName"]
+                        ?: node["funcName"]
+                        ?: node["menuName"]
+                        ?: node["title"]
+                        ?: node["label"]
+                    )?.toString()?.trim().orEmpty()
+                val id = (node["id"] ?: node["permissionId"] ?: node["funcId"] ?: node["menuId"])
+                    ?.toString()?.trim().orEmpty()
+                val pid = (node["pid"] ?: node["parentId"])?.toString()?.trim().orEmpty()
+                if (code.isNotEmpty() || text.isNotEmpty()) {
+                    result += PermissionNode(
+                        code = code,
+                        id = id,
+                        pid = pid,
+                        text = text,
+                    )
+                }
+                for ((_, v) in node) {
+                    if (v is Map<*, *> || v is Iterable<*>) {
+                        walk(v, depth + 1)
+                    }
+                }
+            }
+        }
+    }
+    walk(payload, 0)
+    return result.distinctBy { "${it.code}:${it.id}:${it.text}" }
 }
 
 private fun hasChargePermission(tokens: List<String>): Boolean = tokens.any { tok ->
@@ -1521,7 +1584,7 @@ data class EnergyChartPoint(
 )
 
 /**
- * 当前车辆是否已开通云端远程控车（支持第 3 代 NTSP 与 SDK 1.3.0 原生第 2 代 DTSP 平台）。
+ * 当前车辆是否已开通云端远程控车（支持第 3 代 NTSP 与 SDK 1.4.0 原生第 2 代 DTSP 平台）。
  */
 val VehicleInfo.isRemoteControlSupported: Boolean
     get() = supportControl && (platform == PlatformKind.NTSP_V3 || platform == PlatformKind.LEGACY_TSP_V2)

@@ -47,7 +47,7 @@ class CherySdkIntegrationTest {
             assertNotNull(ControlAction.QuickCool(turnOn = true))
             assertNotNull(ControlAction.QuickHeat(turnOn = true))
             assertNotNull(ControlAction.FindCar())
-            // SDK 1.3.0：桌面快捷控车及第 2 代原生直连指令都能正常构造
+            // SDK 1.3.0 / 1.4.0：桌面快捷控车及第 2 代原生直连指令都能正常构造
             assertNotNull(ControlAction.SentinelMode(turnOn = true))
             assertNotNull(ControlAction.FrontWindshield(turnOn = true, minutes = 15))
             assertNotNull(ControlAction.ChargeStartStop(start = true))
@@ -55,6 +55,11 @@ class CherySdkIntegrationTest {
             assertNotNull(ControlAction.TailgateClose)
             assertNotNull(ControlAction.EngineStart(minutes = 10))
             assertNotNull(ControlAction.EngineStop)
+            assertNotNull(ControlAction.StandbyVehicle(turnOn = true))
+            assertNotNull(ControlAction.ElectricTailControl(state = "1"))
+            assertNotNull(ControlAction.OpenAirState(turnOn = true))
+            assertNotNull(ControlAction.TripSwitch(enabled = true))
+            assertNotNull(ControlAction.ChargeAppoint(mainSwitch = true, plans = emptyList()))
         } finally {
             sdk.close()
         }
