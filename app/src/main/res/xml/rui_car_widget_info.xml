@@ -3,6 +3,7 @@
     xmlns:tools="http://schemas.android.com/tools"
     android:description="@string/widget_description"
     android:initialLayout="@layout/glance_default_loading_layout"
+    android:previewImage="@drawable/widget_preview_img_dashboard"
     android:previewLayout="@layout/widget_preview_dashboard"
     android:minWidth="@dimen/widget_four_columns_width"
     android:minHeight="110dp"

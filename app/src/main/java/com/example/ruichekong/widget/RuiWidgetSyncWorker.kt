@@ -119,10 +119,12 @@ class RuiWidgetSyncWorker(
         )
         when (decision) {
             WidgetSyncDecision.SkipDisabled, WidgetSyncDecision.SkipNoWidgets -> {
+                app.diagnosticLogger.info("WIDGET_SYNC", "skip source=${source.name} decision=${decision.name} hasWidgets=$hasWidgets auto=${settings.widgetAutoSyncActive}")
                 RuiWidgetScheduler.cancelBackground(context)
                 return Result.success()
             }
             WidgetSyncDecision.SkipRateLimited -> {
+                app.diagnosticLogger.warn("WIDGET_SYNC", "skip source=${source.name} decision=SkipRateLimited")
                 if (manual) notify(app, snapshot.vehicleKey, snapshot.isDemo, "刷新过于频繁，请稍后再试", 6_000L)
                 RuiWidgetScheduler.scheduleNextAlarm(context, settings.widgetRefreshMinutes, meta.rateLimitUntilMs)
                 return Result.success()
@@ -136,6 +138,8 @@ class RuiWidgetSyncWorker(
         }
 
         store.recordSyncAttempt(now)
+        val startMs = SystemClock.elapsedRealtime()
+        app.diagnosticLogger.info("WIDGET_SYNC", "start source=${source.name} hasWidgets=$hasWidgets")
         return try {
             val vehicle = store.loadSelectedVehicle()
                 ?: sdk.getVehicles(false).firstOrNull()?.also { store.saveSelectedVehicle(it) }
@@ -150,6 +154,12 @@ class RuiWidgetSyncWorker(
                 app.vehicleRepository.applyBackgroundState(vehicle, fresh)
                 if (manual) notify(app, vehicle.vinKey, false, "车况已更新", 4_000L, refresh = false)
                 RuiCarWidgetUpdater.requestUpdate(context)
+                app.diagnosticLogger.info(
+                    "WIDGET_SYNC",
+                    "ok source=${source.name} vin=${vehicle.vinMasked} elapsedMs=${SystemClock.elapsedRealtime() - startMs} soc=${fresh.socPercent} fuel=${fresh.fuelPercent} lock=${fresh.doorLocked}",
+                )
+            } else {
+                app.diagnosticLogger.warn("WIDGET_SYNC", "emptyState source=${source.name} vin=${vehicle.vinMasked} elapsedMs=${SystemClock.elapsedRealtime() - startMs}")
             }
             Result.success()
         } catch (e: CancellationException) {

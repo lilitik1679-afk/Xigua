@@ -21,10 +21,22 @@ object RuiLogSanitizer {
     private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}""")
 
     private val sensitiveFieldValueRegex = Regex(
-        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
+        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|androidId|oaid|gaid|bleMac|btMac|wifiMac|macAddr|macAddress|licenseNum|licensePlate|plateNo|plateNum|engineNum|engineNo|serialNo|tboxSn|deviceSn|sn|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid|email|ownerName|realName|wifiSsid|ssid|bssid)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
     )
 
     private val phoneRegex = Regex("""(?<!\d)(?:\+?86[- ]?)?(1[3-9]\d)\d{4}(\d{4})(?!\d)""")
+
+    private val emailRegex = Regex("""(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+-])""")
+
+    private val macAddressRegex = Regex("""(?<![A-Za-z0-9:-])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![A-Za-z0-9:-])""")
+
+    private val cnIdCardRegex = Regex("""(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)""")
+
+    private val cnPlateRegex = Regex("""([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-HJ-NP-Z])[A-HJ-NP-Z0-9]{5,6}""")
+
+    private val privateLanIpRegex = Regex("""(?<!\d)(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?!\d)""")
+
+    private val rawCoordPairRegex = Regex("""(?<!\d)-?(?:[1-8]?\d\.\d{4,})\s*,\s*-?(?:1[0-7]\d|[1-9]?\d)\.\d{4,}(?!\d)""")
 
     // 17 位标准车架号（含字母与数字，避开纯数字时间戳与纯英文单词）
     private val vinCandidateRegex = Regex("""(?<![A-Za-z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Za-z0-9])""")
@@ -44,19 +56,24 @@ object RuiLogSanitizer {
         "pass", "pwd", "passwd", "password", "safepasswd", "vehiclepass", "pin", "pincode",
         "smscode", "verifycode", "verificationcode", "authcode",
         "sim", "simno", "simcard", "imsi", "imei", "iccid",
-        "mac", "macaddr", "macaddress",
+        "sn", "tboxsn", "devicesn", "serialno", "serialnum", "enginenum", "engineno",
+        "mac", "macaddr", "macaddress", "blemac", "btmac", "wifimac", "bssid", "ssid", "wifissid",
         "uid", "userid", "usercode", "accountid", "memberid", "unionid", "openid", "globalid", "deviceid", "clientid",
+        "androidid", "oaid", "gaid", "hostname",
         "idcard", "certno", "certnum", "realname", "ownername", "username", "nickname", "email",
-        "plate", "plateno", "platenum", "platenumber", "licenseplate", "carno", "carnumber",
+        "plate", "plateno", "platenum", "platenumber", "license", "licensenum", "licenseplate", "carplate", "carno", "carnumber",
         "cookie", "authorization", "signature", "sign", "secret", "sessionid",
     )
 
-    // 仅保留无歧义长片段，避免误伤 platform / ventilation / passenger / template / simple 等字段
+    // 仅保留无歧义长片段，避免误伤 platform / ventilation / passenger / template / simple / engineState 等字段
     private val sensitiveKeyFragments = listOf(
         "token", "passwd", "password", "secret", "authorization", "authtoken",
         "globalid", "cookie", "mobile", "phone", "idcard",
         "latitude", "longitude", "gcj02", "wgs84", "address",
-        "licenseplate", "plateno", "platenum", "imsi", "imei", "iccid",
+        "licenseplate", "licensenum", "carplate", "plateno", "platenum",
+        "enginenum", "engineno", "tboxsn", "devicesn", "serialno",
+        "blemac", "btmac", "wifimac", "wifissid", "androidid",
+        "imsi", "imei", "iccid",
         "deviceid", "email", "realname", "ownername", "unionid", "openid",
         "verifycode", "verificationcode", "smscode", "safepass", "vehiclepass",
     )
@@ -80,6 +97,12 @@ object RuiLogSanitizer {
         text = sensitiveFieldValueRegex.replace(text) { m ->
             "${m.groupValues[1]}[REDACTED]${m.groupValues[3]}"
         }
+        text = emailRegex.replace(text, "[REDACTED_EMAIL]")
+        text = macAddressRegex.replace(text, "[REDACTED_MAC]")
+        text = cnIdCardRegex.replace(text, "[REDACTED_ID]")
+        text = cnPlateRegex.replace(text) { m -> "${m.groupValues[1]}*****" }
+        text = privateLanIpRegex.replace(text, "[LAN_IP]")
+        text = rawCoordPairRegex.replace(text, "[REDACTED_COORD]")
         text = phoneRegex.replace(text) { m ->
             "${m.groupValues[1]}****${m.groupValues[2]}"
         }
@@ -278,7 +301,7 @@ object RuiLogSanitizer {
  */
 class RuiDiagnosticLogger(
     private val logDir: File? = null,
-    private val maxEntries: Int = 260,
+    private val maxEntries: Int = 420,
 ) {
     private val lock = Any()
     private val buffer = ArrayDeque<String>(maxEntries + 8)

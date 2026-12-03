@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
+import com.example.ruichekong.RuiXingApp
 import com.example.ruichekong.data.CarModelPreset
 import com.example.ruichekong.data.CarPaintStyle
 import java.util.concurrent.ConcurrentHashMap
@@ -313,6 +314,10 @@ object RuiCarPaintEngine {
                     inPreferredConfig = Bitmap.Config.ARGB_8888
                 }
                 BitmapFactory.decodeStream(stream, null, opts)
+            }
+        }.onFailure { err ->
+            runCatching {
+                RuiXingApp.from(app).diagnosticLogger.error("ART", "maskLoadFailed model=${model.id}", err)
             }
         }.getOrNull() ?: return null
 

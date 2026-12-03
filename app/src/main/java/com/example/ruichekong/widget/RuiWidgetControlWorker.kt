@@ -93,6 +93,7 @@ class RuiWidgetControlAction : ActionCallback {
 
         // 优先更新用户刚点到的这块小组件，让转圈反馈立即可见
         RuiCarWidgetUpdater.requestUpdate(context, priorityGlanceId = glanceId)
+        app.diagnosticLogger.info("WIDGET_CTRL", "tap command=${command.name} slot=${command.slot.id} demo=${snapshot.isDemo}")
 
         val requestId = UUID.randomUUID().toString()
         val tapElapsedMs = SystemClock.elapsedRealtime()
@@ -163,9 +164,14 @@ private suspend fun executeWidgetControlSingleShot(
             else -> "${command.label}失败" to ERROR_NOTICE_MS
         }
         reportFinal(message, duration)
+        app.diagnosticLogger.info(
+            "WIDGET_CTRL",
+            "done command=${command.name} phase=${result?.phase?.name ?: "null"} uncertain=${result?.uncertain == true} msg=$message elapsedMs=${SystemClock.elapsedRealtime() - tapElapsedMs}",
+        )
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        app.diagnosticLogger.error("WIDGET_CTRL", "failed command=${command.name} demo=$demo", e)
         reportFinal("${command.label}异常，请查看车控", ERROR_NOTICE_MS)
     }
 }

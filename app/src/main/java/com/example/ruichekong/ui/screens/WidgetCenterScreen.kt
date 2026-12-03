@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.chery.sdk.CacheMode
+import com.example.ruichekong.RuiXingApp
 import com.example.ruichekong.data.QuickControlSlot
 import com.example.ruichekong.data.RuiUiState
 import com.example.ruichekong.data.VehicleRepository
@@ -88,6 +89,7 @@ import com.example.ruichekong.ui.theme.LocalDarkTheme
 import com.example.ruichekong.ui.theme.RuiHaptics
 import com.example.ruichekong.widget.WidgetFormat
 import com.example.ruichekong.widget.WidgetPreview
+import com.example.ruichekong.widget.resolveDefaultHomeLauncherPackage
 import kotlinx.coroutines.delay
 
 /** 桌面小组件预览、快捷按钮和刷新设置。 */
@@ -425,16 +427,40 @@ fun WidgetCenterScreen(
 private fun requestWidgetPin(context: Context, format: WidgetFormat): String {
     val manager = AppWidgetManager.getInstance(context)
     val provider = ComponentName(context, format.receiver)
+    val launcher = resolveDefaultHomeLauncherPackage(context)
+    val pinSupported = runCatching { manager.isRequestPinAppWidgetSupported }.getOrDefault(false)
+    var failure: Throwable? = null
     val accepted = try {
-        manager.isRequestPinAppWidgetSupported && manager.requestPinAppWidget(provider, null, null)
+        pinSupported && manager.requestPinAppWidget(provider, null, null)
     } catch (e: RuntimeException) {
+        failure = e
         Log.w("RuiWidget", "桌面未能受理添加请求", e)
         false
+    }
+    runCatching {
+        val logger = RuiXingApp.from(context).diagnosticLogger
+        if (failure != null) {
+            logger.error(
+                "WIDGET",
+                "pinRequest failed format=${format.shortCode} pinSupported=$pinSupported launcher=$launcher",
+                failure,
+            )
+        } else {
+            logger.info(
+                "WIDGET",
+                "pinRequest format=${format.shortCode} pinSupported=$pinSupported accepted=$accepted launcher=$launcher",
+            )
+        }
     }
     if (accepted) return "请在桌面确认添加"
     val name = context.getString(format.nameRes)
     return when (Build.MANUFACTURER.lowercase()) {
         "xiaomi", "redmi", "poco" -> "长按桌面，进入「添加小部件 → 搜索 → 安卓小部件」，选择「${name}」"
+        "meizu" -> if (format == WidgetFormat.Compact) {
+            "请长按桌面空白处，进入「桌面插件 / 小组件」添加「${name}」"
+        } else {
+            "请确保桌面当前页有整行 4 格空位，长按空白处进入「桌面插件 / 小组件」添加「${name}」"
+        }
         else -> "请长按桌面空白处，选择「小组件 → ${name}」"
     }
 }

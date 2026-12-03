@@ -43,7 +43,12 @@ class MainActivity : ComponentActivity() {
                 darkScrim = Color.TRANSPARENT,
             ),
         )
-        val repository = RuiXingApp.from(this).vehicleRepository
+        val app = RuiXingApp.from(this)
+        val repository = app.vehicleRepository
+        app.diagnosticLogger.info(
+            "LIFE",
+            "MainActivity onCreate action=${intent?.action ?: "NONE"} restored=${savedInstanceState != null}",
+        )
         setContent {
             // 仅监听主题三项配置，避免车况/控车进度高频刷新导致根部 RuiTheme 与全树重组
             val themeConfigFlow = remember(repository) {
@@ -83,6 +88,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        runCatching {
+            RuiXingApp.from(this).diagnosticLogger.info("LIFE", "MainActivity onNewIntent action=${intent.action ?: "NONE"}")
+        }
         if (intent.action == OPEN_CONTROL) {
             widgetOpens.trySend(Unit)
         }

@@ -64,6 +64,7 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import com.example.ruichekong.MainActivity
 import com.example.ruichekong.R
+import com.example.ruichekong.RuiXingApp
 import com.example.ruichekong.data.CachedWidgetSnapshot
 import com.example.ruichekong.data.ColorPaletteMode
 import com.example.ruichekong.data.PowertrainType
@@ -653,6 +654,13 @@ object RuiCarWidgetUpdater {
             throw e
         } catch (e: Exception) {
             Log.w("RuiWidget", "桌面更新失败（${e.javaClass.simpleName}）")
+            runCatching {
+                RuiXingApp.from(app).diagnosticLogger.error(
+                    "WIDGET",
+                    "requestUpdate failed priority=${priorityGlanceId != null}",
+                    e,
+                )
+            }
         }
     }
 }

@@ -310,4 +310,74 @@ class WidgetSnapshotAndSyncTest {
             }
         }
     }
+
+    @Test
+    fun widgetPreviewLayoutsUseOnlyRemoteViewSafeTagsAndFourColumnMinWidthFitsFourColumnDesktops() {
+        val resDir = listOf(
+            java.io.File("src/main/res"),
+            java.io.File("app/src/main/res"),
+        ).firstOrNull { it.isDirectory }
+        assertTrue("res directory missing", resDir != null)
+
+        // Android RemoteViews 官方 @RemoteView 白名单（严禁使用未标注 @RemoteView 的 <View> 导致 4×2/4×1 预览报错置灰）
+        val allowedRemoteViewTags = setOf(
+            "LinearLayout",
+            "FrameLayout",
+            "RelativeLayout",
+            "GridLayout",
+            "TextView",
+            "ImageView",
+            "Button",
+            "ImageButton",
+            "ProgressBar",
+            "Chronometer",
+            "AnalogClock",
+            "ViewFlipper",
+            "ViewStub",
+            "CheckBox",
+            "Switch",
+            "RadioButton",
+            "RadioGroup",
+        )
+        val dbf = javax.xml.parsers.DocumentBuilderFactory.newInstance()
+        val previewLayouts = listOf(
+            "widget_preview_dashboard.xml",
+            "widget_preview_strip.xml",
+            "widget_preview_compact.xml",
+        )
+        for (name in previewLayouts) {
+            val file = java.io.File(resDir, "layout/$name")
+            assertTrue("Missing preview layout $name", file.isFile)
+            val doc = dbf.newDocumentBuilder().parse(file)
+            val nodes = doc.getElementsByTagName("*")
+            for (i in 0 until nodes.length) {
+                val tag = nodes.item(i).nodeName
+                assertTrue(
+                    "$name contains disallowed non-RemoteView tag <$tag>",
+                    tag in allowedRemoteViewTags,
+                )
+            }
+        }
+
+        // 三种小组件 provider XML 均需同时声明 previewLayout 与静态 previewImage 兜底图
+        val providerXmls = listOf(
+            "rui_car_widget_info.xml",
+            "rui_strip_car_widget_info.xml",
+            "rui_compact_car_widget_info.xml",
+        )
+        for (name in providerXmls) {
+            val text = java.io.File(resDir, "xml/$name").readText()
+            assertTrue("$name missing android:previewLayout", text.contains("android:previewLayout="))
+            assertTrue("$name missing android:previewImage", text.contains("android:previewImage="))
+        }
+
+        // 4 列小组件 minWidth 必须 ≤ 250dp（70×4-30），避免被 4 列桌面（如魅族 Flyme）按旧公式误算成 5 列置灰不可添加
+        for (rel in listOf("values/widget_dimens.xml", "values-v31/widget_dimens.xml")) {
+            val text = java.io.File(resDir, rel).readText()
+            val match = Regex("""widget_four_columns_width">(\d+)dp""").find(text)
+            assertTrue("$rel missing widget_four_columns_width", match != null)
+            val widthDp = match!!.groupValues[1].toInt()
+            assertTrue("$rel widget_four_columns_width=$widthDp dp > 250dp", widthDp <= 250)
+        }
+    }
 }

@@ -229,4 +229,54 @@ class DiagnosticLoggerTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun sanitizerRedactsExtendedPrivacyFieldsWithoutHurtingDiagnostics() {
+        val raw = buildString {
+            append("detail bleMac=AA:BB:CC:DD:EE:FF licensenum=皖B12345 engineNum=SQRF4J16C001234 sn=TB20260001 ")
+            append("idCard=34020219950618123X email=owner@example.com ")
+            append("socket from /192.168.1.4 to uaa2c.chery.cn/39.96.126.204 ")
+            append("coord 31.230416, 121.473701 plate=沪AD88888 ")
+            append("launcher=com.flyme.launcher bounds=min=250x110dp/max=360x168dp engineState=0 ts=18:04:23.062 model=T28PHEV_SQRH4J15舒适型")
+        }
+
+        val clean = RuiLogSanitizer.sanitizeText(raw)
+
+        // 严禁泄露任何新增敏感信息
+        assertFalse(clean.contains("AA:BB:CC:DD:EE:FF"))
+        assertFalse(clean.contains("皖B12345"))
+        assertFalse(clean.contains("SQRF4J16C001234"))
+        assertFalse(clean.contains("TB20260001"))
+        assertFalse(clean.contains("34020219950618123X"))
+        assertFalse(clean.contains("owner@example.com"))
+        assertFalse(clean.contains("192.168.1.4"))
+        assertFalse(clean.contains("31.230416"))
+        assertFalse(clean.contains("121.473701"))
+        assertFalse(clean.contains("沪AD88888"))
+
+        // 保留排障必须的公网地址、桌面包名、尺寸边界、时间戳与业务状态字段
+        assertTrue(clean.contains("39.96.126.204"))
+        assertTrue(clean.contains("[LAN_IP]"))
+        assertTrue(clean.contains("launcher=com.flyme.launcher"))
+        assertTrue(clean.contains("bounds=min=250x110dp/max=360x168dp"))
+        assertTrue(clean.contains("engineState=0"))
+        assertTrue(clean.contains("ts=18:04:23.062"))
+        assertTrue(clean.contains("model=T28PHEV_SQRH4J15舒适型"))
+
+        val detailPayload = linkedMapOf<String, Any?>(
+            "bleMac" to "11:22:33:44:55:66",
+            "licensenum" to "浙A99999",
+            "engineNum" to "ENG987654",
+            "sn" to "SN000999",
+            "engineState" to "0",
+            "vehicleName" to "T28PHEV_SQRH4J15舒适型",
+        )
+        val safePayload = RuiLogSanitizer.sanitizePayload(detailPayload)
+        assertFalse(safePayload.contains("11:22:33:44:55:66"))
+        assertFalse(safePayload.contains("浙A99999"))
+        assertFalse(safePayload.contains("ENG987654"))
+        assertFalse(safePayload.contains("SN000999"))
+        assertTrue(safePayload.contains("\"engineState\":\"0\""))
+        assertTrue(safePayload.contains("\"vehicleName\":\"T28PHEV_SQRH4J15舒适型\""))
+    }
 }

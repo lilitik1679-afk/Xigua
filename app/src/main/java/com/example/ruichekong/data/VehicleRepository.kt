@@ -1,7 +1,10 @@
 package com.example.ruichekong.data
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -25,8 +28,12 @@ import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import com.chery.sdk.crypto.CheryCrypto
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
+import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
 import com.example.ruichekong.widget.RuiCarWidgetUpdater
 import com.example.ruichekong.widget.RuiWidgetScheduler
+import com.example.ruichekong.widget.WidgetFormat
+import com.example.ruichekong.widget.formatWidgetBounds
+import com.example.ruichekong.widget.resolveDefaultHomeLauncherPackage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -83,6 +90,7 @@ class VehicleRepository(
     private val enrichedDetailVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunMenuVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunUserInfoVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastRawStatePayloadByVin = ConcurrentHashMap<String, String>()
 
     private fun describeVehicleForLog(v: VehicleInfo): String =
         "vin=${v.vinMasked} name=${v.vehicleName} platform=${v.platform}(raw=${v.platformRaw}) typeId=${v.vehicleTypeId} supportControl=${v.supportControl} auth=${v.authMethods}"
@@ -926,10 +934,13 @@ class VehicleRepository(
                 diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [] (empty)")
             }
             if (state.rawRedacted.isNotEmpty()) {
-                diagnosticLogger.info(
-                    "STATE_RAW",
-                    "vin=${latestTarget.vinMasked} raw=${RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)}",
-                )
+                val sanitizedRaw = RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)
+                val prevRaw = lastRawStatePayloadByVin.put(latestTarget.vinKey, sanitizedRaw)
+                if (prevRaw == sanitizedRaw) {
+                    diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} unchanged")
+                } else {
+                    diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} raw=$sanitizedRaw")
+                }
             }
             RuiCarWidgetUpdater.requestUpdate(context)
             return null
@@ -1719,6 +1730,31 @@ class VehicleRepository(
             )
         }
 
+        val settingChanges = buildList {
+            if (optimistic.carPaint != prevSettings.carPaint) add("carPaint=${optimistic.carPaint.name}")
+            if (optimistic.carModelOverrides != prevSettings.carModelOverrides) {
+                val vk = _uiState.value.selectedVehicle?.vinKey
+                add("carModelOverride=${vk?.let { optimistic.carModelOverrides[it]?.id } ?: "auto"}")
+            }
+            if (optimistic.customVehicleNames != prevSettings.customVehicleNames) add("customNameChanged=true")
+            if (optimistic.themeMode != prevSettings.themeMode) add("theme=${optimistic.themeMode.name}")
+            if (optimistic.colorPaletteMode != prevSettings.colorPaletteMode) add("palette=${optimistic.colorPaletteMode.name}")
+            if (optimistic.pureBlackDark != prevSettings.pureBlackDark) add("oled=${optimistic.pureBlackDark}")
+            if (optimistic.carHeroDisplayMode != prevSettings.carHeroDisplayMode) add("heroMode=${optimistic.carHeroDisplayMode.name}")
+            if (optimistic.rangeStandard != prevSettings.rangeStandard) add("rangeStd=${optimistic.rangeStandard.name}")
+            if (optimistic.includeLocation != prevSettings.includeLocation) add("includeLoc=${optimistic.includeLocation}")
+            if (optimistic.widgetSlots != prevSettings.widgetSlots) add("widgetSlots=${optimistic.widgetSlots.map { it.id }}")
+            if (optimistic.widgetAutoSyncActive != prevSettings.widgetAutoSyncActive ||
+                optimistic.widgetRefreshMinutes != prevSettings.widgetRefreshMinutes
+            ) {
+                add("widgetSync=${optimistic.widgetAutoSyncActive}(${optimistic.widgetRefreshMinutes}m)")
+            }
+            if (optimistic.confirmHighRiskActions != prevSettings.confirmHighRiskActions) add("confirmHighRisk=${optimistic.confirmHighRiskActions}")
+        }
+        if (settingChanges.isNotEmpty()) {
+            diagnosticLogger.info("SETTINGS", settingChanges.joinToString(" "))
+        }
+
         // 开启「车辆定位」后立即向云端拉取一次实车位置，让首页右上角停车地图立刻呈现
         if (optimistic.includeLocation && !prevSettings.includeLocation && _uiState.value.isLoggedIn) {
             refreshState(CacheMode.LIVE)
@@ -2025,6 +2061,61 @@ class VehicleRepository(
         return buildList {
             add("应用版本: $appVersion")
             add("系统环境: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) | ${Build.MANUFACTURER} ${Build.MODEL}")
+            runCatching {
+                val cfg = context.resources.configuration
+                val metrics = context.resources.displayMetrics
+                val night = (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+                add(
+                    "屏幕参数: ${cfg.screenWidthDp}x${cfg.screenHeightDp}dp sw=${cfg.smallestScreenWidthDp}dp density=${metrics.density} fontScale=${cfg.fontScale} night=$night",
+                )
+            }
+            runCatching {
+                val appWidgetManager = AppWidgetManager.getInstance(context)
+                val pm = context.packageManager
+                val launcher = resolveDefaultHomeLauncherPackage(context)
+                val pinSupported = appWidgetManager.isRequestPinAppWidgetSupported
+                val ignoreBattery = isIgnoringBatteryOptimizations(context)
+                add(
+                    "桌面与保活: launcher=$launcher pinSupported=$pinSupported ignoreBattery=$ignoreBattery autoSync=${ui.settings.widgetAutoSyncActive}(${ui.settings.widgetRefreshMinutes}m)",
+                )
+                val installedProviders = runCatching {
+                    appWidgetManager.getInstalledProvidersForPackage(context.packageName, null)
+                }.getOrDefault(emptyList())
+                val formatSummaries = mutableListOf<String>()
+                val enabledSummaries = mutableListOf<String>()
+                val instanceLines = mutableListOf<String>()
+                var totalWidgets = 0
+                for (format in WidgetFormat.entries) {
+                    val component = ComponentName(context, format.receiver)
+                    val ids = runCatching { appWidgetManager.getAppWidgetIds(component) }.getOrDefault(IntArray(0))
+                    val compState = runCatching { pm.getComponentEnabledSetting(component) }
+                        .getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                    val enabled = compState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED &&
+                        compState != PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
+                    totalWidgets += ids.size
+                    formatSummaries += "${format.shortCode}=${ids.size}"
+                    enabledSummaries += "${format.shortCode}=$enabled"
+                    ids.forEach { id ->
+                        if (instanceLines.size < 8) {
+                            val opts = runCatching { appWidgetManager.getAppWidgetOptions(id) }.getOrNull()
+                            instanceLines += "  [W${instanceLines.size}] type=${format.shortCode} ${formatWidgetBounds(opts)}"
+                        }
+                    }
+                }
+                add(
+                    "小组件状态: total=$totalWidgets (${formatSummaries.joinToString(", ")}) registeredProviders=${installedProviders.size} enabled=(${enabledSummaries.joinToString(",")})",
+                )
+                instanceLines.forEach { add(it) }
+            }
+            val resolvedModel = resolveCarModelPreset(
+                vehicle = ui.selectedVehicle,
+                customNames = ui.settings.customVehicleNames,
+                modelOverrides = ui.settings.carModelOverrides,
+            )
+            val hasModelOverride = ui.selectedVehicle?.vinKey?.let { it in ui.settings.carModelOverrides } == true
+            add(
+                "外观与设置: model=${resolvedModel.id}(override=$hasModelOverride) paint=${ui.settings.carPaint.name} theme=${ui.settings.themeMode.name}/${ui.settings.colorPaletteMode.name}/oled=${ui.settings.pureBlackDark} hero=${ui.settings.carHeroDisplayMode.name} rangeStd=${ui.settings.rangeStandard.name} customNames=${ui.settings.customVehicleNames.size}",
+            )
             add(
                 "会话状态: loggedIn=${ui.isLoggedIn} demo=${ui.isDemoMode} hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} phone=${ui.accountPhoneMasked.ifBlank { "(none)" }}",
             )
@@ -2066,6 +2157,7 @@ class VehicleRepository(
         diagnosticLogger.clear()
         probedZhiyunMenuVinKeys.clear()
         probedZhiyunUserInfoVinKeys.clear()
+        lastRawStatePayloadByVin.clear()
         diagnosticLogger.info("DIAG", "logs cleared by user")
     }
 }

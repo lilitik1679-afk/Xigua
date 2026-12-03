@@ -39,14 +39,34 @@
         android:scaleType="fitCenter"
         android:src="@drawable/car_a9l_obsidian_black_widget" />
 
-    <View
+    <FrameLayout
         android:layout_width="40dp"
         android:layout_height="40dp"
-        android:background="@drawable/rui_widget_preview_tile_bg" />
+        android:background="@drawable/rui_widget_preview_tile_bg">
 
-    <View
+        <ImageView
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_gravity="center"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_widget_unlock"
+            android:tint="@color/widget_preview_text"
+            android:tintMode="src_in" />
+    </FrameLayout>
+
+    <FrameLayout
         android:layout_width="40dp"
         android:layout_height="40dp"
         android:layout_marginStart="6dp"
-        android:background="@drawable/rui_widget_preview_tile_bg" />
+        android:background="@drawable/rui_widget_preview_tile_bg">
+
+        <ImageView
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:layout_gravity="center"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_widget_climate"
+            android:tint="@color/widget_preview_text"
+            android:tintMode="src_in" />
+    </FrameLayout>
 </LinearLayout>

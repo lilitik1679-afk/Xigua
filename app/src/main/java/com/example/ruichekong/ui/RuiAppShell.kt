@@ -118,6 +118,7 @@ fun RuiAppShell(
     }
     LaunchedEffect(widgetOpens) {
         widgetOpens?.collect {
+            repository?.diagnosticLogger?.info("NAV", "openControlFromWidget prevTab=${selectedTab.name}")
             openControlTab()
             if (controlListState.firstVisibleItemIndex > 0 || controlListState.firstVisibleItemScrollOffset > 0) {
                 runCatching { controlListState.scrollToItem(0) }
@@ -168,6 +169,9 @@ fun RuiAppShell(
                 selectedIndex = selectedTab.ordinal,
                 onSelect = { index ->
                     val tab = RuiTab.entries[index]
+                    if (tab != selectedTab) {
+                        repository?.diagnosticLogger?.info("NAV", "switchTab from=${selectedTab.name} to=${tab.name}")
+                    }
                     if (tab !in visitedTabs) visitedTabs = visitedTabs + tab
                     selectedTab = tab
                 },

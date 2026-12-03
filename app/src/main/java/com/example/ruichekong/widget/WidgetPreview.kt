@@ -36,6 +36,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.glance.appwidget.ExperimentalGlanceRemoteViewsApi
 import androidx.glance.appwidget.GlanceRemoteViews
 import com.example.ruichekong.MainActivity
+import com.example.ruichekong.RuiXingApp
 import com.example.ruichekong.data.WidgetContentState
 import com.example.ruichekong.ui.theme.RuiHaptics
 import kotlinx.coroutines.CancellationException
@@ -80,6 +81,13 @@ internal fun WidgetPreview(
                 throw e
             } catch (e: Exception) {
                 Log.e("RuiWidget", "小组件预览生成失败", e)
+                runCatching {
+                    RuiXingApp.from(context).diagnosticLogger.error(
+                        "WIDGET",
+                        "inAppPreview failed format=${format.shortCode} size=${size.width.value.toInt()}x${size.height.value.toInt()}dp dark=$dark model=${state.snapshot.carModel.id} paint=${state.snapshot.carPaint.name}",
+                        e,
+                    )
+                }
                 failed = true
             }
         }
