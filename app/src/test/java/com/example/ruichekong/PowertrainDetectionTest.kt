@@ -1176,6 +1176,13 @@ class PowertrainDetectionTest {
                 "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/sentinelSwitch 令牌失效 (401): 请求参数格式不正确",
             ),
         )
+        assertEquals(
+            "二代平台空调协议参数待适配，暂无法远程开启",
+            formatControlFailureMessage(
+                "开启空调 22.0°C",
+                "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确",
+            ),
+        )
     }
 
     @Test
@@ -1405,5 +1412,109 @@ class PowertrainDetectionTest {
         assertEquals(270.0, cleanedSplit.fuelRangeKm!!, 0.01)
         assertEquals(299.0, cleanedSplit.totalRangeKm!!, 0.01)
         assertEquals(299, cleanedSplit.primaryRangeKm(PowertrainType.PHEV, RangeStandard.Dynamic))
+    }
+
+    @Test
+    fun prefersVehicleReportedChargingPowerOverPackEstimateWhileCharging() {
+        val fulwinT9 = VehicleInfo(
+            vin = "LNNB1234567892938",
+            vinKey = "vk_t9_2938",
+            vinMasked = "LNNB*********2938",
+            vehicleName = "T28PHEV_SQRH4J15舒适型",
+            platformRaw = "1",
+            platform = PlatformKind.LEGACY_TSP_V2,
+            supportControl = true,
+        )
+        // 实车日志 20:47:09：交流慢充下发 chargingPower="6.4"，母线估算 packPowerKw=6.15（偏低 0.25 kW）
+        val chargingFrame1 = VehicleState(
+            vinKey = fulwinT9.vinKey,
+            vinMasked = fulwinT9.vinMasked,
+            platform = PlatformKind.LEGACY_TSP_V2,
+            dataTime = "2026-12-03 20:47:07",
+            fetchedAtMs = 1_796_302_029_000L,
+            socPercent = 80,
+            fuelPercent = 8,
+            evRangeDynKm = 77.0,
+            fuelRangeKm = 0.0,
+            totalRangeKm = 0.0,
+            packVoltageV = 386.8,
+            packCurrentA = -15.9,
+            packPowerKw = 6.15,
+            dcStationPowerKw = null,
+            isCharging = true,
+            acGunConnected = true,
+            dcGunConnected = false,
+            remainingChargeMin = 51,
+            rawRedacted = mapOf(
+                "chargingFlag" to "1",
+                "chargingState" to "3",
+                "chargingGun" to "1",
+                "fastChargingGunState" to "0",
+                "chargingPower" to "6.4",
+                "totalVoltage" to "386.8",
+                "totalCurrent" to "-15.9",
+                "remainingCharge" to "51",
+                "electricitySurplus" to "80",
+                "oilSurplus" to "8",
+                "electricitymileage" to "77",
+                "mileageSurplus" to "0",
+                "hhMileage" to 77,
+            ),
+        )
+        val cleaned1 = sanitizeVehicleState(chargingFrame1)
+        assertEquals(6.4, cleaned1.dcStationPowerKw!!, 0.001)
+        assertEquals(6.15, cleaned1.packPowerKw!!, 0.001)
+        assertFalse(cleaned1.dcGunConnected)
+        assertTrue(cleaned1.acGunConnected)
+
+        val snapshot = widgetSnapshotOf(
+            vehicle = fulwinT9,
+            state = cleaned1,
+            settings = RuiUserSettings(),
+            isDemo = false,
+            permissions = emptyList(),
+        )
+        assertEquals(6.4, snapshot.chargingPowerKw!!, 0.001)
+        assertTrue(snapshot.isCharging)
+        assertFalse(snapshot.dcGunConnected)
+
+        // 实车日志 20:47:45：chargingPower="6.3" vs packPowerKw=5.93
+        val cleaned2 = sanitizeVehicleState(
+            chargingFrame1.copy(
+                packVoltageV = 387.4,
+                packCurrentA = -15.3,
+                packPowerKw = 5.927,
+                rawRedacted = chargingFrame1.rawRedacted + ("chargingPower" to "6.3"),
+            ),
+        )
+        assertEquals(6.3, cleaned2.dcStationPowerKw!!, 0.001)
+
+        // 非充电态绝不误读 chargingPower
+        val idle = sanitizeVehicleState(
+            chargingFrame1.copy(
+                isCharging = false,
+                dcStationPowerKw = null,
+                rawRedacted = mapOf("chargingPower" to "6.4"),
+            ),
+        )
+        assertEquals(null, idle.dcStationPowerKw)
+
+        // 交流慢充遇到 0xFF(255) 占位值或 0 时回退至原有 packPowerKw；直流快充 255 kW 正常放行
+        val acSentinel = sanitizeVehicleState(
+            chargingFrame1.copy(
+                dcStationPowerKw = null,
+                dcGunConnected = false,
+                rawRedacted = mapOf("chargingPower" to "255"),
+            ),
+        )
+        assertEquals(null, acSentinel.dcStationPowerKw)
+        val dcFast = sanitizeVehicleState(
+            chargingFrame1.copy(
+                dcStationPowerKw = 240.0,
+                dcGunConnected = true,
+                rawRedacted = mapOf("chargingPower" to "255"),
+            ),
+        )
+        assertEquals(255.0, dcFast.dcStationPowerKw!!, 0.001)
     }
 }

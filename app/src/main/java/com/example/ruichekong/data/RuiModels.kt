@@ -262,6 +262,40 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
     val cleanedCabinTemp = state.cabinTempC?.takeIf { it.isFinite() && it in -35.0..75.0 }
     val cleanedAcTargetTemp = state.acTargetTempC?.takeIf { it.isFinite() && it in 14.0..35.0 }
     val cleanedBatteryTemp = state.batteryTempC?.takeIf { it.isFinite() && it in -35.0..80.0 }
+    // 奇瑞车况原始载荷常直接下发官方口径充电功率（chargingPower，如交流慢充 "6.4" kW），
+    // SDK 默认仅按母线 totalVoltage*totalCurrent 折算 packPowerKw（含 OBC 损耗会低 0.2~0.4 kW），充电中优先采用车端直报功率对齐官方 App。
+    fun parseRawChargingPowerKw(vararg keys: String): Double? {
+        for (k in keys) {
+            val raw = state.rawRedacted[k] ?: continue
+            val n = when (raw) {
+                is Number -> raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()
+                else -> null
+            }
+            if (n != null && n.isFinite() && n > 0.0 && n <= 500.0 && n != 65535.0 &&
+                (n != 255.0 || state.dcGunConnected)
+            ) {
+                return n
+            }
+        }
+        return null
+    }
+    val rawChargingPowerKw = if (state.isCharging) {
+        parseRawChargingPowerKw(
+            "chargingPower",
+            "chargePower",
+            "realTimePower",
+            "dcChargingPower",
+            "acChargingPower",
+        )
+    } else {
+        null
+    }
+    val resolvedChargingPowerKw = if (state.isCharging) {
+        rawChargingPowerKw ?: state.dcStationPowerKw
+    } else {
+        state.dcStationPowerKw
+    }
 
     fun normalizeCoord(lat: Double?, lon: Double?): Pair<Double?, Double?> {
         if (lat == null || lon == null || !lat.isFinite() || !lon.isFinite()) return null to null
@@ -283,6 +317,7 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         fuelPercent = cleanedFuelPct,
         odometerKm = cleanedOdometer,
         batteryTempC = cleanedBatteryTemp,
+        dcStationPowerKw = resolvedChargingPowerKw,
         evRangeDynKm = cleanedEvDyn,
         evRangeWltcKm = cleanedEvWltc,
         evRangeCltcKm = cleanedEvCltc,

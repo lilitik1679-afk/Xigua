@@ -90,6 +90,7 @@ class VehicleRepository(
     private val enrichedDetailVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunMenuVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunUserInfoVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val probedLegacyV2PermsVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val lastRawStatePayloadByVin = ConcurrentHashMap<String, String>()
 
     private fun describeVehicleForLog(v: VehicleInfo): String =
@@ -925,7 +926,7 @@ class VehicleRepository(
             )
             diagnosticLogger.info(
                 "SYNC",
-                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} lock=${state.doorLocked} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
             )
             if (effectivePermissions.isNotEmpty()) {
                 val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
@@ -1300,10 +1301,15 @@ class VehicleRepository(
                 }
             } catch (e: AuthExpiredException) {
                 diagnosticLogger.error("CTRL", "auth/param failed action=${action.javaClass.simpleName}", e)
-                val userMsg = if (e.message?.contains("请求参数格式不正确") == true) {
-                    "当前车型暂不支持该项远控"
-                } else {
-                    "登录已过期，请在「我的」重新登录"
+                val userMsg = when {
+                    e.message?.contains("请求参数格式不正确") == true &&
+                        action is ControlAction.Climate &&
+                        vehicle.platform == PlatformKind.LEGACY_TSP_V2 ->
+                        "二代平台空调协议参数待适配，暂无法远程开启"
+                    e.message?.contains("请求参数格式不正确") == true ->
+                        "当前车型暂不支持该项远控"
+                    else ->
+                        "登录已过期，请在「我的」重新登录"
                 }
                 _uiState.update {
                     it.copy(
@@ -1977,12 +1983,53 @@ class VehicleRepository(
     // ------------------------------------------------------------------
 
     /**
-     * 导出前对尚未采集过控制菜单（969）或用户信息（112）的智云车辆补做一次只读探测（各最多等待 4 秒），
-     * 以便日志直接带回真实车型的只读控制菜单结构与车名信息；绝不下发任何控车指令。
+     * 导出前对尚未采集过只读能力元数据的老平台车辆补做一次只读探测（各最多等待 4 秒），
+     * 以便日志直接带回真实车型的只读控制菜单/权限结构与车名信息；绝不下发任何控车指令。
      */
-    private suspend fun ensureZhiyunMenuProbedBeforeExport() {
+    private suspend fun ensurePlatformProbedBeforeExport() {
         val selected = _uiState.value.selectedVehicle ?: return
-        if (!cherySdk.session.hasZhiyun || selected.platform != PlatformKind.ZHIYUN_V0300 || selected.vin.isBlank()) return
+        if (selected.vin.isBlank()) return
+        if (selected.platform == PlatformKind.LEGACY_TSP_V2 && cherySdk.session.hasNtspSdk) {
+            if (probedLegacyV2PermsVinKeys.add(selected.vinKey)) {
+                val extra = buildMap<String, Any?> {
+                    put("appRoleTypeList", listOf(1))
+                    if (selected.vehicleTypeId.isNotBlank()) {
+                        put("vehicleTypeId", selected.vehicleTypeId)
+                    }
+                }
+                val permOutcome = withTimeoutOrNull(4_000L) {
+                    runCatching {
+                        cherySdk.callLegacyV2Data(
+                            "/cheryAppData/baseData/vehicle/permissionList",
+                            selected.vin,
+                            extra,
+                        ).first
+                    }
+                }
+                when {
+                    permOutcome == null -> {
+                        probedLegacyV2PermsVinKeys.remove(selected.vinKey)
+                        diagnosticLogger.warn("LEGACY_V2_PERMS", "vin=${selected.vinMasked} export-probe timeout")
+                    }
+                    permOutcome.isSuccess -> {
+                        val payload = permOutcome.getOrNull()
+                        diagnosticLogger.info(
+                            "LEGACY_V2_PERMS",
+                            "vin=${selected.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
+                        )
+                    }
+                    else -> {
+                        probedLegacyV2PermsVinKeys.remove(selected.vinKey)
+                        diagnosticLogger.warn(
+                            "LEGACY_V2_PERMS",
+                            "vin=${selected.vinMasked} failed=${permOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                        )
+                    }
+                }
+            }
+            return
+        }
+        if (!cherySdk.session.hasZhiyun || selected.platform != PlatformKind.ZHIYUN_V0300) return
         if (probedZhiyunMenuVinKeys.add(selected.vinKey)) {
             val outcome = withTimeoutOrNull(4_000L) {
                 runCatching { cherySdk.getZhiyunControlMenu(selected.vin).first }
@@ -2131,7 +2178,7 @@ class VehicleRepository(
             val st = ui.vehicleState
             if (st != null) {
                 add(
-                    "最近车况: soc=${st.socPercent} fuel=${st.fuelPercent} evKm=${st.evRangeDynKm} fuelKm=${st.fuelRangeKm} totalKm=${st.totalRangeKm} hvV=${st.packVoltageV} chg=${st.isCharging} lock=${st.doorLocked} eng=${st.engineRunning} ac=${st.acOn} tyres=${st.tyres.size}",
+                    "最近车况: soc=${st.socPercent} fuel=${st.fuelPercent} evKm=${st.evRangeDynKm} fuelKm=${st.fuelRangeKm} totalKm=${st.totalRangeKm} hvV=${st.packVoltageV} chg=${st.isCharging} chgKw=${st.dcStationPowerKw ?: st.packPowerKw} lock=${st.doorLocked} eng=${st.engineRunning} ac=${st.acOn} tyres=${st.tyres.size}",
                 )
             }
             if (!ui.bannerMessage.isNullOrBlank()) {
@@ -2144,12 +2191,12 @@ class VehicleRepository(
     }
 
     suspend fun buildDiagnosticReport(): String = withContext(Dispatchers.IO) {
-        ensureZhiyunMenuProbedBeforeExport()
+        ensurePlatformProbedBeforeExport()
         diagnosticLogger.buildExportReport(buildDiagnosticHeaderLines())
     }
 
     suspend fun exportDiagnosticLogFile(): File = withContext(Dispatchers.IO) {
-        ensureZhiyunMenuProbedBeforeExport()
+        ensurePlatformProbedBeforeExport()
         diagnosticLogger.writeExportFile(context, buildDiagnosticHeaderLines())
     }
 
@@ -2157,6 +2204,7 @@ class VehicleRepository(
         diagnosticLogger.clear()
         probedZhiyunMenuVinKeys.clear()
         probedZhiyunUserInfoVinKeys.clear()
+        probedLegacyV2PermsVinKeys.clear()
         lastRawStatePayloadByVin.clear()
         diagnosticLogger.info("DIAG", "logs cleared by user")
     }
@@ -2185,6 +2233,9 @@ internal fun resolveWireControlAction(
 internal fun formatControlFailureMessage(actionLabel: String, rawMessage: String?): String {
     val trimmed = rawMessage?.trim().orEmpty()
     val prefix = actionLabel.takeIf { it.isNotBlank() } ?: "指令"
+    if (trimmed.contains("/vehicleCommand/airState") && trimmed.contains("请求参数格式不正确")) {
+        return "二代平台空调协议参数待适配，暂无法远程开启"
+    }
     if (trimmed.contains("请求参数格式不正确")) return "当前车型暂不支持该项远控"
     if (trimmed.contains("dtsp:/") || trimmed.contains("/cheryApp") || trimmed.contains("/asc/")) {
         return "${prefix}执行失败，请稍后重试"
