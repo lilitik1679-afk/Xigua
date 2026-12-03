@@ -207,7 +207,7 @@ internal fun formatWidgetControlFailureNotice(commandLabel: String, progressMess
     val msg = progressMessage?.trim().orEmpty()
     return when {
         msg.contains("登录凭证已自动刷新") -> "凭证已刷新，请再点一次"
-        msg.contains("登录已过期") || msg.contains("重新登录") -> "登录已过期，请打开瑞行"
+        msg.contains("登录已过期") || msg.contains("重新登录") -> "登录已过期，请打开西瓜"
         msg.contains("空调协议参数待适配") -> "二代空调协议待适配"
         msg.contains("远程启停协议参数待适配") -> "二代启停协议待适配"
         msg.contains("协议参数待适配") -> "二代${commandLabel}待适配"

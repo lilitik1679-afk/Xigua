@@ -184,9 +184,9 @@ class RuiWidgetSyncWorker(
         } catch (e: AuthExpiredException) {
             app.diagnosticLogger.error("WIDGET", "后台同步鉴权异常 source=${source.name}", e)
             val msg = if (e.message?.contains("attachLegacyV2Capture") == true) {
-                "二代平台凭证缺失，请打开瑞行重新用奇瑞账号登录"
+                "二代平台凭证缺失，请打开西瓜重新用奇瑞账号登录"
             } else {
-                "登录已过期，请打开瑞行重新登录"
+                "登录已过期，请打开西瓜重新登录"
             }
             notify(app, snapshot.vehicleKey, snapshot.isDemo, msg, 10 * 60_000L)
             Result.success()

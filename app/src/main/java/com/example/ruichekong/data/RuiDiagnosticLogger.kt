@@ -361,7 +361,7 @@ class RuiDiagnosticLogger(
         val lastCrash = entries.lastOrNull { it.contains(" [ERROR] [CRASH] ") }
         val now = formatTimestamp(System.currentTimeMillis())
         return buildString {
-            appendLine("=== 瑞行诊断日志（已自动脱敏） ===")
+            appendLine("=== 西瓜诊断日志（已自动脱敏） ===")
             appendLine("导出时间: $now")
             headerLines.forEach { line ->
                 appendLine(RuiLogSanitizer.sanitizeText(line))

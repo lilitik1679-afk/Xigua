@@ -135,7 +135,7 @@ class DiagnosticLoggerTest {
             val report = reloaded.buildExportReport(
                 headerLines = listOf("测试头: vin=LVVDB11B0PD000801 token=secret123"),
             )
-            assertTrue(report.contains("瑞行诊断日志"))
+            assertTrue(report.contains("西瓜诊断日志"))
             assertTrue(report.contains("LVVD*********0801"))
             assertFalse(report.contains("LVVDB11B0PD000801"))
             assertFalse(report.contains("secret123"))

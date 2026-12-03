@@ -625,12 +625,12 @@ private fun DiagnosticLogDialog(
                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_STREAM, uri)
-                        putExtra(Intent.EXTRA_SUBJECT, "瑞行诊断日志")
-                        putExtra(Intent.EXTRA_TEXT, "瑞行脱敏诊断日志，请查收附件。")
-                        clipData = ClipData.newRawUri("瑞行诊断日志", uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "西瓜诊断日志")
+                        putExtra(Intent.EXTRA_TEXT, "西瓜脱敏诊断日志，请查收附件。")
+                        clipData = ClipData.newRawUri("西瓜诊断日志", uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    val chooser = Intent.createChooser(shareIntent, "发送瑞行诊断日志").apply {
+                    val chooser = Intent.createChooser(shareIntent, "发送西瓜诊断日志").apply {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
@@ -723,7 +723,7 @@ private fun DiagnosticLogDialog(
                             val report = repository.buildDiagnosticReport()
                             val cm = context.getSystemService(ClipboardManager::class.java)
                             checkNotNull(cm) { "clipboard unavailable" }
-                            cm.setPrimaryClip(ClipData.newPlainText("瑞行诊断日志", report))
+                            cm.setPrimaryClip(ClipData.newPlainText("西瓜诊断日志", report))
                         }.onSuccess {
                             feedback = "已复制完整日志，可直接粘贴发送"
                             feedbackIsError = false

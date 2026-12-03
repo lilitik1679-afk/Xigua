@@ -240,7 +240,7 @@ private fun StartupPermissionPromptDialog(
             )
         }
         Text(
-            text = "瑞行不申请手机定位、通讯录、相册或麦克风权限；首页停车地图仅读取车辆自身上报位置。",
+            text = "西瓜不申请手机定位、通讯录、相册或麦克风权限；首页停车地图仅读取车辆自身上报位置。",
             style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
         )

@@ -396,7 +396,7 @@ fun WidgetCenterScreen(
             ) {
                 RuiShowroomToggleRow(
                     title = "后台自动同步",
-                    summary = "关闭瑞行后，桌面仍会定时更新车况",
+                    summary = "关闭西瓜后，桌面仍会定时更新车况",
                     checked = uiState.settings.widgetAutoSyncActive,
                     onCheckedChange = { enabled ->
                         repository?.updateSettings { it.copy(widgetAutoSyncActive = enabled) }

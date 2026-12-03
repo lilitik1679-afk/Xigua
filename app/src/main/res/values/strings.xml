@@ -1,9 +1,9 @@
 <resources>
-    <string name="app_name">瑞行</string>
-    <string name="widget_dashboard_name">瑞行 · 车控卡</string>
-    <string name="widget_description">瑞行极简车况与快捷控车桌面小组件</string>
-    <string name="widget_strip_name">瑞行 · 快捷控车</string>
+    <string name="app_name">西瓜</string>
+    <string name="widget_dashboard_name">西瓜 · 车控卡</string>
+    <string name="widget_description">西瓜极简车况与快捷控车桌面小组件</string>
+    <string name="widget_strip_name">西瓜 · 快捷控车</string>
     <string name="widget_strip_description">查看续航与停车状态，使用常用控车按钮</string>
-    <string name="widget_compact_name">瑞行 · 实车卡</string>
+    <string name="widget_compact_name">西瓜 · 实车卡</string>
     <string name="widget_compact_description">查看车辆外观、续航与停车状态</string>
 </resources>
