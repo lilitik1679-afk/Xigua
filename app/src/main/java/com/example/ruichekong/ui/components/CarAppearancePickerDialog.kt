@@ -1,6 +1,5 @@
 package com.example.ruichekong.ui.components
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -22,6 +22,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -33,6 +34,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -60,8 +62,8 @@ fun formatCarAppearanceTrailing(
 
 /**
  * 奇瑞官网全系 28 款车型外观选择器（首页车辆设置与「我的」页共用）：
+ * - 全系 28 款车型均支持 8 色棚拍车漆实时切换（两行四列色卡，保留原车轮毂/格栅/车灯/阴影）
  * - 按风云 / 瑞虎 / 艾瑞泽 / QQ 四大序列分页，双列缩略图直观挑选
- * - 选中风云 A9L 时自动展开 6 款官方车身漆色圆点
  * - 支持一键恢复按当前实车名/内部代号自动匹配
  */
 @Composable
@@ -84,11 +86,12 @@ fun CarAppearancePickerDialog(
     val modelsInSeries = remember(activeSeries) {
         CarModelPreset.entries.filter { it.series == activeSeries }
     }
+    val paintRows = remember { CarPaintStyle.entries.chunked(4) }
 
     RuiLiquidDialog(
         onDismissRequest = onDismiss,
         title = "车型外观",
-        message = "同步用于首页展厅与桌面小组件，均取自奇瑞官网前 3/4 棚拍图。",
+        message = "同步用于首页展厅与桌面小组件，全系 28 款车型支持 8 色车身换漆。",
         confirmText = "完成",
         onConfirm = onDismiss,
         dismissText = if (isManuallyOverridden) "恢复自动" else null,
@@ -101,9 +104,15 @@ fun CarAppearancePickerDialog(
             null
         },
     ) {
-        // 1. 当前选中车型展厅实时预览
-        val previewRes = selectedModel.widgetDrawableRes(selectedPaint)
-        val previewBitmap by rememberCachedCarBitmap(previewRes)
+        // 1. 当前选中车型 + 漆色展厅实时预览（保留上一帧避免切色瞬间闪白）
+        val previewBitmap by rememberCachedCarBitmap(selectedModel, selectedPaint, isWidget = true)
+        var lastReadyPreview by remember { mutableStateOf<ImageBitmap?>(null) }
+        SideEffect {
+            if (previewBitmap != null) {
+                lastReadyPreview = previewBitmap
+            }
+        }
+        val activePreview = previewBitmap ?: lastReadyPreview
         val previewShape = RoundedCornerShape(18.dp)
         val borderBrush = remember(scheme, isDark) { ruiTactileBorderBrush(scheme, isDark) }
         val floorColor = scheme.onSurface
@@ -160,10 +169,10 @@ fun CarAppearancePickerDialog(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                previewBitmap?.let { bmp ->
+                activePreview?.let { bmp ->
                     Image(
                         bitmap = bmp,
-                        contentDescription = "${selectedModel.label} 实车预览",
+                        contentDescription = "${selectedModel.label} ${selectedPaint.label} 实车预览",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth(0.86f)
@@ -173,52 +182,63 @@ fun CarAppearancePickerDialog(
             }
         }
 
-        // 2. 风云 A9L 专属官方 6 色漆面切换条
-        AnimatedVisibility(visible = selectedModel.supportsCustomPaint) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 2.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "风云 A9L 车漆 · ${selectedPaint.label}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+        // 2. 全系 8 色棚拍车漆切换（2 行 × 4 列，热区均 ≥ 48dp）
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 2.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "车身漆色 · ${selectedPaint.label}",
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            paintRows.forEach { rowPaints ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CarPaintStyle.entries.forEach { paint ->
+                    rowPaints.forEach { paint ->
                         val isCurrent = paint == selectedPaint
-                        val interaction = remember { MutableInteractionSource() }
-                        Box(
+                        val interaction = remember(paint) { MutableInteractionSource() }
+                        val itemShape = RoundedCornerShape(14.dp)
+                        Column(
                             modifier = Modifier
-                                .size(48.dp)
-                                .ruiPressScale(interaction, pressedScale = 0.90f)
-                                .clip(CircleShape)
+                                .weight(1f)
+                                .defaultMinSize(minWidth = 48.dp, minHeight = 56.dp)
+                                .ruiPressScale(interaction, pressedScale = 0.92f)
+                                .clip(itemShape)
+                                .background(
+                                    if (isCurrent) {
+                                        scheme.secondaryContainer.copy(alpha = if (isDark) 0.55f else 0.72f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                )
                                 .semantics {
                                     contentDescription = paint.label
                                     selected = isCurrent
                                 }
                                 .clickable(
                                     interactionSource = interaction,
-                                    indication = ripple(bounded = false, radius = 24.dp),
+                                    indication = ripple(),
                                     role = Role.RadioButton,
                                     onClick = {
                                         RuiHaptics.tick(view)
                                         onSelectPaint(paint)
                                     },
-                                ),
-                            contentAlignment = Alignment.Center,
+                                )
+                                .padding(vertical = 6.dp, horizontal = 2.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(if (isCurrent) 30.dp else 26.dp)
+                                    .size(if (isCurrent) 28.dp else 26.dp)
                                     .then(
                                         if (isCurrent) {
                                             Modifier
@@ -226,14 +246,25 @@ fun CarAppearancePickerDialog(
                                                 .padding(3.dp)
                                         } else {
                                             Modifier.border(
-                                                0.75.dp,
-                                                scheme.outlineVariant.copy(alpha = 0.65f),
+                                                1.dp,
+                                                scheme.outline.copy(alpha = if (isDark) 0.45f else 0.35f),
                                                 CircleShape,
                                             )
                                         },
                                     )
                                     .clip(CircleShape)
                                     .background(Color(paint.swatchArgb)),
+                            )
+                            Text(
+                                text = paint.label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                ),
+                                color = if (isCurrent) scheme.onSecondaryContainer else scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -252,7 +283,7 @@ fun CarAppearancePickerDialog(
             },
         )
 
-        // 4. 双列官方车型棚拍缩略图网格
+        // 4. 双列官方车型棚拍缩略图网格（网格保持原厂标准图直出，浏览切换零等待）
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -265,7 +296,6 @@ fun CarAppearancePickerDialog(
                     pair.forEach { preset ->
                         CarModelGridTile(
                             preset = preset,
-                            paint = selectedPaint,
                             isSelected = preset == selectedModel,
                             onClick = {
                                 RuiHaptics.tick(view)
@@ -286,7 +316,6 @@ fun CarAppearancePickerDialog(
 @Composable
 private fun CarModelGridTile(
     preset: CarModelPreset,
-    paint: CarPaintStyle,
     isSelected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -294,7 +323,7 @@ private fun CarModelGridTile(
     val scheme = MaterialTheme.colorScheme
     val isDark = LocalDarkTheme.current
     val interaction = remember { MutableInteractionSource() }
-    val thumbBitmap by rememberCachedCarBitmap(preset.widgetDrawableRes(paint))
+    val thumbBitmap by rememberCachedCarBitmap(preset.widgetDrawableRes(CarPaintStyle.ObsidianBlack))
     val tileShape = RoundedCornerShape(16.dp)
 
     val containerColor = when {

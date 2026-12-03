@@ -339,7 +339,7 @@ enum class ColorPaletteMode(val label: String) {
 }
 
 /**
- * 首页与小组件官方棚拍车身漆色（覆盖奇瑞风云 A9L 官网全系 6 色）。
+ * 首页与小组件官方棚拍车身漆色（全系 28 款奇瑞车型通用 8 色展厅漆面）。
  */
 enum class CarPaintStyle(
     val label: String,
@@ -348,7 +348,9 @@ enum class CarPaintStyle(
     ObsidianBlack("墨石黑", 0xFF1A1D21L),
     BasaltGrey("玄武灰", 0xFF5A6068L),
     StarSilver("星瀚银", 0xFFB8BDC5L),
+    PearlWhite("珠光白", 0xFFF2F3F5L),
     AuroraGreen("极光绿", 0xFF294A40L),
+    SapphireBlue("宝石蓝", 0xFF1F4278L),
     CherryRed("车厘子红", 0xFF6F202AL),
     CouturePurple("高定紫", 0xFF4B3D5DL),
 }
@@ -364,49 +366,59 @@ enum class CarModelSeries(val label: String) {
 }
 
 /**
- * 奇瑞官网统一前 3/4 透明底棚拍车型预设（覆盖奇瑞主站、风云、QQ 官网全系 28 款官方车型）。
+ * 奇瑞官网统一前 3/4 透明底棚拍车型预设（覆盖奇瑞主站、风云、QQ 官网全系 28 款官方车型，全系支持 8 色车身换漆）。
  */
 enum class CarModelPreset(
     val id: String,
     val label: String,
     val series: CarModelSeries,
-    val supportsCustomPaint: Boolean = false,
+    val nativePaint: CarPaintStyle? = CarPaintStyle.ObsidianBlack,
+    val supportsCustomPaint: Boolean = true,
 ) {
     // 风云序列（6 款）
-    FulwinA9L("fulwin_a9l", "风云 A9L", CarModelSeries.Fulwin, supportsCustomPaint = true),
-    FulwinA9("fulwin_a9", "风云 A9", CarModelSeries.Fulwin),
-    FulwinT11("fulwin_t11", "风云 T11", CarModelSeries.Fulwin),
-    FulwinT9L("fulwin_t9l", "风云 T9L", CarModelSeries.Fulwin),
-    FulwinT9("fulwin_t9", "风云 T9", CarModelSeries.Fulwin),
-    FulwinT7("fulwin_t7", "风云 T7", CarModelSeries.Fulwin),
+    FulwinA9L("fulwin_a9l", "风云 A9L", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinA9("fulwin_a9", "风云 A9", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinT11("fulwin_t11", "风云 T11", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinT9L("fulwin_t9l", "风云 T9L", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinT9("fulwin_t9", "风云 T9", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinT7("fulwin_t7", "风云 T7", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
 
     // 瑞虎序列（14 款）
-    Tiggo9("tiggo9", "瑞虎 9", CarModelSeries.Tiggo),
-    Tiggo9X("tiggo9x", "瑞虎 9X", CarModelSeries.Tiggo),
-    Tiggo8Tiger("tiggo8_tiger", "瑞虎 8 虎款", CarModelSeries.Tiggo),
-    Tiggo8Leopard("tiggo8_leopard", "瑞虎 8 豹款", CarModelSeries.Tiggo),
-    Tiggo8Plus("tiggo8_plus", "瑞虎 8 PLUS", CarModelSeries.Tiggo),
-    Tiggo8Pro("tiggo8_pro", "瑞虎 8 PRO", CarModelSeries.Tiggo),
-    Tiggo8Zhuoyue("tiggo8_zhuoyue", "瑞虎 8 卓越版", CarModelSeries.Tiggo),
-    Tiggo7L("tiggo7l", "瑞虎 7L", CarModelSeries.Tiggo),
-    Tiggo7("tiggo7", "瑞虎 7", CarModelSeries.Tiggo),
-    Tiggo7Plus("tiggo7_plus", "瑞虎 7 PLUS", CarModelSeries.Tiggo),
-    Tiggo7Gaoneng("tiggo7_gaoneng", "瑞虎 7 高能版", CarModelSeries.Tiggo),
-    Tiggo5x("tiggo5x", "瑞虎 5x 高能版", CarModelSeries.Tiggo),
-    Tiggo5Yundong("tiggo5_yundong", "瑞虎 5 运动版", CarModelSeries.Tiggo),
-    Tiggo5xZhuoyue("tiggo5x_zhuoyue", "瑞虎 5x 卓越版", CarModelSeries.Tiggo),
+    Tiggo9("tiggo9", "瑞虎 9", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo9X("tiggo9x", "瑞虎 9X", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo8Tiger("tiggo8_tiger", "瑞虎 8 虎款", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo8Leopard("tiggo8_leopard", "瑞虎 8 豹款", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo8Plus("tiggo8_plus", "瑞虎 8 PLUS", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo8Pro("tiggo8_pro", "瑞虎 8 PRO", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo8Zhuoyue("tiggo8_zhuoyue", "瑞虎 8 卓越版", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.BasaltGrey),
+    Tiggo7L("tiggo7l", "瑞虎 7L", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo7("tiggo7", "瑞虎 7", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo7Plus("tiggo7_plus", "瑞虎 7 PLUS", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo7Gaoneng("tiggo7_gaoneng", "瑞虎 7 高能版", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Tiggo5x("tiggo5x", "瑞虎 5x 高能版", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.BasaltGrey),
+    Tiggo5Yundong("tiggo5_yundong", "瑞虎 5 运动版", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.BasaltGrey),
+    Tiggo5xZhuoyue("tiggo5x_zhuoyue", "瑞虎 5x 卓越版", CarModelSeries.Tiggo, nativePaint = CarPaintStyle.BasaltGrey),
 
     // 艾瑞泽序列（4 款）
-    Arrizo8Pro("arrizo8_pro", "艾瑞泽 8 PRO", CarModelSeries.Arrizo),
-    Arrizo8("arrizo8", "艾瑞泽 8", CarModelSeries.Arrizo),
-    Arrizo7("arrizo7", "艾瑞泽 7", CarModelSeries.Arrizo),
-    Arrizo5("arrizo5", "艾瑞泽 5", CarModelSeries.Arrizo),
+    Arrizo8Pro("arrizo8_pro", "艾瑞泽 8 PRO", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Arrizo8("arrizo8", "艾瑞泽 8", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Arrizo7("arrizo7", "艾瑞泽 7", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
+    Arrizo5("arrizo5", "艾瑞泽 5", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
 
     // QQ 新能源序列（4 款）
-    Qq3("qq3", "全新 QQ3", CarModelSeries.Qq),
-    QqXiaoMaYi("qq_xiaomayi", "QQ 小蚂蚁", CarModelSeries.Qq),
-    QqDuoMi("qq_duomi", "QQ 多米", CarModelSeries.Qq),
-    QqBingQiLin("qq_bingqilin", "QQ 冰淇淋", CarModelSeries.Qq);
+    Qq3("qq3", "全新 QQ3", CarModelSeries.Qq, nativePaint = CarPaintStyle.PearlWhite),
+    QqXiaoMaYi("qq_xiaomayi", "QQ 小蚂蚁", CarModelSeries.Qq, nativePaint = null),
+    QqDuoMi("qq_duomi", "QQ 多米", CarModelSeries.Qq, nativePaint = CarPaintStyle.PearlWhite),
+    QqBingQiLin("qq_bingqilin", "QQ 冰淇淋", CarModelSeries.Qq, nativePaint = null);
+
+    /**
+     * 当前车型与目标车漆是否已有原厂直出棚拍图（命中时跳过实时换漆，零计算、零额外 IPC 负载）。
+     * 风云 A9L 保留全部 6 张官网原厂分色图；其余车型在选中原厂底色时直出原图。
+     */
+    fun usesNativeDrawable(paint: CarPaintStyle): Boolean = when (this) {
+        FulwinA9L -> paint != CarPaintStyle.PearlWhite && paint != CarPaintStyle.SapphireBlue
+        else -> nativePaint == paint
+    }
 
     companion object {
         fun fromStored(raw: String?): CarModelPreset? {

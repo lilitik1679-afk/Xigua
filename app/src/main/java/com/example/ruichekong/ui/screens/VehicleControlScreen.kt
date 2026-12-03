@@ -134,7 +134,6 @@ import com.example.ruichekong.ui.components.expressive.ruiTactileBorderBrush
 import com.example.ruichekong.ui.components.expressive.ruiTactileSurfaceBrush
 import com.example.ruichekong.ui.components.formatCarAppearanceTrailing
 import com.example.ruichekong.ui.components.glass.RuiLiquidDialog
-import com.example.ruichekong.ui.components.heroDrawableRes
 import com.example.ruichekong.ui.components.icons.RuiIcons
 import com.example.ruichekong.ui.components.rememberCachedCarBitmap
 import com.example.ruichekong.ui.theme.LocalDarkTheme
@@ -1056,8 +1055,7 @@ private fun StudioHeroStage(
         }
     }
 
-    val carDrawableRes = carModel.heroDrawableRes(carPaint)
-    val heroBitmap by rememberCachedCarBitmap(carDrawableRes)
+    val heroBitmap by rememberCachedCarBitmap(carModel, carPaint, isWidget = false)
     val bitmapReady = heroBitmap != null
 
     val useDriveInMotion = displayMode == CarHeroDisplayMode.DriveInMotion && !reducedMotion
@@ -1952,7 +1950,7 @@ private fun RightRangeBentoCard(
     val levelPercent = if (powertrain == PowertrainType.BEV) socPct else fuelPct
     val rightMainNumber = when {
         powertrain == PowertrainType.BEV -> socPct?.toString() ?: "--"
-        phevFuelRangeMissing -> fuelPct?.toString() ?: "--"
+        phevFuelRangeMissing -> fuelPct.toString()
         else -> totalRange?.toString() ?: "--"
     }
 

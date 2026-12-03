@@ -10,8 +10,6 @@ import com.example.ruichekong.data.RuiPreferencesStore
 import com.example.ruichekong.data.VehicleRepository
 import com.example.ruichekong.data.resolveCarModelPreset
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
-import com.example.ruichekong.ui.components.heroDrawableRes
-import com.example.ruichekong.ui.components.widgetDrawableRes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,8 +75,8 @@ class RuiXingApp : Application() {
                     customNames = settings.customVehicleNames,
                     modelOverrides = settings.carModelOverrides,
                 )
-                RuiCarBitmapCache.preload(this@RuiXingApp, model.heroDrawableRes(settings.carPaint))
-                RuiCarBitmapCache.preload(this@RuiXingApp, model.widgetDrawableRes(settings.carPaint))
+                RuiCarBitmapCache.preload(this@RuiXingApp, model, settings.carPaint, isWidget = false)
+                RuiCarBitmapCache.preload(this@RuiXingApp, model, settings.carPaint, isWidget = true)
             }
         }
         appScope.launch {

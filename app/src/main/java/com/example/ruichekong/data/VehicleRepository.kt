@@ -25,8 +25,6 @@ import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import com.chery.sdk.crypto.CheryCrypto
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
-import com.example.ruichekong.ui.components.heroDrawableRes
-import com.example.ruichekong.ui.components.widgetDrawableRes
 import com.example.ruichekong.widget.RuiCarWidgetUpdater
 import com.example.ruichekong.widget.RuiWidgetScheduler
 import kotlinx.coroutines.CancellationException
@@ -275,8 +273,8 @@ class VehicleRepository(
         )
         appScope.launch {
             runCatching {
-                RuiCarBitmapCache.preload(context, model.heroDrawableRes(settings.carPaint))
-                RuiCarBitmapCache.preload(context, model.widgetDrawableRes(settings.carPaint))
+                RuiCarBitmapCache.preload(context, model, settings.carPaint, isWidget = false)
+                RuiCarBitmapCache.preload(context, model, settings.carPaint, isWidget = true)
             }
         }
     }
@@ -1739,8 +1737,8 @@ class VehicleRepository(
             )
             appScope.launch {
                 runCatching {
-                    RuiCarBitmapCache.preload(context, nextModel.heroDrawableRes(nextPaint))
-                    RuiCarBitmapCache.preload(context, nextModel.widgetDrawableRes(nextPaint))
+                    RuiCarBitmapCache.preload(context, nextModel, nextPaint, isWidget = false)
+                    RuiCarBitmapCache.preload(context, nextModel, nextPaint, isWidget = true)
                 }
             }
         }

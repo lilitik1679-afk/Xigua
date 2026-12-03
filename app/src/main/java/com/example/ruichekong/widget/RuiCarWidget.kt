@@ -74,6 +74,7 @@ import com.example.ruichekong.data.effectiveWidgetSlots
 import com.example.ruichekong.data.resolveDashboardMetrics
 import com.example.ruichekong.data.summarizeDoorsState
 import com.example.ruichekong.data.summarizeWindowsState
+import com.example.ruichekong.ui.components.RuiCarBitmapCache
 import com.example.ruichekong.ui.components.widgetDrawableRes
 import com.example.ruichekong.ui.theme.RuiDarkColorScheme
 import com.example.ruichekong.ui.theme.RuiLightColorScheme
@@ -444,8 +445,16 @@ private fun Range(snapshot: CachedWidgetSnapshot, size: Int) {
 
 @Composable
 internal fun Car(snapshot: CachedWidgetSnapshot, modifier: GlanceModifier) {
+    val context = LocalContext.current
+    val provider = if (snapshot.carModel.usesNativeDrawable(snapshot.carPaint)) {
+        ImageProvider(snapshot.carModel.widgetDrawableRes(snapshot.carPaint))
+    } else {
+        RuiCarBitmapCache.loadWidgetAndroidBitmapSync(context, snapshot.carModel, snapshot.carPaint)
+            ?.let { ImageProvider(it) }
+            ?: ImageProvider(snapshot.carModel.widgetDrawableRes(snapshot.carPaint))
+    }
     Image(
-        ImageProvider(snapshot.carModel.widgetDrawableRes(snapshot.carPaint)),
+        provider = provider,
         contentDescription = null,
         modifier = modifier,
         contentScale = ContentScale.Fit,

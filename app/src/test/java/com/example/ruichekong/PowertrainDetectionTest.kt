@@ -118,12 +118,13 @@ class PowertrainDetectionTest {
     }
 
     @Test
-    fun supportsSixOfficialPaintsAndCabinThermalStateTransitions() {
-        assertEquals(6, CarPaintStyle.entries.size)
+    fun supportsEightStudioPaintsAndCabinThermalStateTransitions() {
+        assertEquals(8, CarPaintStyle.entries.size)
         assertEquals(
-            listOf("墨石黑", "玄武灰", "星瀚银", "极光绿", "车厘子红", "高定紫"),
+            listOf("墨石黑", "玄武灰", "星瀚银", "珠光白", "极光绿", "宝石蓝", "车厘子红", "高定紫"),
             CarPaintStyle.entries.map { it.label },
         )
+        assertTrue(CarModelPreset.entries.all { it.supportsCustomPaint })
 
         val idle = CabinComfortState()
         assertFalse(idle.hasAnyActive)
