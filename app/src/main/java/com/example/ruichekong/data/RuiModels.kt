@@ -1,0 +1,1867 @@
+package com.example.ruichekong.data
+
+import androidx.compose.runtime.Immutable
+import com.chery.sdk.CommandTicket
+import com.chery.sdk.ControlEventType
+import com.chery.sdk.PermissionNode
+import com.chery.sdk.PlatformKind
+import com.chery.sdk.SeatPosition as SdkSeatPosition
+import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
+import com.chery.sdk.TyreSnapshot
+import com.chery.sdk.VehicleInfo
+import com.chery.sdk.VehicleState
+import java.util.Locale
+import kotlin.math.roundToInt
+
+internal data class WindowStateSummary(val openCount: Int, val ventCount: Int, val closedCount: Int) {
+    val isAllClosed get() = closedCount == 4
+    val isVentOnly get() = openCount == 0 && ventCount > 0
+    val label get() = when {
+        openCount > 0 -> "${openCount} 扇车窗未关"
+        isVentOnly -> "车窗通风中"
+        isAllClosed -> "车窗已关"
+        else -> "车窗状态未知"
+    }
+}
+
+internal fun summarizeWindowsState(windowsState: Map<String, String>): WindowStateSummary {
+    val reports = listOf("fl", "fr", "rl", "rr").map { windowsState[it]?.trim()?.lowercase(Locale.ROOT) }
+    return WindowStateSummary(reports.count { it == "open" }, reports.count { it == "vent" }, reports.count { it == "closed" })
+}
+
+internal data class DoorStateSummary(val openDoorsCount: Int, val trunkOpen: Boolean, val hoodOpen: Boolean) {
+    val hasAnyOpen get() = openDoorsCount > 0 || trunkOpen || hoodOpen
+    val label get() = when {
+        trunkOpen -> "尾门未关"
+        hoodOpen -> "前舱盖未关"
+        openDoorsCount > 1 -> "$openDoorsCount 扇车门未关"
+        openDoorsCount == 1 -> "车门未关"
+        else -> "门盖已闭"
+    }
+}
+
+internal fun summarizeDoorsState(doorsOpen: Map<String, Boolean>): DoorStateSummary =
+    DoorStateSummary(
+        openDoorsCount = listOf("fl", "fr", "rl", "rr").count { doorsOpen[it] == true },
+        trunkOpen = doorsOpen["trunk"] == true,
+        hoodOpen = doorsOpen["hood"] == true,
+    )
+
+/**
+ * 将奇瑞 NTSP / 智云多口径胎压归一化为标准 bar：
+ * - 支持显式识别服务端下发的 tyreUnit（kPa / psi / bar），如智云艾瑞泽 8 上报 tyreUnit="kPa"、lFrontTyre="251" → 2.51 bar；
+ * - 未提供 tyreUnit 时自动区分 bar（0.5..5.5）、0.1 bar（10..55）与 kPa（55..550）；
+ * - 无有效 bar 时回退读取 kpa / 100.0；
+ * - 过滤熄火休眠 0.0、CAN 无效占位（255 满四轮或超范围值），防止误报「0.0 bar 偏低」或「251.0 bar」。
+ */
+internal fun effectiveTyreBar(
+    tyre: TyreSnapshot?,
+    allTyresAre255Sentinel: Boolean = false,
+    rawTyreUnit: String? = null,
+): Double? {
+    if (tyre == null) return null
+    val unit = rawTyreUnit?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    val rawBar = tyre.bar?.takeIf { it.isFinite() }
+    val fromBar = when {
+        rawBar == null -> null
+        unit.contains("psi") -> {
+            if (rawBar in 7.0..80.0) rawBar * 0.0689476
+            else if (rawBar in 0.5..5.5) rawBar
+            else null
+        }
+        unit.contains("kpa") -> {
+            when {
+                rawBar in 50.0..550.0 -> {
+                    if (allTyresAre255Sentinel && rawBar == 255.0 && tyre.kpa == null) null else rawBar / 100.0
+                }
+                rawBar in 0.5..5.5 -> rawBar
+                else -> null
+            }
+        }
+        rawBar in 0.5..5.5 -> rawBar
+        rawBar in 10.0..55.0 -> rawBar / 10.0
+        rawBar in 55.0..550.0 -> {
+            if (allTyresAre255Sentinel && rawBar == 255.0 && tyre.kpa == null) null else rawBar / 100.0
+        }
+        else -> null
+    }
+    if (fromBar != null && fromBar in 0.5..5.5) return fromBar
+    val rawKpa = tyre.kpa
+    if (rawKpa != null) {
+        if (allTyresAre255Sentinel && rawKpa == 255 && rawBar == null) return null
+        val converted = when {
+            rawKpa in 50..550 -> rawKpa / 100.0
+            rawKpa in 10..55 -> rawKpa / 10.0
+            else -> null
+        }
+        if (converted != null && converted in 0.5..5.5) return converted
+    }
+    return null
+}
+
+internal fun isAllTyres255Sentinel(tyres: Map<String, TyreSnapshot>): Boolean {
+    if (tyres.isEmpty()) return false
+    val vals = tyres.values.mapNotNull { it.bar ?: it.kpa?.toDouble() }
+    return vals.isNotEmpty() && vals.all { it == 255.0 }
+}
+
+internal data class TyreSummary(val minBar: Double?, val maxBar: Double?, val alertLabel: String) {
+    val hasAlert get() = alertLabel.isNotEmpty()
+    val displayLabel: String
+        get() {
+            if (hasAlert) return alertLabel
+            val lo = minBar
+            val hi = maxBar
+            if (lo == null || hi == null) return "—"
+            val loText = String.format(Locale.ROOT, "%.1f", lo)
+            val hiText = String.format(Locale.ROOT, "%.1f", hi)
+            return if (loText == hiText) "$loText bar" else "$loText–$hiText"
+        }
+}
+
+internal fun summarizeTyresState(tyres: Map<String, TyreSnapshot>): TyreSummary {
+    val names = listOf("fl" to "左前", "fr" to "右前", "rl" to "左后", "rr" to "右后")
+    val all255 = isAllTyres255Sentinel(tyres)
+    val bars = mutableListOf<Double>()
+    var alert = ""
+    for ((key, name) in names) {
+        val tyre = tyres[key] ?: continue
+        val bar = effectiveTyreBar(tyre, all255)
+        if (bar != null) bars += bar
+        if (alert.isNotEmpty()) continue
+        val code = tyre.alarm?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val flagged = code.isNotEmpty() && code !in setOf("0", "normal", "ok", "正常", "255", "65535")
+        alert = when {
+            bar != null && (bar < 2.0 || bar > 3.1) -> "$name ${String.format(Locale.ROOT, "%.1f", bar)}"
+            flagged -> "${name}异常"
+            else -> ""
+        }
+    }
+    return TyreSummary(bars.minOrNull(), bars.maxOrNull(), alert)
+}
+
+/**
+ * 统一清洗来自 NTSP / 智云（911/910）的车况遥测，拦截 CAN 占位哨兵值与单位异常：
+ * - 胎压支持 kPa/bar 自动归一化，剔除休眠 0.0 与全 255 无效值；
+ * - 车内温度剔除 -40°C / 87.5°C / 127°C / 215°C 等越界 CAN 偏移值；
+ * - 油量/电量限定 0..100，若燃油续航明显大于 50km 而油量百分比为 0（智云未报占比）则置空避免误显空油箱；
+ * - 百公里油耗限定 0.5..45.0 L/100km（拦截 SDK allow255=true 放过的 255.0L 哨兵值与 0.0L）；
+ * - 续航、里程、油后里程与坐标微度（1e6）统一归一化。
+ */
+fun sanitizeVehicleState(state: VehicleState): VehicleState {
+    val all255Tyres = isAllTyres255Sentinel(state.tyres)
+    val rawTyreUnit = state.rawRedacted["tyreUnit"]?.toString()
+    val cleanedTyres = buildMap {
+        state.tyres.forEach { (key, snap) ->
+            val normBar = effectiveTyreBar(snap, all255Tyres, rawTyreUnit)
+            val normKpa = snap.kpa?.takeIf { !(all255Tyres && it == 255) && it in 50..550 }
+                ?: normBar?.let { (it * 100.0).roundToInt() }
+            val normTemp = snap.tempC?.takeIf { it.isFinite() && it in -35.0..120.0 }
+            val normAlarm = snap.alarm?.trim()?.takeIf {
+                it.isNotEmpty() && it.lowercase(Locale.ROOT) !in setOf("255", "65535", "ffff", "null", "none")
+            }
+            if (normBar != null || normKpa != null || normTemp != null || normAlarm != null) {
+                put(
+                    key,
+                    TyreSnapshot(
+                        bar = normBar,
+                        kpa = normKpa,
+                        tempC = normTemp,
+                        alarm = normAlarm,
+                    ),
+                )
+            }
+        }
+    }
+
+    val cleanedWindows = buildMap {
+        state.windowsState.forEach { (k, v) ->
+            val low = v.trim().lowercase(Locale.ROOT)
+            if (low in setOf("open", "vent", "closed")) put(k, low)
+        }
+    }
+
+    fun cleanRange(v: Double?): Double? = v?.takeIf { it.isFinite() && it in 0.0..3000.0 }
+
+    fun parseRawPositiveRange(maxValue: Double, vararg keys: String): Double? {
+        for (k in keys) {
+            val raw = state.rawRedacted[k] ?: continue
+            val n = when (raw) {
+                is Number -> raw.toDouble()
+                is String -> raw.trim().toDoubleOrNull()
+                else -> null
+            }
+            if (n != null && n.isFinite() && n > 0.0 && n <= maxValue && n != 255.0 && n != 65535.0) {
+                return n
+            }
+        }
+        return null
+    }
+
+    val rawFuelPct = state.fuelPercent?.takeIf { it in 0..100 }
+    val cleanedSocPct = state.socPercent?.takeIf { it in 0..100 }
+    val cleanedEvDyn = cleanRange(state.evRangeDynKm)
+        ?: parseRawPositiveRange(2500.0, "electricitymileage", "electricityMileage", "pureElectricRange", "dynamicMileage")
+    val cleanedEvWltc = cleanRange(state.evRangeWltcKm)
+    val cleanedEvCltc = cleanRange(state.evRangeCltcKm)
+    val rawTotalRange = cleanRange(state.totalRangeKm)
+    val rawFuelRange = cleanRange(state.fuelRangeKm)
+    val rawHhMileage = parseRawPositiveRange(3000.0, "hhMileage", "hybridMileage")
+    val rawHasExplicitFuelRange = state.rawRedacted.isNotEmpty() && (
+        state.rawRedacted["fuelMileage"] != null || state.rawRedacted["vcuFuelWltc"] != null
+    )
+    val effectiveEvForSplit = cleanedEvDyn ?: cleanedEvWltc ?: cleanedEvCltc
+    // 二代插混（如风云 T9 T28PHEV）中 hhMileage = electricitymileage + mileageSurplus，此时 mileageSurplus 即纯燃油续航、hhMileage 才是综合续航
+    val hhConfirmsFuelSplit = (state.platform == PlatformKind.LEGACY_TSP_V2 || state.platform == PlatformKind.ZHIYUN_V0300) &&
+        !rawHasExplicitFuelRange &&
+        rawHhMileage != null &&
+        rawFuelRange != null &&
+        rawFuelRange > 0.0 &&
+        effectiveEvForSplit != null &&
+        effectiveEvForSplit > 0.0 &&
+        kotlin.math.abs(rawHhMileage - (rawFuelRange + effectiveEvForSplit)) <= 5.0
+
+    val resolvedFuelRange = when {
+        // 有明显余油（>=5%）但车端下发 0km 占位（如风云 T9 静置态 mileageSurplus="0"），置空避免误显 0km 燃油续航
+        rawFuelRange == 0.0 && (rawFuelPct ?: 0) >= 5 -> null
+        hhConfirmsFuelSplit -> rawFuelRange
+        // 智云/二代插混（如风云 A8）未下发 hhMileage 且未单独下发 fuelMileage 时，mileageSurplus 实为综合续航，扣除纯电续航还原燃油续航
+        (state.platform == PlatformKind.ZHIYUN_V0300 || state.platform == PlatformKind.LEGACY_TSP_V2) &&
+            !rawHasExplicitFuelRange &&
+            rawFuelRange != null &&
+            rawTotalRange != null &&
+            kotlin.math.abs(rawFuelRange - rawTotalRange) < 0.5 &&
+            effectiveEvForSplit != null &&
+            effectiveEvForSplit > 0.0 &&
+            rawTotalRange > effectiveEvForSplit -> rawTotalRange - effectiveEvForSplit
+        else -> rawFuelRange
+    }
+    val cleanedTotalRange = when {
+        hhConfirmsFuelSplit -> rawHhMileage
+        rawTotalRange == 0.0 && (
+            (effectiveEvForSplit ?: 0.0) > 0.0 ||
+                (resolvedFuelRange ?: 0.0) > 0.0 ||
+                (rawFuelPct ?: 0) >= 5 ||
+                (cleanedSocPct ?: 0) >= 5
+            ) -> rawHhMileage ?: effectiveEvForSplit ?: resolvedFuelRange
+        else -> rawTotalRange ?: rawHhMileage
+    }
+    val cleanedFuelRange = resolvedFuelRange
+
+    val cleanedFuelPct = if (rawFuelPct == 0 && (cleanedFuelRange ?: cleanedTotalRange ?: 0.0) > 50.0) {
+        null
+    } else {
+        rawFuelPct
+    }
+    val cleanedOdometer = state.odometerKm?.takeIf { it.isFinite() && it > 0.0 && it <= 2_000_000.0 }
+    val rawAvgFuelFallback = parseRawPositiveRange(45.0, "avgFuel", "averageFuel")?.takeIf { it >= 0.1 }
+    val cleanedAvgFuel = state.avgFuelL100km?.takeIf { it.isFinite() && it in 0.1..45.0 } ?: rawAvgFuelFallback
+    val cleanedAvgElec = state.avgElecKwh100km?.takeIf { it.isFinite() && it in 1.0..80.0 }
+    val cleanedAfterOil = state.afterOilKm?.takeIf { it.isFinite() && it > 0.0 && it <= 50_000.0 }
+    val cleanedAfterCharge = state.afterChargeKm?.takeIf { it.isFinite() && it > 0.0 && it <= 50_000.0 }
+    val cleanedCabinTemp = state.cabinTempC?.takeIf { it.isFinite() && it in -35.0..75.0 }
+    val cleanedAcTargetTemp = state.acTargetTempC?.takeIf { it.isFinite() && it in 14.0..35.0 }
+    val cleanedBatteryTemp = state.batteryTempC?.takeIf { it.isFinite() && it in -35.0..80.0 }
+
+    fun normalizeCoord(lat: Double?, lon: Double?): Pair<Double?, Double?> {
+        if (lat == null || lon == null || !lat.isFinite() || !lon.isFinite()) return null to null
+        val nLat = if (kotlin.math.abs(lat) > 1000.0) lat / 1_000_000.0 else lat
+        val nLon = if (kotlin.math.abs(lon) > 1000.0) lon / 1_000_000.0 else lon
+        return if (nLat in -90.0..90.0 && nLon in -180.0..180.0 &&
+            (kotlin.math.abs(nLat) > 0.01 || kotlin.math.abs(nLon) > 0.01)
+        ) {
+            nLat to nLon
+        } else {
+            null to null
+        }
+    }
+    val (gcjLat, gcjLon) = normalizeCoord(state.gcj02Lat, state.gcj02Lon)
+    val (wgsLat, wgsLon) = normalizeCoord(state.wgs84Lat, state.wgs84Lon)
+
+    return state.copy(
+        socPercent = cleanedSocPct,
+        fuelPercent = cleanedFuelPct,
+        odometerKm = cleanedOdometer,
+        batteryTempC = cleanedBatteryTemp,
+        evRangeDynKm = cleanedEvDyn,
+        evRangeWltcKm = cleanedEvWltc,
+        evRangeCltcKm = cleanedEvCltc,
+        fuelRangeKm = cleanedFuelRange,
+        totalRangeKm = cleanedTotalRange,
+        avgElecKwh100km = cleanedAvgElec,
+        avgFuelL100km = cleanedAvgFuel,
+        afterChargeKm = cleanedAfterCharge,
+        afterOilKm = cleanedAfterOil,
+        windowsState = cleanedWindows,
+        cabinTempC = cleanedCabinTemp,
+        acTargetTempC = cleanedAcTargetTemp,
+        tyres = cleanedTyres,
+        gcj02Lat = gcjLat,
+        gcj02Lon = gcjLon,
+        wgs84Lat = wgsLat,
+        wgs84Lon = wgsLon,
+    )
+}
+
+/**
+ * 面向大众奇瑞全系车型的动力类型分类。
+ */
+enum class PowertrainType(val label: String) {
+    PHEV("插混"),
+    BEV("纯电"),
+    ICE("燃油"),
+}
+
+/**
+ * 纯电续航显示口径偏好。
+ */
+enum class RangeStandard(val label: String) {
+    Dynamic("动态"),
+    Wltc("WLTC"),
+    Cltc("CLTC"),
+}
+
+/**
+ * 外观深浅主题模式。
+ */
+enum class ThemeMode(val label: String) {
+    System("跟随系统"),
+    Light("浅色"),
+    Dark("深色"),
+}
+
+/**
+ * Material 3 Expressive 配色来源。
+ */
+enum class ColorPaletteMode(val label: String) {
+    BrandTitanium("展厅钛灰"),
+    DynamicWallpaper("壁纸动态色"),
+}
+
+/**
+ * 首页与小组件官方棚拍车身漆色（覆盖奇瑞风云 A9L 官网全系 6 色）。
+ */
+enum class CarPaintStyle(
+    val label: String,
+    val swatchArgb: Long,
+) {
+    ObsidianBlack("墨石黑", 0xFF1A1D21L),
+    BasaltGrey("玄武灰", 0xFF5A6068L),
+    StarSilver("星瀚银", 0xFFB8BDC5L),
+    AuroraGreen("极光绿", 0xFF294A40L),
+    CherryRed("车厘子红", 0xFF6F202AL),
+    CouturePurple("高定紫", 0xFF4B3D5DL),
+}
+
+/**
+ * 奇瑞官方车型序列分组（用于外观选择器分页）。
+ */
+enum class CarModelSeries(val label: String) {
+    Fulwin("风云"),
+    Tiggo("瑞虎"),
+    Arrizo("艾瑞泽"),
+    Qq("QQ"),
+}
+
+/**
+ * 奇瑞官网统一前 3/4 透明底棚拍车型预设（覆盖奇瑞主站、风云、QQ 官网全系 28 款官方车型）。
+ */
+enum class CarModelPreset(
+    val id: String,
+    val label: String,
+    val series: CarModelSeries,
+    val supportsCustomPaint: Boolean = false,
+) {
+    // 风云序列（6 款）
+    FulwinA9L("fulwin_a9l", "风云 A9L", CarModelSeries.Fulwin, supportsCustomPaint = true),
+    FulwinA9("fulwin_a9", "风云 A9", CarModelSeries.Fulwin),
+    FulwinT11("fulwin_t11", "风云 T11", CarModelSeries.Fulwin),
+    FulwinT9L("fulwin_t9l", "风云 T9L", CarModelSeries.Fulwin),
+    FulwinT9("fulwin_t9", "风云 T9", CarModelSeries.Fulwin),
+    FulwinT7("fulwin_t7", "风云 T7", CarModelSeries.Fulwin),
+
+    // 瑞虎序列（14 款）
+    Tiggo9("tiggo9", "瑞虎 9", CarModelSeries.Tiggo),
+    Tiggo9X("tiggo9x", "瑞虎 9X", CarModelSeries.Tiggo),
+    Tiggo8Tiger("tiggo8_tiger", "瑞虎 8 虎款", CarModelSeries.Tiggo),
+    Tiggo8Leopard("tiggo8_leopard", "瑞虎 8 豹款", CarModelSeries.Tiggo),
+    Tiggo8Plus("tiggo8_plus", "瑞虎 8 PLUS", CarModelSeries.Tiggo),
+    Tiggo8Pro("tiggo8_pro", "瑞虎 8 PRO", CarModelSeries.Tiggo),
+    Tiggo8Zhuoyue("tiggo8_zhuoyue", "瑞虎 8 卓越版", CarModelSeries.Tiggo),
+    Tiggo7L("tiggo7l", "瑞虎 7L", CarModelSeries.Tiggo),
+    Tiggo7("tiggo7", "瑞虎 7", CarModelSeries.Tiggo),
+    Tiggo7Plus("tiggo7_plus", "瑞虎 7 PLUS", CarModelSeries.Tiggo),
+    Tiggo7Gaoneng("tiggo7_gaoneng", "瑞虎 7 高能版", CarModelSeries.Tiggo),
+    Tiggo5x("tiggo5x", "瑞虎 5x 高能版", CarModelSeries.Tiggo),
+    Tiggo5Yundong("tiggo5_yundong", "瑞虎 5 运动版", CarModelSeries.Tiggo),
+    Tiggo5xZhuoyue("tiggo5x_zhuoyue", "瑞虎 5x 卓越版", CarModelSeries.Tiggo),
+
+    // 艾瑞泽序列（4 款）
+    Arrizo8Pro("arrizo8_pro", "艾瑞泽 8 PRO", CarModelSeries.Arrizo),
+    Arrizo8("arrizo8", "艾瑞泽 8", CarModelSeries.Arrizo),
+    Arrizo7("arrizo7", "艾瑞泽 7", CarModelSeries.Arrizo),
+    Arrizo5("arrizo5", "艾瑞泽 5", CarModelSeries.Arrizo),
+
+    // QQ 新能源序列（4 款）
+    Qq3("qq3", "全新 QQ3", CarModelSeries.Qq),
+    QqXiaoMaYi("qq_xiaomayi", "QQ 小蚂蚁", CarModelSeries.Qq),
+    QqDuoMi("qq_duomi", "QQ 多米", CarModelSeries.Qq),
+    QqBingQiLin("qq_bingqilin", "QQ 冰淇淋", CarModelSeries.Qq);
+
+    companion object {
+        fun fromStored(raw: String?): CarModelPreset? {
+            if (raw.isNullOrBlank()) return null
+            return entries.firstOrNull { it.id == raw || it.name == raw }
+        }
+    }
+}
+
+/**
+ * 座舱座椅位置定义（完整对齐 Chery SDK 1.1.0 的 7 座位枚举，含前排/二排/三排）。
+ */
+enum class SeatPosition(
+    val id: String,
+    val label: String,
+    val sdkPosition: SdkSeatPosition,
+) {
+    Driver("fl", "主驾", SdkSeatPosition.DRIVER),
+    Passenger("fr", "副驾", SdkSeatPosition.PASSENGER),
+    RearLeft("rl", "左后", SdkSeatPosition.REAR_LEFT),
+    RearCenter("rm", "后中", SdkSeatPosition.REAR_CENTER),
+    RearRight("rr", "右后", SdkSeatPosition.REAR_RIGHT),
+    ThirdLeft("3l", "三排左", SdkSeatPosition.THIRD_LEFT),
+    ThirdRight("3r", "三排右", SdkSeatPosition.THIRD_RIGHT);
+
+    companion object {
+        val PrimaryFour: List<SeatPosition> = listOf(Driver, Passenger, RearLeft, RearRight)
+        val ExtraSeats: List<SeatPosition> = listOf(RearCenter, ThirdLeft, ThirdRight)
+        fun fromStateKey(key: String): SeatPosition? = entries.firstOrNull { it.sdkPosition.stateKey == key }
+    }
+}
+
+/**
+ * 座椅热舒适模式（加热 / 通风 / 关闭）。
+ */
+enum class SeatThermalMode(val label: String) {
+    Off("关闭"),
+    Heat("加热"),
+    Vent("通风");
+
+    fun toSdkModeOrNull(): SdkSeatThermalMode? = when (this) {
+        Heat -> SdkSeatThermalMode.HEATING
+        Vent -> SdkSeatThermalMode.VENTILATION
+        Off -> null
+    }
+}
+
+/**
+ * 单车座椅硬件规格覆写（默认自动识别；遇特殊车型 CAN 对未配备后排也报 0 时可一键锁定）。
+ */
+enum class SeatLayoutOverride(val label: String) {
+    Auto("自动识别"),
+    FrontOnly("仅前排"),
+    FourSeats("前后四座"),
+}
+
+@Immutable
+data class SeatThermalState(
+    val mode: SeatThermalMode = SeatThermalMode.Off,
+    val level: Int = 0, // 0..3
+) {
+    val isActive: Boolean get() = mode != SeatThermalMode.Off && level > 0
+}
+
+@Immutable
+data class SeatCapability(
+    val heat: Boolean = false,
+    val vent: Boolean = false,
+) {
+    val any: Boolean get() = heat || vent
+}
+
+/**
+ * 当前车辆真实的座舱硬件配置能力（由实时车况字段 + 奇瑞权限树双重判定，绝不展示本车未配备的虚设按键）。
+ */
+@Immutable
+data class CabinCapabilities(
+    val seats: Map<SeatPosition, SeatCapability> = emptyMap(),
+    val steeringHeat: Boolean = false,
+    val frontDefrost: Boolean = true,
+    val rearDefrost: Boolean = true,
+    val airPurify: Boolean = false,
+    val quickCool: Boolean = true,
+    val quickHeat: Boolean = true,
+    val knownFromVehicle: Boolean = false,
+) {
+    fun seat(position: SeatPosition): SeatCapability = seats[position] ?: SeatCapability()
+    val hasAnySeatThermal: Boolean get() = seats.values.any { it.any }
+    val hasFrontSeatThermal: Boolean get() = seat(SeatPosition.Driver).any || seat(SeatPosition.Passenger).any
+    val hasRearSeatThermal: Boolean get() = seat(SeatPosition.RearLeft).any || seat(SeatPosition.RearRight).any
+    val extraEquippedSeats: List<SeatPosition>
+        get() = SeatPosition.ExtraSeats.filter { seat(it).any }
+    val equippedHeatSdkSeats: Set<SdkSeatPosition>
+        get() = seats.filterValues { it.heat }.keys.mapTo(linkedSetOf()) { it.sdkPosition }
+    val equippedVentSdkSeats: Set<SdkSeatPosition>
+        get() = seats.filterValues { it.vent }.keys.mapTo(linkedSetOf()) { it.sdkPosition }
+}
+
+@Immutable
+data class CabinComfortState(
+    val seats: Map<SeatPosition, SeatThermalState> = emptyMap(),
+    val steeringHeatOn: Boolean = false,
+    val rearDefrostOn: Boolean = false,
+    val airPurifyOn: Boolean = false,
+) {
+    fun seat(position: SeatPosition): SeatThermalState = seats[position] ?: SeatThermalState()
+    val hasAnySeatActive: Boolean get() = seats.values.any { it.isActive }
+    val activeCount: Int
+        get() = seats.values.count { it.isActive } +
+            (if (steeringHeatOn) 1 else 0) +
+            (if (rearDefrostOn) 1 else 0) +
+            (if (airPurifyOn) 1 else 0)
+    val hasAnyActive: Boolean get() = hasAnySeatActive || steeringHeatOn || rearDefrostOn || airPurifyOn
+}
+
+/**
+ * 三层判定当前车辆的真实座舱硬件配置（兼顾「走 airControl 合并通道的实车」与「仅前排车型」）：
+ * 1. 权限树已下发且包含明确座椅节点 → 以权限树为首要权威，避免 rtData 默认 "0" 误显未配备后排；
+ * 2. 权限树为空或不含独立座椅节点（如风云 A9L 走 airControl 合并路由）→ 回退读取 rtData 有效键
+ *    （VehicleStateParser 已自动剔除 null/255/65535/FFFF 等未配备占位值）；
+ * 3. 若用户为当前车辆设置了单车覆写（仅前排 / 前后四座），按用户设定精准裁切或补齐。
+ */
+fun resolveCabinCapabilities(
+    state: VehicleState?,
+    permissions: List<PermissionNode>,
+    isDemoMode: Boolean,
+    seatOverride: SeatLayoutOverride = SeatLayoutOverride.Auto,
+    vehiclePlatform: PlatformKind? = state?.platform,
+): CabinCapabilities {
+    val heatFlags = mutableMapOf<SeatPosition, Boolean>()
+    val ventFlags = mutableMapOf<SeatPosition, Boolean>()
+
+    // 1. 解析奇瑞云端权限树（同时兼容中文描述与英文/wire code，严防车窗通风/电池加热/方向盘加热误判为座椅）
+    val tokens = permissions.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
+    var permMentionsSpecificSeat = false
+    var permGenericHeat = false
+    var permGenericVent = false
+
+    fun markSeat(pos: SeatPosition, heat: Boolean, vent: Boolean) {
+        if (heat) {
+            heatFlags[pos] = true
+            permMentionsSpecificSeat = true
+        }
+        if (vent) {
+            ventFlags[pos] = true
+            permMentionsSpecificSeat = true
+        }
+    }
+
+    for (tok in tokens) {
+        val isNonSeatSystem = tok.contains("车窗") || tok.contains("天窗") ||
+            tok.contains("window") || tok.contains("skylight") || tok.contains("sunroof") ||
+            tok.contains("电池") || tok.contains("battery") ||
+            tok.contains("方向盘") || tok.contains("steering") ||
+            tok.contains("前挡") || tok.contains("后挡") || tok.contains("风挡") ||
+            tok.contains("windshield") || tok.contains("defrost") ||
+            tok.contains("后视镜") || tok.contains("mirror")
+        if (isNonSeatSystem) continue
+
+        val isHeat = tok.contains("加热") || tok.contains("heat")
+        val isVent = tok.contains("通风") || tok.contains("airy") || tok.contains("vent") ||
+            tok.contains("cushionair") || tok.contains("backrestcushion")
+        val isSeatRelated = tok.contains("座椅") || tok.contains("seat") ||
+            tok.contains("cushionair") || tok.contains("backrestcushion") ||
+            tok.contains("主驾") || tok.contains("副驾") ||
+            tok.contains("前排") || tok.contains("二排") || tok.contains("后排") || tok.contains("三排") ||
+            tok.contains("左后") || tok.contains("右后")
+
+        if (!isSeatRelated || (!isHeat && !isVent)) continue
+
+        var matchedSpecific = false
+        if (tok.contains("主驾") || tok.contains("驾驶") || tok.contains("前左") ||
+            tok.contains("mseat") || tok.contains("dseat") || tok.contains("flseat") || tok.contains("driver")
+        ) {
+            markSeat(SeatPosition.Driver, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("副驾") || tok.contains("前右") ||
+            tok.contains("pseat") || tok.contains("frseat") || tok.contains("passenger")
+        ) {
+            markSeat(SeatPosition.Passenger, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("前排") || tok.contains("一排") || tok.contains("frontseat") || tok.contains("front_seat")) {
+            markSeat(SeatPosition.Driver, isHeat, isVent)
+            markSeat(SeatPosition.Passenger, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("左后") || tok.contains("二排左") || tok.contains("后排左") ||
+            tok.contains("blseat") || tok.contains("rlseat") || tok.contains("rear_left") || tok.contains("rearleft") ||
+            (tok.contains("lseat") && tok.contains("2"))
+        ) {
+            markSeat(SeatPosition.RearLeft, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("后中") || tok.contains("二排中") || tok.contains("后排中") ||
+            tok.contains("bmseat") || tok.contains("rmseat") || tok.contains("rear_mid") || tok.contains("rear_center") ||
+            (tok.contains("mseat") && tok.contains("2"))
+        ) {
+            markSeat(SeatPosition.RearCenter, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("右后") || tok.contains("二排右") || tok.contains("后排右") ||
+            tok.contains("brseat") || tok.contains("rrseat") || tok.contains("rear_right") || tok.contains("rearright") ||
+            (tok.contains("rseat") && tok.contains("2"))
+        ) {
+            markSeat(SeatPosition.RearRight, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if ((tok.contains("后排") || tok.contains("二排") || tok.contains("rearseat") || tok.contains("rear_seat")) &&
+            !tok.contains("左") && !tok.contains("右") && !tok.contains("中")
+        ) {
+            markSeat(SeatPosition.RearLeft, isHeat, isVent)
+            markSeat(SeatPosition.RearRight, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("三排左") || tok.contains("thrleft") || tok.contains("third_left") ||
+            (tok.contains("lseat") && tok.contains("3"))
+        ) {
+            markSeat(SeatPosition.ThirdLeft, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("三排右") || tok.contains("thrright") || tok.contains("third_right") ||
+            (tok.contains("rseat") && tok.contains("3"))
+        ) {
+            markSeat(SeatPosition.ThirdRight, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (tok.contains("三排") && !tok.contains("左") && !tok.contains("右")) {
+            markSeat(SeatPosition.ThirdLeft, isHeat, isVent)
+            markSeat(SeatPosition.ThirdRight, isHeat, isVent)
+            matchedSpecific = true
+        }
+        if (!matchedSpecific) {
+            if (isHeat) permGenericHeat = true
+            if (isVent) permGenericVent = true
+        }
+    }
+
+    val hasPermissionsTree = permissions.isNotEmpty()
+    val permsDeclareSeats = permMentionsSpecificSeat || permGenericHeat || permGenericVent
+
+    if (hasPermissionsTree && permsDeclareSeats) {
+        // 层级 1：权限树明确声明了座椅权限 -> 以权限树为权威，绝不被后排默认 0 误导
+        if (!permMentionsSpecificSeat) {
+            if (permGenericHeat) {
+                heatFlags[SeatPosition.Driver] = true
+                heatFlags[SeatPosition.Passenger] = true
+            }
+            if (permGenericVent) {
+                ventFlags[SeatPosition.Driver] = true
+                ventFlags[SeatPosition.Passenger] = true
+            }
+        }
+        if (state != null) {
+            SeatPosition.entries.forEach { pos ->
+                val key = pos.sdkPosition.stateKey
+                if ((state.seatHeating[key] ?: 0) > 0) heatFlags[pos] = true
+                if ((state.seatVentilating[key] ?: 0) > 0) ventFlags[pos] = true
+            }
+        }
+    } else if (state != null) {
+        // 层级 2：权限树不含独立座椅节点（例如合并走 airControl 的奇瑞车型）或无权限树
+        // -> 回退读取 VehicleStateParser 已过滤 null/255/65535/FFFF 的有效键
+        SeatPosition.entries.forEach { pos ->
+            val key = pos.sdkPosition.stateKey
+            if (state.seatHeating.containsKey(key)) heatFlags[pos] = true
+            if (state.seatVentilating.containsKey(key)) ventFlags[pos] = true
+        }
+    }
+
+    // 层级 3：应用单车座椅规格手动覆写（仅前排 / 前后四座）
+    val seatCaps = buildMap {
+        when (seatOverride) {
+            SeatLayoutOverride.Auto -> {
+                SeatPosition.entries.forEach { pos ->
+                    val cap = SeatCapability(
+                        heat = heatFlags[pos] == true,
+                        vent = ventFlags[pos] == true,
+                    )
+                    if (cap.any) put(pos, cap)
+                }
+            }
+            SeatLayoutOverride.FrontOnly -> {
+                val frontPair = listOf(SeatPosition.Driver, SeatPosition.Passenger)
+                val anyFrontDetected = frontPair.any { heatFlags[it] == true || ventFlags[it] == true }
+                frontPair.forEach { pos ->
+                    val cap = if (anyFrontDetected) {
+                        SeatCapability(
+                            heat = heatFlags[pos] == true,
+                            vent = ventFlags[pos] == true,
+                        )
+                    } else {
+                        SeatCapability(heat = true, vent = true)
+                    }
+                    if (cap.any) put(pos, cap)
+                }
+            }
+            SeatLayoutOverride.FourSeats -> {
+                val anyHeat = heatFlags.values.any { it }
+                val anyVent = ventFlags.values.any { it }
+                val fallbackHeat = if (anyHeat || anyVent) anyHeat else true
+                val fallbackVent = if (anyHeat || anyVent) anyVent else true
+                SeatPosition.PrimaryFour.forEach { pos ->
+                    val h = heatFlags[pos] == true || fallbackHeat
+                    val v = ventFlags[pos] == true || fallbackVent
+                    put(pos, SeatCapability(heat = h, vent = v))
+                }
+            }
+        }
+    }
+
+    val knownFromVehicle = isDemoMode || state != null || hasPermissionsTree
+
+    val steeringPerm = tokens.any { it.contains("方向盘") || it.contains("steering") }
+    val frontDefrostPerm = tokens.any {
+        it.contains("前除霜") || it.contains("前挡") || it.contains("前风挡") ||
+            it.contains("frontwindshield") || it.contains("front_windshield") || it.contains("fwin")
+    }
+    val rearDefrostPerm = tokens.any {
+        it.contains("后除霜") || it.contains("后挡") || it.contains("后风挡") ||
+            it.contains("reardefrost") || it.contains("rear_defrost") || it.contains("rearwindow") || it.contains("rwin")
+    }
+    val airPurifyPerm = tokens.any {
+        it.contains("净化") || it.contains("负离子") || it.contains("purif") || it.contains("pm2") || it.contains("ion")
+    }
+    val quickCoolPerm = tokens.any {
+        it.contains("极冷") || it.contains("极速降温") || it.contains("急速降温") || it.contains("cooling") || it.contains("quick_cool")
+    }
+    val quickHeatPerm = tokens.any {
+        it.contains("极热") || it.contains("极速升温") || it.contains("急速升温") || it.contains("heating") || it.contains("quick_heat")
+    }
+
+    // 方向盘加热：权限树有声明、或实时上报不为 null（已过滤 255/null）且无权限冲突
+    // 第 2 代雄狮（platform=1）SDK v1.3.0 暂未映射独立前后挡除霜与一键极冷，避免展示无法执行的入口
+    val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
+    val steeringHeat = steeringPerm || state?.steeringHeatOn == true || (!hasPermissionsTree && state?.steeringHeatOn != null)
+    val frontDefrost = !isLegacyV2 && (frontDefrostPerm || state?.frontDefrostOn != null || !hasPermissionsTree)
+    val rearDefrost = !isLegacyV2 && (rearDefrostPerm || state?.rearDefrostOn != null || !hasPermissionsTree)
+    val airPurify = airPurifyPerm
+    val quickCool = !isLegacyV2 && (isDemoMode || quickCoolPerm)
+    val quickHeat = isDemoMode || quickHeatPerm
+
+    return CabinCapabilities(
+        seats = seatCaps,
+        steeringHeat = steeringHeat,
+        frontDefrost = frontDefrost,
+        rearDefrost = rearDefrost,
+        airPurify = airPurify,
+        quickCool = quickCool,
+        quickHeat = quickHeat,
+        knownFromVehicle = knownFromVehicle,
+    )
+}
+
+/**
+ * 将实时车况中的座椅加热/通风档位、方向盘加热与后挡除霜状态同步到座舱 UI 状态。
+ */
+fun syncCabinComfortFromState(
+    state: VehicleState?,
+    current: CabinComfortState = CabinComfortState(),
+): CabinComfortState {
+    if (state == null) return current
+    val seats = buildMap {
+        SeatPosition.entries.forEach { pos ->
+            val key = pos.sdkPosition.stateKey
+            val heatLv = (state.seatHeating[key] ?: 0).coerceIn(0, 3)
+            val ventLv = (state.seatVentilating[key] ?: 0).coerceIn(0, 3)
+            when {
+                heatLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Heat, heatLv))
+                ventLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Vent, ventLv))
+            }
+        }
+    }
+    return current.copy(
+        seats = seats,
+        steeringHeatOn = state.steeringHeatOn ?: current.steeringHeatOn,
+        rearDefrostOn = state.rearDefrostOn ?: current.rearDefrostOn,
+    )
+}
+
+/**
+ * 首页实车展示方式：支持参考图静态展厅与奇瑞官网驶入动效自由切换。
+ */
+enum class CarHeroDisplayMode(val label: String) {
+    StaticShowcase("静态展厅"),
+    DriveInMotion("驶入动效"),
+}
+
+/**
+ * 首页右上角停车地图视觉样式。
+ */
+enum class HomeMapStyle(
+    val label: String,
+    val description: String,
+) {
+    ShowroomSlate("默认", "展厅冷灰蓝路网，深浅主题自适应"),
+    Satellite("卫星实景", "高德航拍影像，看清周边建筑与车位"),
+}
+
+/**
+ * 首页实车后方超大背景字模式（历史键位兼容保留）。
+ */
+enum class HeroBackdropMode(val label: String) {
+    ModelName("车型名称"),
+    PrimaryRange("续航数字"),
+}
+
+/**
+ * 桌面小组件可自定义快捷控车槽位。
+ */
+enum class QuickControlSlot(val id: String, val label: String) {
+    LockToggle("lock_toggle", "锁车/解锁"),
+    Climate("climate", "空调"),
+    Windows("windows", "关窗"),
+    WindowVent("window_vent", "开窗透气"),
+    Tailgate("tailgate", "尾门"),
+    FindCar("find_car", "寻车"),
+    EngineStart("engine_start", "远程启动"),
+    Sentinel("sentinel", "哨兵模式"),
+    FrontDefrost("front_defrost", "前挡除霜"),
+    SteeringHeat("steering_heat", "方向盘加热"),
+    ChargeToggle("charge_toggle", "启停充电");
+
+    companion object {
+        fun fromId(id: String): QuickControlSlot? = entries.firstOrNull { it.id == id }
+    }
+}
+
+/**
+ * 当前车辆真实的远程控车与硬件功能能力（由权限树 + 实时车况 + 动力类型联合判定，严格遵循「有就显示、没有就隐藏」）。
+ */
+@Immutable
+data class VehicleControlCapabilities(
+    val lock: Boolean = true,
+    val climate: Boolean = true,
+    val tailgate: Boolean = true,
+    val findCar: Boolean = true,
+    val windows: Boolean = true,
+    val windowVent: Boolean = true,
+    val engineStart: Boolean = false,
+    val steeringHeat: Boolean = false,
+    val sentinel: Boolean = false,
+    val frontDefrost: Boolean = true,
+    val chargeControl: Boolean = false,
+    val tyres: Boolean = true,
+) {
+    val supportedSlots: List<QuickControlSlot>
+        get() = buildList {
+            if (lock) add(QuickControlSlot.LockToggle)
+            if (climate) add(QuickControlSlot.Climate)
+            if (windows) add(QuickControlSlot.Windows)
+            if (windowVent) add(QuickControlSlot.WindowVent)
+            if (tailgate) add(QuickControlSlot.Tailgate)
+            if (findCar) add(QuickControlSlot.FindCar)
+            if (engineStart) add(QuickControlSlot.EngineStart)
+            if (sentinel) add(QuickControlSlot.Sentinel)
+            if (frontDefrost) add(QuickControlSlot.FrontDefrost)
+            if (steeringHeat) add(QuickControlSlot.SteeringHeat)
+            if (chargeControl) add(QuickControlSlot.ChargeToggle)
+        }
+
+    fun supportsSlot(slot: QuickControlSlot): Boolean = when (slot) {
+        QuickControlSlot.LockToggle -> lock
+        QuickControlSlot.Climate -> climate
+        QuickControlSlot.Windows -> windows
+        QuickControlSlot.WindowVent -> windowVent
+        QuickControlSlot.Tailgate -> tailgate
+        QuickControlSlot.FindCar -> findCar
+        QuickControlSlot.EngineStart -> engineStart
+        QuickControlSlot.Sentinel -> sentinel
+        QuickControlSlot.FrontDefrost -> frontDefrost
+        QuickControlSlot.SteeringHeat -> steeringHeat
+        QuickControlSlot.ChargeToggle -> chargeControl
+    }
+}
+
+/**
+ * 过滤桌面小组件快捷按钮：剔除当前车型不支持的功能（如燃油车的启停充电、无硬件车的哨兵/方向盘加热），
+ * 并在原有槽位被裁掉时按常用顺序自动补齐当前车真实支持的按钮，避免出现失效按键。
+ */
+fun effectiveWidgetSlots(
+    preferred: List<QuickControlSlot>,
+    supported: List<QuickControlSlot>,
+    maxCount: Int = 4,
+): List<QuickControlSlot> {
+    if (supported.isEmpty() || maxCount <= 0) return emptyList()
+    val supportedSet = supported.toSet()
+    val targetCount = preferred.size.coerceIn(1, maxCount).coerceAtMost(supported.size)
+    val kept = preferred.filter { it in supportedSet }.distinct().toMutableList()
+    if (kept.size < targetCount) {
+        val backfillOrder = listOf(
+            QuickControlSlot.LockToggle,
+            QuickControlSlot.Climate,
+            QuickControlSlot.Windows,
+            QuickControlSlot.Tailgate,
+            QuickControlSlot.FindCar,
+            QuickControlSlot.EngineStart,
+            QuickControlSlot.WindowVent,
+            QuickControlSlot.FrontDefrost,
+            QuickControlSlot.SteeringHeat,
+            QuickControlSlot.Sentinel,
+            QuickControlSlot.ChargeToggle,
+        )
+        for (slot in backfillOrder) {
+            if (kept.size >= targetCount) break
+            if (slot in supportedSet && slot !in kept) kept.add(slot)
+        }
+    }
+    return kept.take(maxCount)
+}
+
+private fun permissionTokens(permissions: List<PermissionNode>): List<String> =
+    permissions.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
+
+/**
+ * 解析智云 969 控制菜单（authoriy.children["远程监控"]），提取 state == "0" 的真实已开通远控权限节点，
+ * 供能力裁切引擎精准识别该车实际配备的门锁/空调/尾门/寻车/车窗/除霜/座椅加热通风能力。
+ */
+fun parseZhiyunAuthorityPermissions(payload: Any?): List<PermissionNode> {
+    val result = mutableListOf<PermissionNode>()
+    fun collectEnabledLeaves(node: Any?, depth: Int, inRemoteMonitor: Boolean) {
+        if (node == null || depth > 10) return
+        when (node) {
+            is Map<*, *> -> {
+                val id = node["id"]?.toString()?.trim().orEmpty()
+                val parentId = (node["parentId"] ?: node["pid"])?.toString()?.trim().orEmpty()
+                val text = (node["text"] ?: node["name"] ?: node["menuName"])?.toString()?.trim().orEmpty()
+                val stateStr = node["state"]?.toString()?.trim().orEmpty()
+                val enabled = stateStr.isEmpty() || stateStr == "0" || stateStr.equals("true", ignoreCase = true)
+                val children = node["children"] as? Iterable<*>
+                val isRemoteRoot = id == "1" || text.contains("远程监控")
+                val underRemote = inRemoteMonitor || isRemoteRoot
+
+                if (underRemote && !isRemoteRoot && enabled && text.isNotEmpty() && (children == null || !children.iterator().hasNext())) {
+                    result += PermissionNode(
+                        code = if (id.isNotEmpty()) "zy_$id" else "",
+                        id = id,
+                        pid = parentId,
+                        text = text,
+                    )
+                }
+                if (children != null) {
+                    if (enabled || !underRemote) {
+                        for (child in children) collectEnabledLeaves(child, depth + 1, underRemote)
+                    }
+                } else {
+                    for ((_, v) in node) {
+                        if (v is Map<*, *> || v is Iterable<*>) {
+                            collectEnabledLeaves(v, depth + 1, underRemote)
+                        }
+                    }
+                }
+            }
+            is Iterable<*> -> {
+                for (item in node) collectEnabledLeaves(item, depth + 1, inRemoteMonitor)
+            }
+        }
+    }
+    collectEnabledLeaves(payload, 0, inRemoteMonitor = false)
+    return result.distinctBy { "${it.id}:${it.text}" }
+}
+
+private fun hasChargePermission(tokens: List<String>): Boolean = tokens.any { tok ->
+    // 奇瑞 NTSP v3 会给纯油车型（如 26 款艾瑞泽 8 M1E_26MY_ICE）统一下发只读车况展示节点
+    // V_C_10211:充电枪连接状态 / V_C_10212:充电状态 / V_C_10213:剩余充电时长，严禁把只读状态项当成充电控制权限
+    val isReadOnlyDisplayNode = tok.contains("v_c_102") ||
+        tok.contains("v_c_202") ||
+        tok.contains("v_c_302") ||
+        ((tok.contains("状态") || tok.contains("时长") || tok.contains("报警")) &&
+            !tok.contains("控制") && !tok.contains("启停") && !tok.contains("预约") && !tok.contains("设置"))
+    val isChargeRelated = tok.contains("charge") || tok.contains("charging") ||
+        tok.contains("evcharge") || tok.contains("chargestart") || tok.contains("chargestop") ||
+        tok.contains("充电") || tok.contains("预约充电") || tok.contains("慢充") || tok.contains("快充") ||
+        tok.contains("补能") || tok.contains("充放电") || tok.contains("保电") ||
+        tok.contains("batterykeep") || tok.contains("battery_keep") ||
+        tok.contains("batterypackheat") || tok.contains("battery_heat") ||
+        tok.contains("电池预热") || tok.contains("电池加热")
+    !isReadOnlyDisplayNode && isChargeRelated && !tok.contains("flap") && !tok.contains("口盖")
+}
+
+/**
+ * 综合权限树、实车车况与动力类型，精准判定当前车辆的远程控车与硬件能力：
+ * - 权限树命名差异或仅返回部分节点时，结合实车有效遥测（!= null）兜底，严防风云 A9L 等完整车型丢失按钮；
+ * - 燃油车（ICE）绝不展示充电功能，无对应硬件（遥测为 null 且无权限）自动隐藏对应入口。
+ */
+fun resolveVehicleControlCapabilities(
+    state: VehicleState?,
+    permissions: List<PermissionNode>,
+    powertrain: PowertrainType,
+    isDemoMode: Boolean,
+    vehiclePlatform: PlatformKind? = state?.platform,
+): VehicleControlCapabilities {
+    val tokens = permissionTokens(permissions)
+
+    val lockPerm = tokens.any { tok ->
+        val isTailgate = tok.contains("backlock") || tok.contains("back_lock") ||
+            tok.contains("trunk") || tok.contains("tailgate") ||
+            tok.contains("尾门") || tok.contains("后备箱") || tok.contains("后备厢") ||
+            tok.contains("枪") || tok.contains("gun") || tok.contains("child") || tok.contains("童锁")
+        !isTailgate && (
+            tok.contains("lock") || tok.contains("doorstate") || tok.contains("door_state") ||
+                tok.contains("门锁") || tok.contains("车锁") || tok.contains("中控锁") ||
+                tok.contains("锁车") || tok.contains("解锁") || tok.contains("闭锁") ||
+                tok.contains("开锁") || tok.contains("关锁")
+            )
+    }
+    val climatePerm = tokens.any { tok ->
+        val isPurePurify = (tok.contains("purif") || tok.contains("净化")) &&
+            !tok.contains("aircontrol") && !tok.contains("airstate") && !tok.contains("空调")
+        !isPurePurify && (
+            tok.contains("aircontrol") || tok.contains("air_control") ||
+                tok.contains("airstate") || tok.contains("air_state") ||
+                tok.contains("climate") || tok.contains("空调") || tok.contains("温控") ||
+                Regex("\\bair\\b").containsMatchIn(tok)
+            )
+    }
+    val tailgatePerm = tokens.any { tok ->
+        tok.contains("tailgate") || tok.contains("liftgate") || tok.contains("trunk") || tok.contains("backdoor") ||
+            tok.contains("back_door") || tok.contains("backlock") || tok.contains("back_lock") ||
+            tok.contains("reardoor") || tok.contains("rear_door") || tok.contains("backbox") ||
+            tok.contains("luggage") || tok.contains("boot") ||
+            tok.contains("尾门") || tok.contains("电尾") || tok.contains("后备箱") ||
+            tok.contains("后备厢") || tok.contains("后背箱") || tok.contains("尾箱") ||
+            tok.contains("后箱") || tok.contains("后备门") || tok.contains("行李箱") ||
+            tok.contains("行李厢") || tok.contains("背门")
+    }
+    val findCarPerm = tokens.any { tok ->
+        tok.contains("findcar") || tok.contains("find_car") ||
+            tok.contains("searchcar") || tok.contains("search_car") ||
+            tok.contains("寻车") || tok.contains("找车") || tok.contains("声光") ||
+            tok.contains("鸣笛") || tok.contains("闪灯") || tok.contains("双闪") ||
+            tok.contains("喇叭") || tok.contains("horn") || tok.contains("whistle") || tok.contains("flash")
+    }
+    val windowPerm = tokens.any { tok ->
+        val isWindshield = tok.contains("windshield") || tok.contains("defrost") ||
+            tok.contains("前挡") || tok.contains("后挡") || tok.contains("风挡") ||
+            tok.contains("除霜") || tok.contains("rearwindow") || tok.contains("rear_window")
+        !isWindshield && (
+            tok.contains("window") || tok.contains("wincontrol") || tok.contains("win_control") ||
+                tok.contains("carwin") || tok.contains("车窗") || tok.contains("门窗") ||
+                tok.contains("控窗") || tok.contains("四窗") || tok.contains("关窗") ||
+                tok.contains("开窗") || tok.contains("降窗") || tok.contains("升窗") ||
+                tok.contains("透气")
+            )
+    }
+    val steeringPerm = tokens.any { tok ->
+        tok.contains("steering") || tok.contains("steerwheel") || tok.contains("steer_wheel") ||
+            tok.contains("swheat") || tok.contains("wheelheat") || tok.contains("方向盘")
+    }
+    val sentinelPerm = tokens.any { tok ->
+        tok.contains("sentinel") || tok.contains("sentry") ||
+            tok.contains("guard") || tok.contains("哨兵") || tok.contains("守卫") ||
+            tok.contains("守护") || tok.contains("安防")
+    }
+    val frontDefrostPerm = tokens.any { tok ->
+        val isRearOnly = (tok.contains("后除霜") || tok.contains("后挡") || tok.contains("后风挡") ||
+            tok.contains("reardefrost") || tok.contains("rear_defrost") || tok.contains("rwin")) &&
+            !tok.contains("前") && !tok.contains("front") && !tok.contains("fwin")
+        !isRearOnly && (
+            tok.contains("前除霜") || tok.contains("前挡") || tok.contains("前风挡") || tok.contains("前风窗") ||
+                tok.contains("风挡除霜") || tok.contains("风挡加热") || tok.contains("除霜") || tok.contains("除雾") ||
+                tok.contains("frontwindshield") || tok.contains("front_windshield") ||
+                tok.contains("windshield") || tok.contains("fwin") || tok.contains("defrost")
+            )
+    }
+    val chargePerm = hasChargePermission(tokens)
+    val engineStartPerm = tokens.any { tok ->
+        val isReadOnlyStatus = tok.contains("状态") && !tok.contains("控制") && !tok.contains("启动")
+        !isReadOnlyStatus && (
+            tok.contains("enginecontrol") || tok.contains("engine_control") ||
+                tok.contains("enginestart") || tok.contains("engine_start") ||
+                tok.contains("oneclickstart") || tok.contains("one_click_start") ||
+                tok.contains("remotestart") || tok.contains("remote_start") ||
+                tok.contains("发动机控制") || tok.contains("远程启动") ||
+                tok.contains("启动发动机") || tok.contains("远程点火") || tok.contains("一键启动")
+            )
+    }
+
+    val matchedCategories = listOf(
+        lockPerm,
+        climatePerm,
+        tailgatePerm,
+        findCarPerm,
+        windowPerm,
+        engineStartPerm,
+        steeringPerm,
+        sentinelPerm,
+        frontDefrostPerm,
+        chargePerm,
+    ).count { it }
+    // 只有命中 >= 3 类独立控制权限时，才认为权限树具备完整裁切参考价值；避免权限编码命名不同或仅下发 1-2 个节点时误砍全车按钮
+    val permsAreComprehensive = !isDemoMode && matchedCategories >= 3
+
+    val all255Tyres = state?.let { isAllTyres255Sentinel(it.tyres) } == true
+    val tyresAvailable = state?.tyres?.values?.any { tyre ->
+        effectiveTyreBar(tyre, all255Tyres) != null
+    } == true
+
+    val hasWindowsData = state?.windowsState?.values?.any {
+        it.trim().lowercase(Locale.ROOT) in setOf("open", "vent", "closed")
+    } == true
+
+    val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
+
+    if (permsAreComprehensive) {
+        val hasWindows = windowPerm || hasWindowsData
+        val hasCharge = powertrain != PowertrainType.ICE && (
+            chargePerm ||
+                state?.isCharging == true ||
+                state?.acGunConnected == true ||
+                state?.dcGunConnected == true ||
+                (state?.socPercent ?: 0) > 0 ||
+                (state?.packVoltageV ?: 0.0) > 50.0
+            )
+        // 对于新能源旗舰（如风云 A9L），方向盘加热 / 哨兵 / 前除霜在车端真实上报有效状态（包含关闭态 false，缺失硬件已被 SDK 清洗为 null）时亦保留入口；
+        // 对于纯燃油低配车（权限树明确不含且为 ICE），优先信任权限树避免 CAN 占位 "0" 误显
+        val trustTelemetryForOptional = powertrain != PowertrainType.ICE
+        return VehicleControlCapabilities(
+            lock = lockPerm || state?.doorLocked != null,
+            climate = climatePerm || state?.acOn != null,
+            tailgate = tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
+            findCar = findCarPerm || lockPerm,
+            windows = hasWindows,
+            windowVent = hasWindows,
+            engineStart = powertrain != PowertrainType.BEV && (
+                engineStartPerm || (powertrain == PowertrainType.ICE && state?.engineRunning != null)
+                ),
+            steeringHeat = steeringPerm || (if (trustTelemetryForOptional) state?.steeringHeatOn != null else state?.steeringHeatOn == true),
+            sentinel = !isLegacyV2 && (sentinelPerm || (if (trustTelemetryForOptional) state?.sentinelMode != null else state?.sentinelMode == true)),
+            frontDefrost = !isLegacyV2 && (frontDefrostPerm || (if (trustTelemetryForOptional) state?.frontDefrostOn != null else state?.frontDefrostOn == true)),
+            chargeControl = hasCharge,
+            tyres = tyresAvailable,
+        )
+    }
+
+    // 演示模式、权限树为空或权限树编码未完整命中时的安全推断：基础项可用，选装硬件严格按车况与动力决定
+    return VehicleControlCapabilities(
+        lock = true,
+        climate = true,
+        tailgate = true,
+        findCar = true,
+        windows = isDemoMode || state == null || windowPerm || hasWindowsData,
+        windowVent = isDemoMode || state == null || windowPerm || hasWindowsData,
+        engineStart = powertrain != PowertrainType.BEV && (
+            engineStartPerm || (powertrain == PowertrainType.ICE && (isDemoMode || state == null || state.engineRunning != null))
+            ),
+        steeringHeat = steeringPerm || state?.steeringHeatOn != null,
+        sentinel = !isLegacyV2 && (sentinelPerm || state?.sentinelMode != null),
+        frontDefrost = !isLegacyV2 && (isDemoMode || state == null || frontDefrostPerm || state.frontDefrostOn != null),
+        chargeControl = powertrain != PowertrainType.ICE,
+        tyres = isDemoMode || tyresAvailable,
+    )
+}
+
+/**
+ * 在车况尚未拉回前，按车型名称/内部代号给出首屏动力类型提示，避免纯燃油车冷启闪现电量卡片。
+ * 一旦真实车况与权限树到达，始终以实车遥测为准。
+ */
+fun inferPowertrainHintFromVehicle(
+    vehicle: VehicleInfo?,
+    fallback: PowertrainType = PowertrainType.PHEV,
+): PowertrainType {
+    if (vehicle == null) return fallback
+    val rawUpper = "${vehicle.vehicleName}|${vehicle.vehicleTypeId}".uppercase(Locale.ROOT)
+    val key = "${extractVehicleModelName(vehicle.vehicleName, "")}|${vehicle.vehicleName}|${vehicle.vehicleTypeId}"
+        .uppercase(Locale.ROOT)
+        .replace(Regex("[\\s\\-_·]+"), "")
+    return when {
+        key.contains("奇瑞纯电") || key.contains("纯电") || key.contains("BEV") ||
+            key.contains("QQ3") || key.contains("小蚂蚁") || key.contains("冰淇淋") || key.contains("多米") ||
+            key.contains("ICAR") || key.contains("S51") || key.contains("S56") || key.contains("EQ1") || key.contains("EC1") ||
+            key.contains("E03") || key.contains("星纪元ES") ||
+            Regex("(?:^|[^A-Z])EV(?:$|[^A-Z])").containsMatchIn(key) -> PowertrainType.BEV
+
+        key.contains("CDM") || key.contains("PHEV") || key.contains("DPI") || key.contains("REEV") ||
+            key.contains("插混") || key.contains("增程") || key.contains("混动") || key.contains("新能源") ||
+            key.contains("鲲鹏E") || key.contains("风云") || key.contains("E01") || key.contains("E02") ||
+            key.contains("E0Y") || key.contains("T28") || key.contains("T36") || key.contains("M1EPHEV") ||
+            key.contains("T18FL3E") || key.contains("T18FL3PHEV") -> PowertrainType.PHEV
+
+        Regex("(?:^|[^A-Z0-9])ICE(?:$|[^A-Z0-9])").containsMatchIn(rawUpper) ||
+            key.contains("奇瑞燃油") || key.contains("燃油") || key.contains("瑞虎") || key.contains("TIGGO") ||
+            key.contains("艾瑞泽") || key.contains("ARRIZO") || key.contains("探索06") ||
+            key.contains("T18") || key.contains("T26") || key.contains("T1E") || key.contains("T15") ||
+            key.contains("T17") || key.contains("M1E") || key.contains("M1D") -> PowertrainType.ICE
+
+        else -> fallback
+    }
+}
+
+private fun parsePositiveRawDouble(value: Any?): Boolean {
+    val num = when (value) {
+        is Number -> value.toDouble()
+        is String -> value.trim().toDoubleOrNull()
+        else -> null
+    } ?: return false
+    return num.isFinite() && num > 0.0 && num != 255.0 && num != 65535.0
+}
+
+/**
+ * 综合实时车况、权限树与车型信息精准识别动力类型（PHEV 插混 / BEV 纯电 / ICE 燃油）：
+ * - 过滤纯燃油车上报的 "0" 占位电量/电续航，严防纯油车（如瑞虎 8 PRO）被误判为插混；
+ * - 过滤纯电车由 mileageSurplus 回退写入 fuelRangeKm 的续航值，严防纯电车被误判为带油箱插混；
+ * - 保留 0% 亏电真实新能源车的正确判定（结合高压母线电压 >50V、充电权限与车型标识）。
+ */
+fun detectPowertrain(
+    state: VehicleState,
+    permissions: List<PermissionNode> = emptyList(),
+    vehicle: VehicleInfo? = null,
+): PowertrainType {
+    val hint = vehicle?.let { inferPowertrainHintFromVehicle(it, PowertrainType.ICE) }
+    val chargePerm = hasChargePermission(permissionTokens(permissions))
+    val isLikelyIceVehicle = hint == PowertrainType.ICE || state.platform == PlatformKind.ZHIYUN_V0300
+
+    val activeGunOrPower = state.acGunConnected ||
+        state.dcGunConnected ||
+        state.chargingPortOpen ||
+        (state.dcStationPowerKw ?: 0.0) > 0.2 ||
+        (state.remainingChargeMin ?: 0) in 1..2000
+    val positiveSoc = (state.socPercent ?: 0) in 1..100
+    val positiveEvRange = (state.evRangeDynKm ?: 0.0) in 0.5..2500.0 ||
+        (state.evRangeWltcKm ?: 0.0) in 0.5..2500.0 ||
+        (state.evRangeCltcKm ?: 0.0) in 0.5..2500.0
+    val hvPackPresent = (state.packVoltageV ?: 0.0) > 50.0 ||
+        (state.avgElecKwh100km ?: 0.0) in 1.0..80.0 ||
+        (state.afterChargeKm ?: 0.0) in 0.5..50_000.0 ||
+        (state.batteryTempC != null && (state.packVoltageV ?: 0.0) > 50.0)
+    val bmsTrimmed = state.bmsState.trim().lowercase(Locale.ROOT)
+    val validBmsState = bmsTrimmed.isNotEmpty() &&
+        bmsTrimmed !in setOf("0", "255", "none", "null", "unknown")
+    val zeroSocOnElectrifiedVehicle = state.socPercent == 0 && (
+        chargePerm ||
+            hint == PowertrainType.BEV ||
+            hint == PowertrainType.PHEV
+        )
+
+    // 强新能源证据（高压母线/纯电续航/充电枪/充电权限）：即使车名带瑞虎/艾瑞泽，只要具备这些高压特征仍准确判为混动/纯电
+    val strongElectricEvidence = activeGunOrPower ||
+        positiveEvRange ||
+        hvPackPresent ||
+        chargePerm ||
+        zeroSocOnElectrifiedVehicle
+
+    // 智云老平台或已知纯油车型（如艾瑞泽 8 / 瑞虎 8 燃油版）常把 12V 低压蓄电池电量或发电状态填进 electricitySurplus / bmsState / chargingFlag，
+    // 若无任何高压新能源证据，绝不能据此将纯油车误判为插混！
+    val hasElectric = if (isLikelyIceVehicle && hint != PowertrainType.BEV && hint != PowertrainType.PHEV) {
+        strongElectricEvidence
+    } else {
+        strongElectricEvidence || state.isCharging || positiveSoc || validBmsState
+    }
+
+    val positiveFuelPct = (state.fuelPercent ?: 0) in 1..100
+    val positiveAvgFuel = (state.avgFuelL100km ?: 0.0) in 0.5..45.0
+    val positiveAfterOil = (state.afterOilKm ?: 0.0) in 0.5..50_000.0
+    val rawExplicitFuelMileage = state.rawRedacted.isNotEmpty() && (
+        parsePositiveRawDouble(state.rawRedacted["fuelMileage"]) ||
+            parsePositiveRawDouble(state.rawRedacted["vcuFuelWltc"])
+        )
+    val evMaxRange = maxOf(
+        state.evRangeDynKm ?: 0.0,
+        state.evRangeWltcKm ?: 0.0,
+        state.evRangeCltcKm ?: 0.0,
+    )
+    // 无电驱动时或 rawRedacted 为空（如本地缓存/演示态）时，仅在非纯电回退场景下采用 fuelRangeKm
+    val nonFallbackFuelRange = (state.fuelRangeKm ?: 0.0) in 0.5..3000.0 && (
+        !hasElectric ||
+            (
+                state.rawRedacted.isEmpty() && (
+                    state.fuelPercent != null ||
+                        state.avgFuelL100km != null ||
+                        state.afterOilKm != null ||
+                        ((state.totalRangeKm ?: 0.0) > evMaxRange + 20.0)
+                    )
+                )
+        )
+    val emptyTankOnFuelVehicle = state.fuelPercent == 0 &&
+        hint != PowertrainType.BEV &&
+        (
+            rawExplicitFuelMileage ||
+                nonFallbackFuelRange ||
+                positiveAvgFuel ||
+                state.engineRunning != null ||
+                hint == PowertrainType.PHEV
+            )
+
+    val hasFuel = positiveFuelPct ||
+        positiveAvgFuel ||
+        positiveAfterOil ||
+        rawExplicitFuelMileage ||
+        nonFallbackFuelRange ||
+        emptyTankOnFuelVehicle
+
+    return when {
+        hasElectric && hasFuel -> PowertrainType.PHEV
+        hasElectric -> PowertrainType.BEV
+        hasFuel -> PowertrainType.ICE
+        else -> hint ?: PowertrainType.ICE
+    }
+}
+
+/**
+ * 根据用户偏好的续航口径从 VehicleState 取出最匹配的纯电续航。
+ */
+fun VehicleState.preferredEvRangeKm(standard: RangeStandard): Double? = when (standard) {
+    RangeStandard.Dynamic -> evRangeDynKm ?: evRangeWltcKm ?: evRangeCltcKm
+    RangeStandard.Wltc -> evRangeWltcKm ?: evRangeDynKm ?: evRangeCltcKm
+    RangeStandard.Cltc -> evRangeCltcKm ?: evRangeWltcKm ?: evRangeDynKm
+}
+
+/**
+ * 返回当前车况实际命中的纯电续航口径（若车端未上报用户所选口径，返回实际回退到的口径，确保标签与数值一致）。
+ */
+fun VehicleState.resolvedEvRangeStandard(preferred: RangeStandard): RangeStandard = when (preferred) {
+    RangeStandard.Dynamic -> when {
+        evRangeDynKm != null -> RangeStandard.Dynamic
+        evRangeWltcKm != null -> RangeStandard.Wltc
+        evRangeCltcKm != null -> RangeStandard.Cltc
+        else -> preferred
+    }
+    RangeStandard.Wltc -> when {
+        evRangeWltcKm != null -> RangeStandard.Wltc
+        evRangeDynKm != null -> RangeStandard.Dynamic
+        evRangeCltcKm != null -> RangeStandard.Cltc
+        else -> preferred
+    }
+    RangeStandard.Cltc -> when {
+        evRangeCltcKm != null -> RangeStandard.Cltc
+        evRangeWltcKm != null -> RangeStandard.Wltc
+        evRangeDynKm != null -> RangeStandard.Dynamic
+        else -> preferred
+    }
+}
+
+/**
+ * 计算界面展示的主续航数值（插混优先综合续航并随 WLTC/CLTC 口径同步更新，纯电优先对应口径电续航，燃油优先油续航）。
+ */
+fun VehicleState.primaryRangeKm(
+    powertrain: PowertrainType,
+    standard: RangeStandard,
+): Int? = when (powertrain) {
+    PowertrainType.PHEV -> {
+        val positiveTotal = totalRangeKm?.takeIf { it > 0.0 }
+        when (standard) {
+            RangeStandard.Dynamic -> {
+                positiveTotal
+                    ?: ((preferredEvRangeKm(standard) ?: 0.0) + (fuelRangeKm ?: 0.0)).takeIf { it > 0.0 }
+                    ?: preferredEvRangeKm(standard)
+                    ?: fuelRangeKm
+                    ?: totalRangeKm
+            }
+            RangeStandard.Wltc, RangeStandard.Cltc -> {
+                val ev = preferredEvRangeKm(standard)
+                val fuel = fuelRangeKm
+                if (ev != null && fuel != null) ev + fuel
+                else positiveTotal ?: ev ?: fuel ?: totalRangeKm
+            }
+        }
+    }
+    PowertrainType.BEV -> preferredEvRangeKm(standard) ?: totalRangeKm
+    PowertrainType.ICE -> fuelRangeKm ?: totalRangeKm
+}?.roundToInt()
+
+@Immutable
+data class RuiUserSettings(
+    val confirmHighRiskActions: Boolean = false,
+    val rangeStandard: RangeStandard = RangeStandard.Dynamic,
+    val includeLocation: Boolean = true,
+    val widgetAutoSyncActive: Boolean = true,
+    val widgetRefreshMinutes: Int = 30,
+    val widgetSlots: List<QuickControlSlot> = listOf(
+        QuickControlSlot.LockToggle,
+        QuickControlSlot.Climate,
+        QuickControlSlot.Windows,
+        QuickControlSlot.Tailgate,
+    ),
+    val demoPowertrain: PowertrainType = PowertrainType.PHEV,
+    val themeMode: ThemeMode = ThemeMode.Dark,
+    val colorPaletteMode: ColorPaletteMode = ColorPaletteMode.BrandTitanium,
+    val pureBlackDark: Boolean = false,
+    val heroBackdropMode: HeroBackdropMode = HeroBackdropMode.ModelName,
+    val carPaint: CarPaintStyle = CarPaintStyle.ObsidianBlack,
+    val carHeroDisplayMode: CarHeroDisplayMode = CarHeroDisplayMode.DriveInMotion,
+    val homeMapStyle: HomeMapStyle = HomeMapStyle.ShowroomSlate,
+    val customVehicleNames: Map<String, String> = emptyMap(),
+    val seatLayoutOverrides: Map<String, SeatLayoutOverride> = emptyMap(),
+    val carModelOverrides: Map<String, CarModelPreset> = emptyMap(),
+    val startupPermissionPrompted: Boolean = false,
+)
+
+@Immutable
+data class ControlProgressState(
+    val actionLabel: String = "",
+    val phase: ControlEventType? = null,
+    val message: String = "",
+    val elapsedMs: Long = 0L,
+    val ticket: CommandTicket? = null,
+    val uncertain: Boolean = false,
+    val inProgress: Boolean = false,
+) {
+    val isVisible: Boolean get() = actionLabel.isNotBlank() && (inProgress || message.isNotBlank() || uncertain)
+}
+
+@Immutable
+data class EnergyChartPoint(
+    val label: String,
+    val value: Float,
+)
+
+/**
+ * 当前车辆是否已开通云端远程控车（支持第 3 代 NTSP 与 SDK 1.3.0 原生第 2 代 DTSP 平台）。
+ */
+val VehicleInfo.isRemoteControlSupported: Boolean
+    get() = supportControl && (platform == PlatformKind.NTSP_V3 || platform == PlatformKind.LEGACY_TSP_V2)
+
+@Immutable
+data class RuiUiState(
+    val isInitialized: Boolean = false,
+    val isLoggedIn: Boolean = false,
+    val isDemoMode: Boolean = true,
+    val accountPhoneMasked: String = "",
+    val accountRevision: Long = 0L,
+    val accountProfile: RuiAccountProfile? = null,
+    val vehicles: List<VehicleInfo> = emptyList(),
+    val selectedVehicle: VehicleInfo? = null,
+    val vehicleState: VehicleState? = null,
+    val powertrain: PowertrainType = PowertrainType.PHEV,
+    val permissions: List<PermissionNode> = emptyList(),
+    val isRefreshing: Boolean = false,
+    val controlProgress: ControlProgressState = ControlProgressState(),
+    val rateLimitRemainingSec: Long = 0L,
+    val bannerMessage: String? = null,
+    val settings: RuiUserSettings = RuiUserSettings(),
+    val cabinComfort: CabinComfortState = CabinComfortState(),
+    val cabinCapabilities: CabinCapabilities = CabinCapabilities(),
+    val controlCapabilities: VehicleControlCapabilities = VehicleControlCapabilities(),
+    val energyHistory: List<EnergyChartPoint> = emptyList(),
+    val chargingCurveKw: List<EnergyChartPoint> = emptyList(),
+) {
+    val canRemoteControl: Boolean
+        get() = isDemoMode || (selectedVehicle?.isRemoteControlSupported == true)
+}
+
+/**
+ * 奇瑞 NTSP / 智云云端接口常见内部研发代号 → 官方正式车型名称映射表。
+ * 例如风云 A9L 实车接口常下发 "E01_普通_2023 车型..."，瑞虎 8 PRO 常下发 "T18FL3_普通_2022 车型..."。
+ */
+private val CHERY_INTERNAL_CODE_MAP: Map<String, String> = mapOf(
+    // 风云 / 高端新能源
+    "E01" to "风云 A9L",
+    "E01PHEV" to "风云 A9L",
+    "E02" to "风云 A9",
+    "E03" to "星纪元 ES",
+    "E0Y" to "星纪元 ET",
+    "T28" to "风云 T9",
+    "T28PHEV" to "风云 T9",
+    "T36" to "风云 T10",
+    "T36PHEV" to "风云 T10",
+    "M1EPHEV" to "风云 A8",
+    // 瑞虎 9 / 瑞虎 8 家族（长代号优先）
+    "T26" to "瑞虎 9",
+    "T26J" to "瑞虎 9",
+    "M36" to "瑞虎 9",
+    "T18FL3" to "瑞虎 8 PRO",
+    "T18FL3E" to "瑞虎 8 PRO",
+    "T18FL3PHEV" to "瑞虎 8 PRO",
+    "T18PRO" to "瑞虎 8 PRO",
+    "T18P" to "瑞虎 8 PRO",
+    "T18D" to "瑞虎 8 PLUS",
+    "T18FL2" to "瑞虎 8 PLUS",
+    "T18PLUS" to "瑞虎 8 PLUS",
+    "T1D" to "瑞虎 8 PLUS",
+    "T18FL" to "瑞虎 8",
+    "T18" to "瑞虎 8",
+    // 瑞虎 7 / 探索 06 / 瑞虎 5x 家族
+    "T1EJ" to "探索 06",
+    "T1E" to "瑞虎 7",
+    "T15" to "瑞虎 7",
+    "T1GC" to "瑞虎 7",
+    "T17" to "瑞虎 5x",
+    "T19" to "瑞虎 5x",
+    // 艾瑞泽家族
+    "M1E" to "艾瑞泽 8",
+    "M1D" to "艾瑞泽 5",
+    "M1A" to "艾瑞泽 5",
+    // QQ / 奇瑞新能源 / iCAR
+    "S51" to "QQ 小蚂蚁",
+    "EQ1" to "QQ 小蚂蚁",
+    "EC1" to "QQ 冰淇淋",
+    "S56" to "iCAR 03",
+)
+
+private val CHERY_INTERNAL_CODE_PREFIXES: List<Pair<String, String>> =
+    CHERY_INTERNAL_CODE_MAP.entries
+        .sortedByDescending { it.key.length }
+        .map { it.key to it.value }
+
+private fun lookupCheryInternalCode(rawToken: String): String? {
+    val compact = rawToken.uppercase(Locale.ROOT).replace("-", "")
+    CHERY_INTERNAL_CODE_MAP[compact]?.let { return it }
+    // 兼容带动力后缀的衍生工程代号（如 T28PHEV / T36CDM / T18FL3PHEV，先精确匹配再剥离后缀，避免 M1EPHEV 误落到 M1E）
+    val strippedPowertrain = compact.replace(Regex("(?:PHEV|REEV|BEV|CDM|ICE|EV)$"), "")
+    if (strippedPowertrain.isNotEmpty() && strippedPowertrain != compact) {
+        CHERY_INTERNAL_CODE_MAP[strippedPowertrain]?.let { return it }
+    }
+    if (compact.length >= 4) {
+        CHERY_INTERNAL_CODE_PREFIXES.firstOrNull { (code, _) ->
+            code.length >= 4 && compact.startsWith(code)
+        }?.let { return it.second }
+    }
+    return null
+}
+
+/**
+ * 解析车辆最终展示名称：优先使用车主自定义车名，其次自动映射内部代号并精简正式车型名。
+ */
+fun resolveVehicleDisplayName(
+    vehicle: VehicleInfo?,
+    customNames: Map<String, String> = emptyMap(),
+    fallback: String = "奇瑞车辆",
+): String {
+    if (vehicle != null) {
+        val custom = customNames[vehicle.vinKey]?.trim()
+        if (!custom.isNullOrEmpty()) return custom
+    }
+    return extractVehicleModelName(vehicle?.vehicleName, fallback = fallback)
+}
+
+internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
+    val raw = rawName?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    val extracted = extractVehicleModelName(raw, fallback = "")
+    val key = "$extracted|$raw"
+        .uppercase(Locale.ROOT)
+        .replace(Regex("[\\s\\-_·]+"), "")
+
+    return when {
+        // 风云序列（长后缀优先）
+        key.contains("A9L") -> CarModelPreset.FulwinA9L
+        key.contains("风云A9") || key.contains("风云9") -> CarModelPreset.FulwinA9
+        key.contains("T11") -> CarModelPreset.FulwinT11
+        key.contains("T9L") -> CarModelPreset.FulwinT9L
+        key.contains("风云T9") || key.contains("T9长续航") || key.contains("FULWINT9") -> CarModelPreset.FulwinT9
+        key.contains("风云T7") || key.contains("FULWINT7") -> CarModelPreset.FulwinT7
+        key.contains("风云A8L") -> CarModelPreset.Arrizo8Pro
+        key.contains("风云A8") -> CarModelPreset.Arrizo8
+        key.contains("风云T10") -> CarModelPreset.FulwinT11
+        key.contains("风云T8") -> CarModelPreset.FulwinT9
+        key.contains("风云T6") -> CarModelPreset.FulwinT7
+
+        // 瑞虎序列（长后缀与细分子型号优先，严防 瑞虎8 PRO 落到普通瑞虎8）
+        key.contains("瑞虎9X") || key.contains("TIGGO9X") -> CarModelPreset.Tiggo9X
+        key.contains("瑞虎9") || key.contains("TIGGO9") -> CarModelPreset.Tiggo9
+        key.contains("瑞虎8PRO") || key.contains("TIGGO8PRO") -> CarModelPreset.Tiggo8Pro
+        key.contains("瑞虎8PLUS") || key.contains("TIGGO8PLUS") || key.contains("瑞虎8L") || key.contains("TIGGO8L") -> CarModelPreset.Tiggo8Plus
+        key.contains("瑞虎8") && key.contains("豹") -> CarModelPreset.Tiggo8Leopard
+        key.contains("瑞虎8") && (key.contains("虎款") || key.contains("第五代")) -> CarModelPreset.Tiggo8Tiger
+        key.contains("瑞虎8") || key.contains("TIGGO8") -> CarModelPreset.Tiggo8Zhuoyue
+        key.contains("瑞虎7L") || key.contains("TIGGO7L") -> CarModelPreset.Tiggo7L
+        key.contains("瑞虎7PLUS") || key.contains("TIGGO7PLUS") -> CarModelPreset.Tiggo7Plus
+        (key.contains("瑞虎7") && key.contains("高能")) || key.contains("探索06") -> CarModelPreset.Tiggo7Gaoneng
+        key.contains("瑞虎7") || key.contains("TIGGO7") -> CarModelPreset.Tiggo7
+        (key.contains("瑞虎5") && key.contains("运动")) -> CarModelPreset.Tiggo5Yundong
+        (key.contains("瑞虎5") && key.contains("卓越")) -> CarModelPreset.Tiggo5xZhuoyue
+        key.contains("瑞虎5") || key.contains("TIGGO5") -> CarModelPreset.Tiggo5x
+
+        // 艾瑞泽序列
+        key.contains("艾瑞泽8PRO") || key.contains("ARRIZO8PRO") -> CarModelPreset.Arrizo8Pro
+        key.contains("艾瑞泽8") || key.contains("ARRIZO8") -> CarModelPreset.Arrizo8
+        key.contains("艾瑞泽7") || key.contains("ARRIZO7") -> CarModelPreset.Arrizo7
+        key.contains("艾瑞泽5") || key.contains("ARRIZO5") -> CarModelPreset.Arrizo5
+
+        // QQ 新能源序列
+        key.contains("QQ3") -> CarModelPreset.Qq3
+        key.contains("小蚂蚁") || key.contains("XIAOMAYI") || key.contains("EQ1") -> CarModelPreset.QqXiaoMaYi
+        key.contains("多米") || key.contains("DUOMI") -> CarModelPreset.QqDuoMi
+        key.contains("冰淇淋") || key.contains("BINGQILIN") || key.contains("ICECREAM") -> CarModelPreset.QqBingQiLin
+
+        // 演示车型按动力类型自动映射代表官方车图
+        key.contains("奇瑞纯电") -> CarModelPreset.FulwinA9
+        key.contains("奇瑞燃油") -> CarModelPreset.Tiggo9
+        else -> null
+    }
+}
+
+/**
+ * 根据车名或奇瑞内部研发代号自动匹配官网实车图预设。
+ */
+fun matchCarModelPreset(
+    rawName: String?,
+    fallback: CarModelPreset = CarModelPreset.FulwinA9L,
+): CarModelPreset = matchCarModelPresetOrNull(rawName) ?: fallback
+
+/**
+ * 解析当前车辆应使用的官网实车图预设：优先用户单车手动指定，其次自动识别云端车型名/内部代号/车型编码，再尝试自定义车名。
+ */
+fun resolveCarModelPreset(
+    vehicle: VehicleInfo?,
+    customNames: Map<String, String> = emptyMap(),
+    modelOverrides: Map<String, CarModelPreset> = emptyMap(),
+    fallback: CarModelPreset = CarModelPreset.FulwinA9L,
+): CarModelPreset {
+    if (vehicle != null) {
+        modelOverrides[vehicle.vinKey]?.let { return it }
+        matchCarModelPresetOrNull(vehicle.vehicleName)?.let { return it }
+        matchCarModelPresetOrNull(vehicle.vehicleTypeId)?.let { return it }
+        matchCarModelPresetOrNull(customNames[vehicle.vinKey])?.let { return it }
+    }
+    return fallback
+}
+
+private val DETAIL_MODEL_NAME_KEYS: Set<String> = setOf(
+    "seriesname",
+    "vehicleseriesname",
+    "carseriesname",
+    "carseries",
+    "modelname",
+    "vehiclemodelname",
+    "carmodelname",
+    "carmodel",
+    "vehiclemodel",
+    "brandmodel",
+    "vehiclebrandmodel",
+    "standardname",
+    "vehicletypename",
+    "cartypename",
+    "cartype",
+    "vehicletype",
+    "carstyle",
+    "carstylename",
+    "vehiclestylename",
+    "modeldesc",
+    "vehiclename",
+    "carname",
+    "series",
+    "model",
+)
+
+private val SPECIFIC_CAR_PRESETS: Set<CarModelPreset> = setOf(
+    CarModelPreset.FulwinA9L,
+    CarModelPreset.FulwinT11,
+    CarModelPreset.FulwinT9L,
+    CarModelPreset.Tiggo9X,
+    CarModelPreset.Tiggo8Pro,
+    CarModelPreset.Tiggo8Plus,
+    CarModelPreset.Tiggo8Tiger,
+    CarModelPreset.Tiggo8Leopard,
+    CarModelPreset.Tiggo7L,
+    CarModelPreset.Tiggo7Plus,
+    CarModelPreset.Tiggo7Gaoneng,
+    CarModelPreset.Tiggo5Yundong,
+    CarModelPreset.Tiggo5xZhuoyue,
+    CarModelPreset.Arrizo8Pro,
+)
+
+private fun isInternalCodeLikeName(rawName: String?): Boolean {
+    val trimmed = rawName?.trim().orEmpty()
+    if (trimmed.isEmpty()) return true
+    return Regex("^[A-Za-z][A-Za-z0-9\\-]{1,11}(?:[_\\s].*)?$").matches(trimmed) &&
+        !trimmed.contains(Regex("[\\u4E00-\\u9FFF]"))
+}
+
+private val GENERIC_VEHICLE_NAME_REGEX = Regex("^(?:奇瑞|智云|我的)?(?:汽车|车辆|爱车)(?:\\s*#?\\d+)?$")
+
+private fun modelSpecificityScore(rawName: String?): Int {
+    val trimmed = rawName?.trim().orEmpty()
+    if (trimmed.isEmpty()) return 0
+    if (trimmed in setOf("奇瑞车辆", "奇瑞汽车", "奇瑞", "未知车型", "智云车辆") ||
+        GENERIC_VEHICLE_NAME_REGEX.matches(trimmed)
+    ) {
+        return 0
+    }
+    val preset = matchCarModelPresetOrNull(trimmed)
+    return when {
+        preset in SPECIFIC_CAR_PRESETS -> 3
+        preset != null -> 2
+        trimmed.contains(Regex("[\\u4E00-\\u9FFF]")) -> 1
+        else -> 0
+    }
+}
+
+/**
+ * 从奇瑞云端 detail-simple 响应载荷中提取最具辨识度的官方车系/车型名（如「瑞虎8 PRO」）。
+ */
+fun extractBestModelNameFromDetailPayload(payload: Any?): String? {
+    val candidates = mutableListOf<String>()
+    fun walk(node: Any?, depth: Int) {
+        if (node == null || depth > 4) return
+        when (node) {
+            is Map<*, *> -> {
+                for ((k, v) in node) {
+                    val key = k?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    if (v is String) {
+                        val value = v.trim()
+                        if (key in DETAIL_MODEL_NAME_KEYS && value.length in 2..64 && !value.startsWith("http")) {
+                            candidates += value
+                        }
+                    } else if (v is Map<*, *> || v is Iterable<*>) {
+                        walk(v, depth + 1)
+                    }
+                }
+            }
+            is Iterable<*> -> {
+                for (item in node) walk(item, depth + 1)
+            }
+        }
+    }
+    walk(payload, 0)
+    return candidates
+        .distinct()
+        .maxByOrNull { cand ->
+            val score = modelSpecificityScore(cand)
+            val humanBonus = if (!isInternalCodeLikeName(cand)) 1 else 0
+            score * 10 + humanBonus
+        }
+        ?.takeIf { modelSpecificityScore(it) > 0 }
+}
+
+/**
+ * 判断 detail-simple 返回的车系/车型名是否比列表接口原车名更准确（避免把已知子型号降级）。
+ */
+fun shouldUpgradeVehicleModelName(currentName: String?, candidateName: String?): Boolean {
+    val cand = candidateName?.trim().orEmpty()
+    if (cand.isEmpty()) return false
+    val curScore = modelSpecificityScore(currentName)
+    val candScore = modelSpecificityScore(cand)
+    if (candScore > curScore) return true
+    if (candScore >= 2 && candScore == curScore && isInternalCodeLikeName(currentName) && !isInternalCodeLikeName(cand)) {
+        return true
+    }
+    return false
+}
+
+/**
+ * 从奇瑞接口返回的完整车名/内部代号中提取精简车型型号：
+ * - 自动识别内部研发代号（如「E01_普通_2023 车型」→「风云 A9L」，「T18FL3_普通_2022 车型」→「瑞虎 8 PRO」）
+ * - 自动精简商用长配置名（如「奇瑞风云A9L 2025款 260伯牙奢享版」→「风云 A9L」）
+ */
+fun extractVehicleModelName(rawName: String?, fallback: String = "奇瑞车辆"): String {
+    val trimmed = rawName?.trim().orEmpty()
+    if (trimmed.isEmpty()) return fallback
+
+    // 0. 识别奇瑞云端返回的内部研发代号格式（如 "E01_普通_2023 车型..." / "T18FL3_普通_2022 车型" / "M1E-PHEV"）
+    val codeHead = Regex("^([A-Za-z][A-Za-z0-9\\-]{1,11})(?:[_\\s].*)?$")
+        .find(trimmed)
+        ?.groupValues
+        ?.getOrNull(1)
+    if (codeHead != null) {
+        lookupCheryInternalCode(codeHead)?.let { return it }
+    }
+    // 未知内部下划线工装串（如 "X99_普通_2023 车型"）剥离 "_普通" / "_20xx" / "车型" 噪音
+    if (trimmed.contains('_')) {
+        val firstSegment = trimmed.substringBefore('_').trim()
+        if (firstSegment.isNotEmpty()) {
+            lookupCheryInternalCode(firstSegment)?.let { return it }
+            if (trimmed.contains("_普通") || Regex("_20\\d{2}").containsMatchIn(trimmed)) {
+                return firstSegment
+            }
+        }
+    }
+
+    // 1. 去除括号备注与年款尾巴（如 2025款 / 2026年 / 25款）
+    var cleaned = trimmed
+        .replace('_', ' ')
+        .replace(Regex("[（(][^）)]*[）)]"), " ")
+        .replace(Regex("(?:20\\d{2}|19\\d{2})\\s*[款年]?\\s*(?:车型|版)?.*$"), "")
+        .replace(Regex("\\s+\\d{2}款.*$"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    // 2. 若以母品牌前缀开头且后接具体车系（排除“奇瑞纯电版/奇瑞燃油版/奇瑞汽车”等本身即短名），去掉母品牌前缀
+    val brandPrefixes = listOf("奇瑞新能源", "奇瑞汽车", "奇瑞", "星途", "捷途")
+    for (prefix in brandPrefixes) {
+        if (cleaned.startsWith(prefix) && cleaned.length > prefix.length) {
+            val rest = cleaned.removePrefix(prefix).trimStart(' ', '-', '·')
+            val isGenericTail = rest.startsWith("纯电") ||
+                rest.startsWith("燃油") ||
+                rest.startsWith("插混") ||
+                rest.startsWith("汽车") ||
+                rest.startsWith("车辆") ||
+                rest.length < 2
+            if (!isGenericTail) {
+                cleaned = rest
+                break
+            }
+        }
+    }
+
+    // 2.5 规范紧贴在数字后的 PRO/PLUS/MAX（如「瑞虎8PRO新能源」→「瑞虎8 PRO 新能源」，「艾瑞泽8Pro」→「艾瑞泽8 PRO」）
+    cleaned = cleaned
+        .replace(Regex("(?i)(\\d)(PRO|PLUS|MAX)(?![A-Za-z])")) { m ->
+            "${m.groupValues[1]} ${m.groupValues[2].uppercase(Locale.ROOT)}"
+        }
+        .replace(Regex("(?i)(^|\\s)(PRO|PLUS|MAX)(?=[\\u4E00-\\u9FFF]|\\s|$)")) { m ->
+            "${m.groupValues[1]}${m.groupValues[2].uppercase(Locale.ROOT)}"
+        }
+        .replace(Regex("(?i)(PRO|PLUS|MAX)([\\u4E00-\\u9FFF])")) { m ->
+            "${m.groupValues[1].uppercase(Locale.ROOT)} ${m.groupValues[2]}"
+        }
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    // 3. 按空格拆分并剔除配置版型、排量、纯电里程与驱式后缀，仅保留具体型号与 PRO/PLUS/MAX/GT 等车型后缀
+    val trimPattern = Regex(
+        "^(?:\\d\\.\\d[TtLlDd]*|\\d{2,4}(?:[Kk][Mm]|[Tt][Dd]?|公里|续航).*|C-?DM|DP-?i|DHT|DM-?i|EV|PHEV|REEV|新能源|鲲鹏|" +
+            ".*(?:奢享|尊贵|尊享|豪华|舒享|舒适|旗舰|巅峰|标准|领航|进阶|高能|穿越|卓越|精英|风尚|智驾|伯牙|冠军|荣耀|征服|超长|长续航|增程|四驱|两驱|座|版本|版|型))$",
+    )
+    val keepSuffixTokens = setOf("PRO", "PLUS", "MAX", "GT", "L", "S", "X", "RS", "EV", "ES", "ET")
+    val tokens = cleaned.split(" ").filter { it.isNotBlank() }
+    val kept = mutableListOf<String>()
+    for ((idx, token) in tokens.withIndex()) {
+        if (idx == 0) {
+            kept.add(token)
+            continue
+        }
+        val upper = token.uppercase(Locale.ROOT)
+        if (upper in keepSuffixTokens || Regex("^[A-Za-z]{1,2}\\d{1,2}[A-Za-z]?$").matches(token)) {
+            kept.add(if (upper in setOf("PRO", "PLUS", "MAX", "GT")) upper else token)
+            continue
+        }
+        if (trimPattern.matches(token)) {
+            break
+        }
+        // 最多保留前两段，避免把长配置名重新带入
+        if (kept.size >= 2) break
+        kept.add(token)
+    }
+    cleaned = kept.joinToString(" ").trim()
+
+    // 4. 处理无空格直连的配置尾巴（如“风云A9L260伯牙奢享版”→“风云A9L”）
+    cleaned = cleaned.replace(
+        Regex("([\\u4E00-\\u9FFF]+[A-Za-z]?\\d+[A-Za-z]?)(?:\\d{2,3}.*|C-?DM.*|DP-?i.*|DHT.*|(?:奢享|尊贵|豪华|旗舰|标准|舒享|高能|冠军|荣耀|征服|新能源|超长|长续航|四驱|两驱|伯牙).*)$"),
+        "$1",
+    ).trim()
+
+    // 5. 温和规范中英文数字间距（如“风云A9L”→“风云 A9L”、“星纪元ES”→“星纪元 ES”）
+    cleaned = cleaned
+        .replace(Regex("([\\u4E00-\\u9FFF])([A-Za-z0-9])"), "$1 $2")
+        .replace(Regex("([A-Za-z0-9])([\\u4E00-\\u9FFF])"), "$1 $2")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    return cleaned.ifBlank { trimmed }
+}
+
+/**
+ * 面向界面与桌面小组件的相对时间格式化（无 Emoji，简洁中文）。
+ */
+fun formatRelativeSyncTime(fetchedAtMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    if (fetchedAtMs <= 0L) return "未同步"
+    val diffSec = ((nowMs - fetchedAtMs).coerceAtLeast(0L)) / 1000L
+    return when {
+        diffSec < 45L -> "刚刚更新"
+        diffSec < 3600L -> "${diffSec / 60L} 分钟前"
+        diffSec < 86400L -> "${diffSec / 3600L} 小时前"
+        else -> "${diffSec / 86400L} 天前"
+    }
+}

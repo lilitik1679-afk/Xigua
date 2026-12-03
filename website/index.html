@@ -1,0 +1,1086 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>瑞行 — 奇瑞原生 Android 极速车控</title>
+  <meta name="description" content="瑞行（RuiXing）是一款专为奇瑞车主打造的原生 Android 极速车控应用与 Jetpack Glance 桌面小组件。涵盖 28 款奇瑞官方实车外观、国行三通道协议引擎、单发不重试安全远控与 120fps Material 3 Expressive 体验。" />
+  <meta name="theme-color" content="#000000" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Global 44px Apple-inspired Sticky Header -->
+  <header class="global-nav" id="globalNav" role="banner">
+    <div class="global-nav__inner">
+      <a href="#top" class="brand-wordmark" aria-label="瑞行 首页">
+        <span class="brand-wordmark__zh">瑞行</span>
+      </a>
+
+      <nav class="global-nav__links" aria-label="主导航">
+        <a href="#highlights">亮点</a>
+        <a href="#showroom">展厅外观</a>
+        <a href="#control">安全远控</a>
+        <a href="#widgets">桌面小组件</a>
+        <a href="#architecture">底层架构</a>
+        <a href="#specs">技术规格</a>
+      </nav>
+
+      <div class="global-nav__actions">
+        <a href="#download" class="pill-btn pill-btn--blue pill-btn--xs">获取应用</a>
+        <button
+          type="button"
+          class="nav-menu-toggle"
+          id="mobileMenuToggle"
+          aria-label="展开导航菜单"
+          aria-expanded="false"
+          aria-controls="mobileNavDrawer"
+        >
+          <span class="nav-menu-toggle__line"></span>
+          <span class="nav-menu-toggle__line"></span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Mobile Fullscreen Frosted Drawer -->
+    <div class="mobile-nav-drawer" id="mobileNavDrawer" hidden>
+      <nav class="mobile-nav-drawer__list" aria-label="移动端导航">
+        <a href="#highlights" class="mobile-nav-link">亮点速览</a>
+        <a href="#showroom" class="mobile-nav-link">展厅与 28 款实车</a>
+        <a href="#control" class="mobile-nav-link">安全远程控车</a>
+        <a href="#widgets" class="mobile-nav-link">Jetpack Glance 小组件</a>
+        <a href="#architecture" class="mobile-nav-link">三通道架构与隐私</a>
+        <a href="#specs" class="mobile-nav-link">技术规格</a>
+        <a href="#download" class="mobile-nav-link mobile-nav-link--accent">获取 Android 安装包</a>
+      </nav>
+    </div>
+  </header>
+
+  <!-- Adaptive Floating Pill Local Nav (Apple 2026 Flagship Signature) -->
+  <div class="floating-local-nav" id="floatingLocalNav" data-theme="dark" aria-hidden="true">
+    <div class="floating-local-nav__pill">
+      <a href="#top" class="floating-local-nav__title">瑞行</a>
+      <div class="floating-local-nav__actions">
+        <a href="#showroom" class="floating-local-nav__outline">探索</a>
+        <a href="#download" class="pill-btn pill-btn--blue pill-btn--sm">获取</a>
+      </div>
+    </div>
+  </div>
+
+  <main id="top">
+    <!-- =========================================================
+         SECTION 1: FULL-BLEED PURE BLACK HERO (#000000)
+         ========================================================= -->
+    <section class="hero surface-dark" aria-labelledby="heroHeading">
+      <div class="hero__ribbon">
+        <span>原生 Kotlin + Jetpack Compose · Chery SDK v1.3.0 · 适配 Android 8.0 至 Android 16+</span>
+      </div>
+
+      <div class="hero__container">
+        <div class="hero__copy">
+          <p class="eyebrow eyebrow--hero">奇瑞原生 Android 极速车控</p>
+          <h1 class="hero__title" id="heroHeading">极速控车，原生归位。</h1>
+          <p class="hero__subtitle">
+            专为奇瑞车主打造的极简展厅座舱与实时桌面小组件。<br class="br-desktop" />
+            没有冗余资讯，没有干扰弹窗，只有你和爱车之间最直接的回应。
+          </p>
+          <div class="hero__cta-row">
+            <a href="#download" class="pill-btn pill-btn--blue pill-btn--lg">获取 Android 版</a>
+            <a href="#showroom" class="pill-btn pill-btn--ghost-dark pill-btn--lg">探索车型展厅</a>
+          </div>
+        </div>
+
+        <div class="hero__stage" aria-label="风云 A9L 展厅视觉与瑞行真机界面展示">
+          <div class="hero__backdrop-word" aria-hidden="true">RUIXING</div>
+          <div class="hero__spotlight" aria-hidden="true"></div>
+
+          <figure class="hero__car-wrap" id="heroCarWrap">
+            <img
+              src="./assets/cars/car_a9l_star_silver.png"
+              alt="风云 A9L 星瀚银前 3/4 棚拍实车图"
+              class="hero__car-img"
+              width="1200"
+              height="600"
+              decoding="async"
+              fetchpriority="high"
+            />
+          </figure>
+
+          <!-- Sleek flagship phone hardware framing real RuiXing dark screenshot -->
+          <div class="hero__device-anchor">
+            <div class="phone-frame phone-frame--hero">
+              <div class="phone-frame__camera" aria-hidden="true"></div>
+              <img
+                src="./assets/screens/home-dark.png"
+                alt="瑞行 App 深色模式车控主页真机画面"
+                class="phone-frame__screen"
+                width="784"
+                height="1700"
+                decoding="async"
+              />
+            </div>
+          </div>
+
+          <div class="hero__floor-line" aria-hidden="true"></div>
+        </div>
+
+        <div class="hero__meta-bar">
+          <div class="hero__meta-item">
+            <span class="hero__meta-val tabular-nums">&lt; 1 ms</span>
+            <span class="hero__meta-label">热数据 SWR 秒开命中</span>
+          </div>
+          <div class="hero__meta-divider" aria-hidden="true"></div>
+          <div class="hero__meta-item">
+            <span class="hero__meta-val tabular-nums">43 条</span>
+            <span class="hero__meta-label">全协议安全远程指令</span>
+          </div>
+          <div class="hero__meta-divider" aria-hidden="true"></div>
+          <div class="hero__meta-item">
+            <span class="hero__meta-val tabular-nums">28 款</span>
+            <span class="hero__meta-label">奇瑞官网前 3/4 实车图</span>
+          </div>
+          <div class="hero__meta-divider" aria-hidden="true"></div>
+          <div class="hero__meta-item">
+            <span class="hero__meta-val tabular-nums">0 次</span>
+            <span class="hero__meta-label">异常态盲目自动重发</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 2: HIGHLIGHTS CAROUSEL (#161617)
+         ========================================================= -->
+    <section class="highlights surface-dark" id="highlights" aria-labelledby="highlightsHeading">
+      <div class="section-shell">
+        <div class="section-header section-header--split reveal">
+          <div>
+            <h2 class="section-title section-title--dark" id="highlightsHeading">先睹为快。</h2>
+          </div>
+          <a href="#showroom" class="text-link text-link--dark">
+            查看全部 28 款车型外观
+            <svg class="inline-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </a>
+        </div>
+      </div>
+
+      <div class="carousel-viewport" id="highlightsViewport">
+        <div class="carousel-track" id="highlightsTrack" role="region" aria-roledescription="carousel" aria-label="核心亮点轮播">
+          <!-- Slide 1: Dark & Light Dual Showroom -->
+          <article class="highlight-card is-active" data-slide="0">
+            <div class="highlight-card__copy">
+              <p class="highlight-card__kicker">极简展厅主页</p>
+              <h3 class="highlight-card__title">
+                右侧入画，留白有度。<br />
+                每次打开，如步入私享车库。
+              </h3>
+            </div>
+            <div class="highlight-card__visual highlight-card__visual--phones">
+              <div class="dual-phones">
+                <div class="phone-frame phone-frame--sm phone-frame--dark-card">
+                  <div class="phone-frame__camera" aria-hidden="true"></div>
+                  <img src="./assets/screens/home-dark.png" alt="瑞行深色石墨模式首页" width="784" height="1700" loading="lazy" />
+                </div>
+                <div class="phone-frame phone-frame--sm phone-frame--light-card">
+                  <div class="phone-frame__camera" aria-hidden="true"></div>
+                  <img src="./assets/screens/home-light.png" alt="瑞行浅色银白模式首页" width="784" height="1700" loading="lazy" />
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Slide 2: Sub-millisecond Speed Architecture -->
+          <article class="highlight-card" data-slide="1">
+            <div class="highlight-card__copy">
+              <p class="highlight-card__kicker">极速链路</p>
+              <h3 class="highlight-card__title">
+                预建 3 条 HTTP/2 长连接。<br />
+                热数据毫秒直出，告别转圈。
+              </h3>
+            </div>
+            <div class="highlight-card__visual highlight-card__visual--speed">
+              <div class="speed-stage">
+                <div class="speed-big-number tabular-nums">
+                  <span class="speed-big-number__op">&lt;</span>1<span class="speed-big-number__unit">ms</span>
+                </div>
+                <div class="speed-pipeline" aria-label="极速刷新管线">
+                  <div class="speed-node">
+                    <span class="speed-node__tag">01 · 冷启动</span>
+                    <span class="speed-node__name">warmup() 预热 TLS 与 DNS</span>
+                  </div>
+                  <div class="speed-connector" aria-hidden="true"></div>
+                  <div class="speed-node">
+                    <span class="speed-node__tag">02 · 首屏直出</span>
+                    <span class="speed-node__name">CacheMode.FAST SWR 命中</span>
+                  </div>
+                  <div class="speed-connector" aria-hidden="true"></div>
+                  <div class="speed-node">
+                    <span class="speed-node__tag">03 · 并发扇出</span>
+                    <span class="speed-node__name">SingleFlight 合并与并行刷新</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Slide 3: Restrained Liquid Glass Trio -->
+          <article class="highlight-card" data-slide="2">
+            <div class="highlight-card__copy">
+              <p class="highlight-card__kicker">液态玻璃边界</p>
+              <h3 class="highlight-card__title">
+                液态玻璃，克制共生。<br />
+                只留在触手可及的三处交互。
+              </h3>
+            </div>
+            <div class="highlight-card__visual highlight-card__visual--glass">
+              <div class="glass-trio-stage">
+                <div class="glass-demo-item">
+                  <div class="glass-capsule-bar" role="group" aria-label="悬浮液态玻璃底栏示意">
+                    <span class="glass-capsule-bar__item is-selected">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <path d="M5 14l1.5-4.5A2 2 0 0 1 8.4 8h7.2a2 2 0 0 1 1.9 1.5L19 14M4 14h16v4a1 1 0 0 1-1 1h-1a1 1 0 0 1-1-1v-1H7v1a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-4z" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                      <span>车控</span>
+                    </span>
+                    <span class="glass-capsule-bar__item">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <rect x="4" y="4" width="7" height="7" rx="1.8" />
+                        <rect x="13" y="4" width="7" height="7" rx="1.8" />
+                        <rect x="4" y="13" width="7" height="7" rx="1.8" />
+                        <rect x="13" y="13" width="7" height="7" rx="1.8" />
+                      </svg>
+                      <span>小组件</span>
+                    </span>
+                    <span class="glass-capsule-bar__item">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                        <circle cx="12" cy="8.5" r="3.5" />
+                        <path d="M5.5 19.5c1.2-3 3.6-4.5 6.5-4.5s5.3 1.5 6.5 4.5" stroke-linecap="round" />
+                      </svg>
+                      <span>我的</span>
+                    </span>
+                  </div>
+                  <span class="glass-demo-label">01 · 底部悬浮导航栏</span>
+                </div>
+
+                <div class="glass-demo-row">
+                  <div class="glass-demo-item">
+                    <button type="button" class="liquid-switch is-on" id="demoLiquidToggle" role="switch" aria-checked="true" aria-label="体验液态玻璃开关">
+                      <span class="liquid-switch__thumb"></span>
+                    </button>
+                    <span class="glass-demo-label">02 · 独立画布布尔开关</span>
+                  </div>
+                  <div class="glass-demo-item">
+                    <div class="liquid-dialog-mini">
+                      <span class="liquid-dialog-mini__title">确认解锁车门？</span>
+                      <span class="liquid-dialog-mini__desc">48dp 同心圆角 · 同窗口浮层</span>
+                    </div>
+                    <span class="glass-demo-label">03 · 全局同窗口弹窗</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Slide 4: Desktop Widgets -->
+          <article class="highlight-card" data-slide="3">
+            <div class="highlight-card__copy">
+              <p class="highlight-card__kicker">Jetpack Glance 小组件</p>
+              <h3 class="highlight-card__title">
+                锁车、车窗与剩余续航，<br />
+                留在桌面最顺眼的那一格。
+              </h3>
+            </div>
+            <div class="highlight-card__visual highlight-card__visual--widget-preview">
+              <div class="mini-glance-card">
+                <div class="mini-glance-card__top">
+                  <div class="mini-glance-card__info">
+                    <span class="mini-glance-card__model">风云 A9L</span>
+                    <div class="mini-glance-card__range tabular-nums">136<span>km</span></div>
+                    <div class="mini-glance-card__status">
+                      <span class="status-dot"></span>
+                      <span>已上锁</span>
+                      <span class="status-sep">车窗已关</span>
+                    </div>
+                  </div>
+                  <div class="mini-glance-card__car">
+                    <span class="mini-glance-card__time tabular-nums">刚刚</span>
+                    <img src="./assets/cars/car_a9l_star_silver.png" alt="桌面小组件实车展示" width="1200" height="600" loading="lazy" />
+                  </div>
+                </div>
+                <div class="mini-glance-card__dock">
+                  <span class="mini-dock-tile" aria-label="解锁">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="11" width="14" height="9" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>
+                  </span>
+                  <span class="mini-dock-tile" aria-label="空调">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 12c0-3 2.5-5 5-4 1.5.6 2 2.4 1 3.7-.8 1-2.5 1.3-6 .3zm0 0c3 0 5 2.5 4 5-.6 1.5-2.4 2-3.7 1-1-.8-1.3-2.5-.3-6zm0 0c0 3-2.5 5-5 4-1.5-.6-2-2.4-1-3.7.8-1 2.5-1.3 6-.3zm0 0c-3 0-5-2.5-4-5 .6-1.5 2.4-2 3.7-1 1 .8 1.3 2.5.3 6z" stroke-linejoin="round"/></svg>
+                  </span>
+                  <span class="mini-dock-tile" aria-label="尾门">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 15h15l1-3.5-3.2-1.5L13.5 7H9l-1 4-4 1v3z" stroke-linejoin="round"/><circle cx="7.5" cy="17" r="1.5"/><circle cx="16.5" cy="17" r="1.5"/><path d="M15 4l2.5 2.5" stroke-linecap="round"/></svg>
+                  </span>
+                  <span class="mini-dock-tile" aria-label="寻车">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M5 10v4h3.5l4.5 3.5V6.5L8.5 10H5z" stroke-linejoin="round"/><path d="M16.5 9.2a4 4 0 0 1 0 5.6M19 6.8a7.5 7.5 0 0 1 0 10.4" stroke-linecap="round"/></svg>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- Apple-style detached frosted pill pagination + play/pause -->
+      <div class="carousel-controls">
+        <div class="carousel-dots-pill" role="tablist" aria-label="亮点切换">
+          <button type="button" class="carousel-dot is-active" data-goto="0" role="tab" aria-selected="true" aria-label="亮点 1：极简展厅主页"></button>
+          <button type="button" class="carousel-dot" data-goto="1" role="tab" aria-selected="false" aria-label="亮点 2：极速链路"></button>
+          <button type="button" class="carousel-dot" data-goto="2" role="tab" aria-selected="false" aria-label="亮点 3：液态玻璃边界"></button>
+          <button type="button" class="carousel-dot" data-goto="3" role="tab" aria-selected="false" aria-label="亮点 4：桌面小组件"></button>
+        </div>
+        <button type="button" class="carousel-play-btn" id="carouselPlayToggle" aria-label="暂停自动轮播" aria-pressed="false">
+          <svg class="icon-pause" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <rect x="4" y="3" width="2.8" height="10" rx="1" />
+            <rect x="9.2" y="3" width="2.8" height="10" rx="1" />
+          </svg>
+          <svg class="icon-play" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" hidden>
+            <path d="M4.5 3.2a.7.7 0 0 1 1.06-.6l7.5 4.8a.7.7 0 0 1 0 1.2l-7.5 4.8a.7.7 0 0 1-1.06-.6V3.2z" />
+          </svg>
+        </button>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 3: INTERACTIVE PRODUCT VIEWER (#000000, Apple #design)
+         ========================================================= -->
+    <section class="showroom surface-dark" id="showroom" aria-labelledby="showroomHeading">
+      <div class="section-shell">
+        <div class="section-header reveal">
+          <p class="eyebrow">外观与展厅</p>
+          <h2 class="section-title section-title--dark" id="showroomHeading">细节拉满，一眼入戏。</h2>
+        </div>
+
+        <div class="viewer-grid reveal">
+          <!-- Left column: Apple-style expanding frosted trigger pills -->
+          <div class="viewer-controls" id="viewerControls">
+            <!-- Panel 1: Fulwin A9L 6 Official Paints -->
+            <div class="viewer-pill-group is-open" data-viewer-panel="paint">
+              <button type="button" class="viewer-trigger" aria-expanded="true">
+                <span class="viewer-trigger__icon" aria-hidden="true"></span>
+                <span class="viewer-trigger__label">风云 A9L 6 色车漆</span>
+              </button>
+              <div class="viewer-panel">
+                <p class="viewer-panel__desc">
+                  <strong id="paintStatusText">星瀚银。</strong>
+                  首页展厅与桌面小组件实时联动，均为奇瑞官网前 3/4 透明底棚拍实车图。
+                </p>
+                <div class="paint-swatches" id="paintSwatches" role="radiogroup" aria-label="选择风云 A9L 官方车漆">
+                  <!-- Populated by app.js -->
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 2: All 28 Chery Models across 4 Series -->
+            <div class="viewer-pill-group" data-viewer-panel="models">
+              <button type="button" class="viewer-trigger" aria-expanded="false">
+                <span class="viewer-trigger__icon" aria-hidden="true"></span>
+                <span class="viewer-trigger__label">四大车系 · 28 款原厂实车</span>
+              </button>
+              <div class="viewer-panel">
+                <p class="viewer-panel__desc">
+                  <strong>按车名与代号自动匹配，</strong>也可随时手动指定，覆盖风云、瑞虎、艾瑞泽与 QQ 全系。
+                </p>
+                <div class="series-segmented" id="seriesSegmented" role="tablist" aria-label="奇瑞车系切换">
+                  <!-- Populated by app.js -->
+                </div>
+                <div class="model-chips" id="modelChips" role="listbox" aria-label="选择车型">
+                  <!-- Populated by app.js -->
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 3: Dual Theme & Pure Black OLED -->
+            <div class="viewer-pill-group" data-viewer-panel="theme">
+              <button type="button" class="viewer-trigger" aria-expanded="false">
+                <span class="viewer-trigger__icon" aria-hidden="true"></span>
+                <span class="viewer-trigger__label">深浅双主题与纯黑 OLED</span>
+              </button>
+              <div class="viewer-panel">
+                <p class="viewer-panel__desc">
+                  <strong>MaterialKolor SPEC_2025 色彩引擎。</strong>支持展厅钛灰、纯黑 OLED 与 Android 12+ 壁纸动态取色。
+                </p>
+                <div class="theme-toggle-pills" role="radiogroup" aria-label="切换真机界面主题">
+                  <button type="button" class="mini-choice is-active" data-phone-theme="dark" aria-checked="true">深色石墨</button>
+                  <button type="button" class="mini-choice" data-phone-theme="light" aria-checked="false">浅色银白</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 4: Three Powertrains -->
+            <div class="viewer-pill-group" data-viewer-panel="powertrain">
+              <button type="button" class="viewer-trigger" aria-expanded="false">
+                <span class="viewer-trigger__icon" aria-hidden="true"></span>
+                <span class="viewer-trigger__label">插混、纯电、燃油三动力适配</span>
+              </button>
+              <div class="viewer-panel">
+                <p class="viewer-panel__desc">
+                  <strong>按实车动力自适应排版。</strong>燃油车不出现电池字样，纯电车不出现油箱字样，插混双大数卡直显纯电与综合续航。
+                </p>
+                <div class="theme-toggle-pills" id="powertrainPills" role="radiogroup" aria-label="切换动力类型展示">
+                  <button type="button" class="mini-choice is-active" data-powertrain="phev" aria-checked="true">插混 PHEV</button>
+                  <button type="button" class="mini-choice" data-powertrain="bev" aria-checked="false">纯电 BEV</button>
+                  <button type="button" class="mini-choice" data-powertrain="ice" aria-checked="false">燃油 ICE</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right column: Seamless Pure Black Stage -->
+          <div class="viewer-stage" id="viewerStage">
+            <!-- Mode A: Studio Car Display -->
+            <div class="stage-car-view is-visible" id="stageCarView">
+              <div class="stage-meta-top">
+                <span class="stage-series-badge" id="stageSeriesBadge">风云序列</span>
+                <span class="stage-model-caption" id="stageModelCaption">风云 A9L · 星瀚银</span>
+              </div>
+              <div class="stage-car-canvas">
+                <div class="stage-car-glow" id="stageCarGlow" aria-hidden="true"></div>
+                <img
+                  id="stageCarImage"
+                  src="./assets/cars/car_a9l_star_silver.png"
+                  alt="风云 A9L 星瀚银实车预览"
+                  class="stage-car-img"
+                  width="1200"
+                  height="600"
+                />
+                <div class="stage-floor-line" aria-hidden="true"></div>
+              </div>
+              <p class="stage-footnote" id="stageCarFootnote">
+                当前所示为星瀚银风云 A9L。支持按车辆名称自动识别，或一键切换全部 28 款原厂棚拍外观。
+              </p>
+            </div>
+
+            <!-- Mode B: Real Phone Theme Comparison -->
+            <div class="stage-phone-view" id="stagePhoneView" hidden>
+              <div class="stage-phone-wrap">
+                <div class="phone-frame phone-frame--stage">
+                  <div class="phone-frame__camera" aria-hidden="true"></div>
+                  <img
+                    id="stagePhoneImage"
+                    src="./assets/screens/home-dark.png"
+                    alt="瑞行 App 真机主题预览"
+                    width="784"
+                    height="1700"
+                  />
+                </div>
+                <p class="stage-footnote" id="stagePhoneCaption">
+                  深色石墨模式：零阴影五阶色阶秩序，右侧实车留白、四格对称控车坞与悬浮液态玻璃底栏。
+                </p>
+              </div>
+            </div>
+
+            <!-- Mode C: Three Powertrain Telemetry Cards -->
+            <div class="stage-powertrain-view" id="stagePowertrainView" hidden>
+              <div class="telemetry-pair" id="telemetryPair">
+                <!-- Dynamically updated by app.js -->
+              </div>
+              <p class="stage-footnote" id="stagePowertrainCaption">
+                插混（PHEV）：左卡展示纯电续航与电量进度条（充电态自动切换绿色与剩余时间），右卡展示综合与燃油拆解。
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 4: REMOTE CONTROL & ZERO-RETRY SAFETY (#161617)
+         ========================================================= -->
+    <section class="control-section surface-dark" id="control" aria-labelledby="controlHeading">
+      <div class="section-shell">
+        <div class="editorial-block reveal">
+          <p class="eyebrow">远程控车与安全闭环</p>
+          <h2 class="section-title section-title--dark" id="controlHeading">指令发出去，心里有底。</h2>
+          <p class="editorial-lead">
+            每一次锁车、开空调、开尾门或鸣笛寻车，<strong>都有实时的阶段回执与真车状态对齐。</strong>
+            瑞行遵循物理车控单发不重试原则：云端 1 秒内受理即给触感反馈，随后按前密后疏节拍轮询回执并在完成后自动拉取真车快照；若遇弱网超时，<strong>只提供凭回执单号查询结果，绝不盲目重复发送物理动作。</strong>
+          </p>
+        </div>
+
+        <!-- Interactive Control Simulator -->
+        <div class="control-lab reveal">
+          <div class="control-lab__panel">
+            <div class="control-lab__head">
+              <div>
+                <h3 class="control-lab__title">风云 A9L</h3>
+                <p class="control-lab__status" id="simStatusLine">
+                  <span class="status-dot status-dot--ok" id="simStatusDot"></span>
+                  <span id="simStatusText">已上锁 · 车内 26°C · 刚刚更新</span>
+                </p>
+              </div>
+              <label class="uncertain-toggle">
+                <input type="checkbox" id="simUncertainMode" />
+                <span class="uncertain-toggle__track" aria-hidden="true"></span>
+                <span class="uncertain-toggle__label">模拟弱网超时态</span>
+              </label>
+            </div>
+
+            <!-- Symmetric Control Dock matching RuiXing App -->
+            <div class="sim-dock" id="simDock" role="group" aria-label="交互式控车体验">
+              <button type="button" class="sim-tile" data-action="lock">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <rect x="5" y="11" width="14" height="9" rx="2.5" />
+                  <path d="M8 11V8a4 4 0 0 1 8 0v3" />
+                </svg>
+                <span class="sim-tile__label" id="simLockLabel">解锁</span>
+              </button>
+
+              <button type="button" class="sim-tile" data-action="climate">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M12 12c0-3 2.5-5 5-4 1.5.6 2 2.4 1 3.7-.8 1-2.5 1.3-6 .3zm0 0c3 0 5 2.5 4 5-.6 1.5-2.4 2-3.7 1-1-.8-1.3-2.5-.3-6zm0 0c0 3-2.5 5-5 4-1.5-.6-2-2.4-1-3.7.8-1 2.5-1.3 6-.3zm0 0c-3 0-5-2.5-4-5 .6-1.5 2.4-2 3.7-1 1 .8 1.3 2.5.3 6z" stroke-linejoin="round" />
+                </svg>
+                <span class="sim-tile__label" id="simClimateLabel">空调</span>
+              </button>
+
+              <button type="button" class="sim-tile" data-action="tailgate">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M4 15h15l1-3.5-3.2-1.5L13.5 7H9l-1 4-4 1v3z" stroke-linejoin="round" />
+                  <circle cx="7.5" cy="17" r="1.5" />
+                  <circle cx="16.5" cy="17" r="1.5" />
+                  <path d="M15 4l2.5 2.5" stroke-linecap="round" />
+                </svg>
+                <span class="sim-tile__label" id="simTailgateLabel">开尾门</span>
+              </button>
+
+              <button type="button" class="sim-tile" data-action="findcar">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M5 10v4h3.5l4.5 3.5V6.5L8.5 10H5z" stroke-linejoin="round" />
+                  <path d="M16.5 9.2a4 4 0 0 1 0 5.6M19 6.8a7.5 7.5 0 0 1 0 10.4" stroke-linecap="round" />
+                </svg>
+                <span class="sim-tile__label">鸣笛寻车</span>
+              </button>
+
+              <button type="button" class="sim-tile" data-action="steering">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <circle cx="12" cy="12" r="8" />
+                  <circle cx="12" cy="12" r="2" />
+                  <path d="M4.6 10h14.8M12 14v6" stroke-linecap="round" />
+                </svg>
+                <span class="sim-tile__label" id="simSteeringLabel">方向盘加热</span>
+              </button>
+
+              <button type="button" class="sim-tile" data-action="sentinel">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <path d="M12 3.5l7 3v5.2c0 4.4-2.9 7.5-7 8.8-4.1-1.3-7-4.4-7-8.8V6.5l7-3z" stroke-linejoin="round" />
+                  <circle cx="12" cy="11.5" r="2.2" />
+                </svg>
+                <span class="sim-tile__label" id="simSentinelLabel">哨兵模式</span>
+              </button>
+            </div>
+
+            <!-- Receipt-only action banner (shown when uncertain mode triggers) -->
+            <div class="uncertain-alert" id="uncertainAlert" hidden>
+              <div class="uncertain-alert__copy">
+                <strong>回执暂未确认（单号 <span class="tabular-nums" id="uncertainTicketId">TK-8941</span>）</strong>
+                <span>为避免重复触发物理车控，已拦截自动重发。你可以仅查询该单号的最新回执状态。</span>
+              </div>
+              <button type="button" class="pill-btn pill-btn--blue pill-btn--sm" id="pollReceiptOnlyBtn">仅查回执</button>
+            </div>
+          </div>
+
+          <!-- Right column: Live SDK State Machine Pipeline -->
+          <div class="control-lab__timeline">
+            <p class="timeline-kicker">SDK 控车状态机 · controlFlow()</p>
+            <ol class="phase-list" id="phaseList">
+              <li class="phase-step" data-phase="ACCEPTED">
+                <span class="phase-step__dot" aria-hidden="true"></span>
+                <div>
+                  <div class="phase-step__head">
+                    <strong>ACCEPTED</strong>
+                    <span class="tabular-nums">&lt; 1.0s</span>
+                  </div>
+                  <p>云端签收指令，界面即时应用乐观状态并触发触觉反馈。</p>
+                </div>
+              </li>
+              <li class="phase-step" data-phase="INTERMEDIATE">
+                <span class="phase-step__dot" aria-hidden="true"></span>
+                <div>
+                  <div class="phase-step__head">
+                    <strong>INTERMEDIATE</strong>
+                    <span class="tabular-nums">0.8s → 3.0s</span>
+                  </div>
+                  <p>前密后疏阶梯轮询车端 T-Box 执行进度，减少无效请求。</p>
+                </div>
+              </li>
+              <li class="phase-step" data-phase="SUCCESS">
+                <span class="phase-step__dot" aria-hidden="true"></span>
+                <div>
+                  <div class="phase-step__head">
+                    <strong>SUCCESS</strong>
+                    <span>终态确认</span>
+                  </div>
+                  <p>收到车端执行完成回执，高危动作（解锁、尾门、启停）前置确认防护。</p>
+                </div>
+              </li>
+              <li class="phase-step" data-phase="STATE_SYNCED">
+                <span class="phase-step__dot" aria-hidden="true"></span>
+                <div>
+                  <div class="phase-step__head">
+                    <strong>STATE_SYNCED</strong>
+                    <span class="tabular-nums">+2s / +6s</span>
+                  </div>
+                  <p>自动回拉真车快照并同步写入桌面小组件，确保真车状态一致。</p>
+                </div>
+              </li>
+            </ol>
+            <p class="timeline-hint" id="timelineHint">点击左侧任意控车按键，实时体验完整执行链路。</p>
+          </div>
+        </div>
+
+        <!-- 3 High-Contrast Apple Metrics -->
+        <div class="metrics-strip reveal">
+          <div class="metric-item">
+            <span class="metric-item__eyebrow">全面覆盖</span>
+            <span class="metric-item__value tabular-nums">43 条</span>
+            <p class="metric-item__desc">覆盖门锁、空调、车窗、尾门、充电计划、电池预热、哨兵模式与冷暖箱等安全远控指令，并物理封禁 OTA 写入路径。</p>
+          </div>
+          <div class="metric-item">
+            <span class="metric-item__eyebrow">座椅双路由</span>
+            <span class="metric-item__value tabular-nums">7 座位</span>
+            <p class="metric-item__desc">前排、二排至三排加热与通风独立适配，根据权限树自动裁剪虚设按键，遇无独立通道车型自动回退空调合并路由。</p>
+          </div>
+          <div class="metric-item">
+            <span class="metric-item__eyebrow">限流与容错</span>
+            <span class="metric-item__value tabular-nums">零绕过</span>
+            <p class="metric-item__desc">遇 429 限流立即持久化冷却并顺延唤醒，绝不高频重试；按真实硬件能力动态显示，不让老车看到点不动的死按钮。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 5: JETPACK GLANCE WIDGETS (#f5f5f7 LIGHT BREAK!)
+         ========================================================= -->
+    <section class="widgets-section surface-light" id="widgets" aria-labelledby="widgetsHeading">
+      <div class="section-shell">
+        <div class="section-header section-header--center reveal">
+          <p class="eyebrow eyebrow--light">Jetpack Glance Material 3</p>
+          <h2 class="section-title section-title--light" id="widgetsHeading">桌面小组件，留白有度。</h2>
+          <p class="section-subtitle section-subtitle--light">
+            100% 原生 Glance 矢量文字渲染，告别糊边离屏截图。把门锁与车窗状态留在最显眼的位置，10 项常用控车键随心编排。
+          </p>
+        </div>
+
+        <!-- Interactive Widget Studio Card -->
+        <div class="widget-studio reveal">
+          <div class="widget-studio__toolbar">
+            <div class="segmented-light" id="widgetThemeTabs" role="radiogroup" aria-label="小组件外观主题">
+              <button type="button" class="segmented-light__btn is-active" data-wtheme="light" aria-checked="true">展厅浅色</button>
+              <button type="button" class="segmented-light__btn" data-wtheme="dark" aria-checked="false">展厅深色</button>
+              <button type="button" class="segmented-light__btn" data-wtheme="oled" aria-checked="false">纯黑 OLED</button>
+            </div>
+            <span class="widget-studio__meta">三种响应式规格 · 同步当前选中车型</span>
+          </div>
+
+          <!-- Wallpaper Canvas holding all 3 official Glance widget sizes -->
+          <div class="widget-wallpaper" id="widgetWallpaper" data-wtheme="light">
+            <!-- 4x2 Dashboard Widget -->
+            <div class="widget-col widget-col--main">
+              <span class="widget-size-tag">4×2 主控卡</span>
+              <div class="glance-widget glance-widget--dashboard" id="glanceDashboard">
+                <div class="gw-dash__top">
+                  <div class="gw-dash__left">
+                    <span class="gw-model" data-bind-model>风云 A9L</span>
+                    <div class="gw-range tabular-nums">136<span>km</span></div>
+                    <div class="gw-park">
+                      <span class="gw-dot"></span>
+                      <span>已上锁</span>
+                      <span class="gw-park__sep">车窗已关</span>
+                    </div>
+                  </div>
+                  <div class="gw-dash__right">
+                    <span class="gw-time tabular-nums">18:20</span>
+                    <img
+                      src="./assets/cars/car_a9l_star_silver.png"
+                      alt="4×2 桌面小组件实车图"
+                      class="gw-car-img"
+                      data-bind-car-img
+                      width="1200"
+                      height="600"
+                      loading="lazy"
+                    />
+                  </div>
+                </div>
+                <div class="gw-dash__dock" id="gwDashDock">
+                  <!-- Populated dynamically from selected 4 slots -->
+                </div>
+              </div>
+            </div>
+
+            <!-- 2x2 Compact Widget -->
+            <div class="widget-col widget-col--compact">
+              <span class="widget-size-tag">2×2 实车卡</span>
+              <div class="glance-widget glance-widget--compact">
+                <div class="gw-compact__head">
+                  <span class="gw-model" data-bind-model>风云 A9L</span>
+                  <span class="gw-dot"></span>
+                </div>
+                <div class="gw-compact__car">
+                  <img
+                    src="./assets/cars/car_a9l_star_silver.png"
+                    alt="2×2 实车小组件"
+                    class="gw-car-img"
+                    data-bind-car-img
+                    width="1200"
+                    height="600"
+                    loading="lazy"
+                  />
+                </div>
+                <div class="gw-range gw-range--md tabular-nums">136<span>km</span></div>
+                <span class="gw-compact__status">已上锁 · 车窗已关</span>
+              </div>
+            </div>
+
+            <!-- 4x1 Strip Widget -->
+            <div class="widget-col widget-col--strip">
+              <span class="widget-size-tag">4×1 快捷条</span>
+              <div class="glance-widget glance-widget--strip">
+                <div class="gw-strip__left">
+                  <div class="gw-range gw-range--sm tabular-nums">136<span>km</span></div>
+                  <span class="gw-strip__status">已上锁 · 车窗已关</span>
+                </div>
+                <div class="gw-strip__car">
+                  <img
+                    src="./assets/cars/car_a9l_star_silver.png"
+                    alt="4×1 快捷条实车"
+                    class="gw-car-img"
+                    data-bind-car-img
+                    width="1200"
+                    height="600"
+                    loading="lazy"
+                  />
+                </div>
+                <div class="gw-strip__divider" aria-hidden="true"></div>
+                <div class="gw-strip__actions" id="gwStripDock">
+                  <!-- Top 3 selected slots -->
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Interactive 10-slot QuickControlSlot picker -->
+          <div class="slot-customizer">
+            <div class="slot-customizer__head">
+              <span class="slot-customizer__title">自定义快捷控车键（最多同时选 4 项）</span>
+              <span class="slot-customizer__count tabular-nums" id="slotCountLabel">已选 4 / 4</span>
+            </div>
+            <div class="slot-pills" id="slotPills" role="group" aria-label="自定义桌面快捷控车键">
+              <!-- Populated by app.js -->
+            </div>
+          </div>
+        </div>
+
+        <!-- 3 Apple .section-incentive Light White Cards with circular + detail toggle -->
+        <div class="incentive-grid reveal">
+          <article class="incentive-card">
+            <div class="incentive-card__icon" aria-hidden="true">
+              <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.7">
+                <rect x="4" y="5" width="20" height="18" rx="4" />
+                <path d="M9 14l3.2 3.2L19 10.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h3 class="incentive-card__title">冷启动零空白</h3>
+            <p class="incentive-card__body">
+              本地双持久化存储车辆与脱敏快照，重启桌面也能瞬间渲染上次状态，不再面对空白占位卡片。
+            </p>
+            <div class="incentive-card__extra" hidden>
+              快照仅保存脱敏车架号与必要停车/续航信息，不含精确坐标与账号凭据；进程重建时先自动恢复车辆注册再拉取云端。
+            </div>
+            <button type="button" class="circle-plus-btn" aria-expanded="false" aria-label="展开冷启动零空白详情">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3.5v9M3.5 8h9" stroke-linecap="round" /></svg>
+            </button>
+          </article>
+
+          <article class="incentive-card">
+            <div class="incentive-card__icon" aria-hidden="true">
+              <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.7">
+                <circle cx="14" cy="14" r="9" />
+                <path d="M14 9v5l3.5 2.2" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <h3 class="incentive-card__title">清后台仍持久保鲜</h3>
+            <p class="incentive-card__body">
+              结合 WorkManager 周期调度与维护窗闹钟自续链，配合智能闸门，既保新鲜又省电不扰民。
+            </p>
+            <div class="incentive-card__extra" hidden>
+              后台刷新只请求不含定位的车况并执行 60 秒防撞与新鲜度判定；支持应用内一键引导忽略电池优化。
+            </div>
+            <button type="button" class="circle-plus-btn" aria-expanded="false" aria-label="展开后台保鲜详情">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3.5v9M3.5 8h9" stroke-linecap="round" /></svg>
+            </button>
+          </article>
+
+          <article class="incentive-card">
+            <div class="incentive-card__icon" aria-hidden="true">
+              <svg viewBox="0 0 28 28" fill="none" stroke="currentColor" stroke-width="1.7">
+                <rect x="4" y="4" width="8.5" height="8.5" rx="2.2" />
+                <rect x="15.5" y="4" width="8.5" height="8.5" rx="2.2" />
+                <rect x="4" y="15.5" width="8.5" height="8.5" rx="2.2" />
+                <rect x="15.5" y="15.5" width="8.5" height="8.5" rx="2.2" />
+              </svg>
+            </div>
+            <h3 class="incentive-card__title">标准原生小部件</h3>
+            <p class="incentive-card__body">
+              遵循标准 AppWidgetProvider 规范，原生适配各品牌主桌面与小米澎湃OS 安卓小部件入口。
+            </p>
+            <div class="incentive-card__extra" hidden>
+              不添加未过审的厂商私有元数据，桌面选择器自带 Android 12+ 实时布局预览；高危解锁与尾门动作支持跳转车控页二次确认。
+            </div>
+            <button type="button" class="circle-plus-btn" aria-expanded="false" aria-label="展开标准原生小部件详情">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8 3.5v9M3.5 8h9" stroke-linecap="round" /></svg>
+            </button>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 6: ARCHITECTURE & SECURITY BENTO (#000000)
+         ========================================================= -->
+    <section class="architecture surface-dark" id="architecture" aria-labelledby="archHeading">
+      <div class="section-shell">
+        <div class="section-header reveal">
+          <p class="eyebrow">底层引擎与隐私</p>
+          <h2 class="section-title section-title--dark" id="archHeading">硬核底子，稳藏幕后。</h2>
+        </div>
+
+        <div class="bento-shell reveal">
+          <div class="bento-grid">
+            <!-- Tile 1 (Span 2): Three-Channel Protocol Engine -->
+            <article class="bento-tile bento-tile--wide">
+              <span class="bento-tile__kicker">Chery Android SDK v1.3.0</span>
+              <h3 class="bento-tile__title">国行三通道全协议直连。</h3>
+              <p class="bento-tile__desc">
+                一套原生引擎打通奇瑞三代车联网体系，自动识别车辆所属平台与真实权限树。
+              </p>
+              <div class="protocol-lanes">
+                <div class="protocol-lane">
+                  <span class="protocol-lane__badge">platform = 0</span>
+                  <strong>第 3 代雄狮 NTSP</strong>
+                  <span>43 条安全远控 · 112 字段遥测 · 私桩与场景魔方</span>
+                </div>
+                <div class="protocol-lane">
+                  <span class="protocol-lane__badge">platform = 1</span>
+                  <strong>第 2 代雄狮 DTSP</strong>
+                  <span>免抓包原生 SHA-256 签名直连 · 车况、行程与远控回执</span>
+                </div>
+                <div class="protocol-lane">
+                  <span class="protocol-lane__badge">v0300</span>
+                  <strong>智云通道兼容</strong>
+                  <span>覆盖全部 15 个服务类型 · 老款车型优雅只读展示</span>
+                </div>
+              </div>
+            </article>
+
+            <!-- Tile 2: Hardware Keystore Security -->
+            <article class="bento-tile">
+              <span class="bento-tile__kicker">隐私与凭据安全</span>
+              <div class="bento-metric tabular-nums">AES-256</div>
+              <h3 class="bento-tile__sub">Android Keystore 硬件加密。</h3>
+              <p class="bento-tile__desc">
+                Token 仅存硬件加密保险箱并排除系统云备份；明文密码、完整 17 位 VIN、手机号与精确经纬度绝不落盘、绝不进日志。
+              </p>
+            </article>
+
+            <!-- Tile 3: CAN Telemetry Sanitizer -->
+            <article class="bento-tile">
+              <span class="bento-tile__kicker">遥测数据清洗</span>
+              <div class="bento-metric tabular-nums">112<span class="bento-metric__unit">项</span></div>
+              <h3 class="bento-tile__sub">自动过滤 CAN 哨兵噪声。</h3>
+              <p class="bento-tile__desc">
+                统一归一化 kPa / bar / psi 四轮胎压，剔除熄火 0.0、全 255 及 -40°C 异常占位，还原可信车况与动态 / WLTC / CLTC 续航口径。
+              </p>
+            </article>
+
+            <!-- Tile 4 (Span 2): Material 3 Expressive 120fps -->
+            <article class="bento-tile bento-tile--wide">
+              <span class="bento-tile__kicker">120fps 流畅渲染</span>
+              <h3 class="bento-tile__title">Material 3 Expressive 与零开销静置。</h3>
+              <p class="bento-tile__desc">
+                基于 Jetpack Compose Material 3 1.5.0 与物理弹簧动效，严格实行无递归双 Backdrop 分层与静置态零着色器开销。
+                开启系统「移除动画」时自动切换为无眩晕静态过渡，全应用所有点击热区均不小于 48dp。
+              </p>
+              <div class="spec-pill-row">
+                <span class="dark-spec-pill">MotionScheme.expressive()</span>
+                <span class="dark-spec-pill">零阴影五阶色阶</span>
+                <span class="dark-spec-pill">静置零 GPU 空转</span>
+                <span class="dark-spec-pill">支持减弱动态效果</span>
+              </div>
+            </article>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================================================
+         SECTION 7: SPECS & DOWNLOAD (#f5f5f7 LIGHT MODE)
+         ========================================================= -->
+    <section class="specs-download surface-light" id="specs" aria-labelledby="specsHeading">
+      <div class="section-shell">
+        <div class="section-header section-header--center reveal">
+          <p class="eyebrow eyebrow--light">技术规格</p>
+          <h2 class="section-title section-title--light" id="specsHeading">一目了然的原生规格。</h2>
+        </div>
+
+        <div class="specs-columns reveal">
+          <div class="spec-row">
+            <span class="spec-row__key">系统要求</span>
+            <span class="spec-row__val tabular-nums">Android 8.0（API 26）及以上，已针对 Android 15 / 16（API 35–37）编译优化</span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__key">客户端架构</span>
+            <span class="spec-row__val">纯原生 Kotlin 2.4 · Jetpack Compose · Material 3 Expressive 1.5.0 · Jetpack Glance 1.2.0</span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__key">车辆动力支持</span>
+            <span class="spec-row__val">插电混动（PHEV）、纯电动（BEV）、燃油（ICE）全系自适应展示</span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__key">外观车型库</span>
+            <span class="spec-row__val">风云（6 款，含 A9L 6 色车漆）、瑞虎（14 款）、艾瑞泽（4 款）、QQ（4 款）共 28 款官方棚拍图</span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__key">主题与无障碍</span>
+            <span class="spec-row__val">浅色银白、深色石墨、纯黑 OLED、Android 12+ 动态壁纸取色、减弱动态效果降级与高对比度适配</span>
+          </div>
+          <div class="spec-row">
+            <span class="spec-row__key">体积与包名</span>
+            <span class="spec-row__val tabular-nums">Release 混淆精简包约 19.4 MB · 应用包名 com.example.ruichekong</span>
+          </div>
+        </div>
+
+        <!-- Download Anchor Card -->
+        <div class="download-card reveal" id="download">
+          <div class="download-card__copy">
+            <p class="eyebrow eyebrow--light">立即体验</p>
+            <h2 class="download-card__title">把瑞行装进你的 Android 手机。</h2>
+            <p class="download-card__sub">
+              当前版本 <strong class="tabular-nums">v1.0 Release</strong> · 支持真实奇瑞账号登录及免登录演示模式，无需复杂配置即可上手。
+            </p>
+          </div>
+          <div class="download-card__actions">
+            <a
+              href="./downloads/app-release.apk"
+              download="ruixing-v1.0-release.apk"
+              class="pill-btn pill-btn--blue pill-btn--lg"
+              id="apkDownloadBtn"
+            >
+              下载 Android 安装包
+            </a>
+            <button type="button" class="pill-btn pill-btn--outline-light pill-btn--lg" id="openInstallGuideBtn">
+              安装与权限说明
+            </button>
+          </div>
+          <p class="download-card__note tabular-nums">
+            APK 文件：ruixing-v1.0-release.apk · 约 19.4 MB · minSdk 26 / targetSdk 37
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Apple-style Footnotes & Minimal Footer (#f5f5f7) -->
+  <footer class="site-footer surface-light" role="contentinfo">
+    <div class="section-shell">
+      <ol class="footnotes">
+        <li>
+          远程控车能力取决于车辆实际配备的硬件模块、所属车联网平台（第 3 代雄狮 NTSP / 第 2 代雄狮 DTSP / 智云）以及云端权限树下发状态；不支持远控的老款车型将自动以只读车况模式呈现。
+        </li>
+        <li>
+          桌面小组件后台刷新频率受 Android 系统电源管理策略与各厂商后台管控影响；建议在「小组件」页开启后台自动同步并按指引忽略电池优化，以获得更稳定的状态保鲜体验。
+        </li>
+        <li>
+          瑞行（RuiXing）为面向奇瑞车主的第三方原生 Android 客户端项目，非奇瑞汽车股份有限公司官方应用。所有账号会话凭据仅通过 Android Keystore 本地硬件加密保存，不经由任何第三方中转服务器。
+        </li>
+      </ol>
+
+      <div class="footer-columns">
+        <div class="footer-col">
+          <h4>探索瑞行</h4>
+          <a href="#highlights">亮点速览</a>
+          <a href="#showroom">28 款实车展厅</a>
+          <a href="#control">远程控车体验</a>
+          <a href="#widgets">桌面小组件</a>
+        </div>
+        <div class="footer-col">
+          <h4>架构与安全</h4>
+          <a href="#architecture">三通道全协议</a>
+          <a href="#architecture">单发不重试安全</a>
+          <a href="#architecture">硬件级凭据隔离</a>
+          <a href="#architecture">120fps 渲染管线</a>
+        </div>
+        <div class="footer-col">
+          <h4>获取与规格</h4>
+          <a href="#specs">技术规格</a>
+          <a href="#download">下载 Android 版</a>
+          <button type="button" class="footer-link-btn" id="footerGuideTrigger">安装与小组件添加指南</button>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>瑞行 RuiXing · 原生 Android 车控与桌面小组件</span>
+        <span>专为奇瑞车主打造</span>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Clean Install & Permissions Modal (Zero negative margin overhang, concentric radius) -->
+  <div class="modal-backdrop" id="installModal" hidden role="dialog" aria-modal="true" aria-labelledby="installModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-dialog__header">
+        <h3 id="installModalTitle">安装与桌面小组件指引</h3>
+        <button type="button" class="modal-close-btn" id="closeInstallModalBtn" aria-label="关闭弹窗">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" /></svg>
+        </button>
+      </div>
+      <div class="modal-dialog__body">
+        <div class="guide-step">
+          <span class="guide-step__num tabular-nums">01</span>
+          <div>
+            <strong>安装 Android APK</strong>
+            <p>下载完成后直接打开安装，若系统提示「未知来源应用」，允许本次安装即可。支持 Android 8.0 及以上系统。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-step__num tabular-nums">02</span>
+          <div>
+            <strong>登录账号或先用演示模式</strong>
+            <p>支持奇瑞短信验证码 / 密码登录及智云账号通道；暂未登录时也可直接浏览演示车况与展厅外观。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-step__num tabular-nums">03</span>
+          <div>
+            <strong>添加桌面小组件</strong>
+            <p>长按手机桌面空白处进入「小组件」，搜索「瑞行」选择 4×2 主控卡、2×2 实车卡或 4×1 快捷条。小米澎湃OS 可在负一屏「+ → 安卓小部件」中找到。</p>
+          </div>
+        </div>
+        <div class="guide-step">
+          <span class="guide-step__num tabular-nums">04</span>
+          <div>
+            <strong>后台保鲜权限（可选）</strong>
+            <p>如需清后台后小组件仍持续同步，可在瑞行「小组件」页开启后台自动同步并授予忽略电池优化权限。</p>
+          </div>
+        </div>
+      </div>
+      <div class="modal-dialog__footer">
+        <span class="modal-dialog__hint">仅需网络权限，凭据硬件加密本地存储</span>
+        <div class="modal-dialog__btns">
+          <button type="button" class="pill-btn pill-btn--outline-light pill-btn--sm" id="dismissInstallModalBtn">知道了</button>
+          <a href="./downloads/app-release.apk" download="ruixing-v1.0-release.apk" class="pill-btn pill-btn--blue pill-btn--sm">立即下载</a>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

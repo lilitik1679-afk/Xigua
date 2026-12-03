@@ -1,0 +1,16 @@
+<resources>
+    <color name="widget_press">#52FFFFFF</color>
+    <color name="widget_surface_start">#17191C</color>
+    <color name="widget_surface_end">#303439</color>
+    <color name="widget_oled_surface">#000000</color>
+    <color name="widget_showroom_top">#1A1D21</color>
+    <color name="widget_showroom_bottom">#111316</color>
+    <color name="widget_showroom_border">#2A2E35</color>
+    <color name="widget_oled_border">#24282E</color>
+    <color name="widget_oled_tile">#16181C</color>
+    <color name="widget_oled_track">#262930</color>
+    <color name="widget_preview_text">#F2F3F5</color>
+    <color name="widget_preview_muted">#8C909A</color>
+    <color name="widget_preview_tile">#23252A</color>
+    <color name="widget_preview_accent">#2AD865</color>
+</resources>

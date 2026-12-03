@@ -1,0 +1,313 @@
+package com.example.ruichekong
+
+import com.chery.sdk.PlatformKind
+import com.chery.sdk.TyreSnapshot
+import com.chery.sdk.VehicleInfo
+import com.chery.sdk.VehicleState
+import com.example.ruichekong.data.DemoVehicleFactory
+import com.example.ruichekong.data.PowertrainType
+import com.example.ruichekong.data.QuickControlSlot
+import com.example.ruichekong.data.RuiUserSettings
+import com.example.ruichekong.data.summarizeDoorsState
+import com.example.ruichekong.data.summarizeTyresState
+import com.example.ruichekong.data.resolveDashboardMetrics
+import com.example.ruichekong.data.resolveWidgetBusySlot
+import com.example.ruichekong.data.widgetSnapshotOf
+import com.example.ruichekong.widget.WidgetCommand
+import com.example.ruichekong.widget.WidgetSyncDecision
+import com.example.ruichekong.widget.WidgetSyncSource
+import com.example.ruichekong.widget.evaluateWidgetSyncDecision
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class WidgetSnapshotAndSyncTest {
+
+    private val closedDoors = mapOf(
+        "fl" to false, "fr" to false, "rl" to false, "rr" to false, "trunk" to false, "hood" to false,
+    )
+
+    @Test
+    fun summarizesDoorsTrunkAndHood() {
+        val closed = summarizeDoorsState(closedDoors)
+        assertFalse(closed.hasAnyOpen)
+        assertEquals("门盖已闭", closed.label)
+
+        assertEquals("车门未关", summarizeDoorsState(closedDoors + ("fr" to true)).label)
+        assertEquals("2 扇车门未关", summarizeDoorsState(closedDoors + ("fl" to true) + ("rl" to true)).label)
+        assertEquals("前舱盖未关", summarizeDoorsState(closedDoors + ("hood" to true)).label)
+        // 尾门优先于车门提示
+        val mixed = summarizeDoorsState(closedDoors + ("trunk" to true) + ("fl" to true))
+        assertTrue(mixed.hasAnyOpen)
+        assertEquals("尾门未关", mixed.label)
+        assertEquals("门盖已闭", summarizeDoorsState(emptyMap()).label)
+    }
+
+    @Test
+    fun summarizesTyrePressureRangeAndAlerts() {
+        val demo = summarizeTyresState(DemoVehicleFactory.stateFor(PowertrainType.PHEV).tyres)
+        assertFalse(demo.hasAlert)
+        assertEquals("2.4–2.5", demo.displayLabel)
+
+        val even = summarizeTyresState(
+            mapOf("fl" to TyreSnapshot(bar = 2.5), "fr" to TyreSnapshot(bar = 2.5), "rl" to TyreSnapshot(bar = 2.5), "rr" to TyreSnapshot(bar = 2.5)),
+        )
+        assertEquals("2.5 bar", even.displayLabel)
+
+        // 仅有 kPa 的车型换算为 bar
+        assertEquals("2.4 bar", summarizeTyresState(mapOf("fl" to TyreSnapshot(kpa = 240))).displayLabel)
+
+        val low = summarizeTyresState(mapOf("fl" to TyreSnapshot(bar = 1.9), "fr" to TyreSnapshot(bar = 2.5)))
+        assertTrue(low.hasAlert)
+        assertEquals("左前 1.9", low.displayLabel)
+
+        val high = summarizeTyresState(mapOf("fl" to TyreSnapshot(bar = 2.5), "fr" to TyreSnapshot(bar = 3.3)))
+        assertEquals("右前 3.3", high.displayLabel)
+
+        val flagged = summarizeTyresState(mapOf("rl" to TyreSnapshot(bar = 2.5, alarm = "1"), "rr" to TyreSnapshot(bar = 2.5, alarm = "normal")))
+        assertEquals("左后异常", flagged.displayLabel)
+
+        val empty = summarizeTyresState(emptyMap())
+        assertFalse(empty.hasAlert)
+        assertEquals("—", empty.displayLabel)
+    }
+
+    @Test
+    fun widgetSnapshotCarriesNewFieldsWithoutPlainVin() {
+        val settings = RuiUserSettings()
+        val phevVehicle = DemoVehicleFactory.vehicleFor(PowertrainType.PHEV)
+        val phev = widgetSnapshotOf(phevVehicle, DemoVehicleFactory.stateFor(PowertrainType.PHEV), settings, isDemo = true)
+        assertEquals(6842, phev.odometerKm)
+        assertEquals(24.0, phev.acTargetTempC)
+        assertTrue(phev.dcGunConnected)
+        assertEquals(2.4, phev.tyreMinBar)
+        assertEquals(2.5, phev.tyreMaxBar)
+        assertEquals("", phev.tyreAlertLabel)
+        assertEquals(false, phev.doorsOpen["trunk"])
+        assertFalse(phev.vinMasked.contains(phevVehicle.vin))
+
+        val bev = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.BEV),
+            DemoVehicleFactory.stateFor(PowertrainType.BEV), settings, isDemo = true,
+        )
+        assertEquals(14.2, bev.avgElecKwh100km)
+        assertEquals(true, bev.sentinelMode)
+
+        val ice = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.ICE),
+            DemoVehicleFactory.stateFor(PowertrainType.ICE), settings, isDemo = true,
+        )
+        assertEquals(7.4, ice.avgFuelL100km)
+        assertNull(ice.avgElecKwh100km)
+        assertNull(ice.sentinelMode)
+
+        // 没有车况时所有新字段保持空值，不影响旧缓存
+        val empty = widgetSnapshotOf(phevVehicle, null, settings, isDemo = false)
+        assertNull(empty.odometerKm)
+        assertTrue(empty.doorsOpen.isEmpty())
+        assertEquals("", empty.tyreAlertLabel)
+    }
+
+    private val now = 10_000_000_000L
+    private val minute = 60_000L
+
+    @Test
+    fun quickControlSlotsKeepOldIdsAndCoverElevenControls() {
+        assertEquals(11, QuickControlSlot.entries.size)
+        // 旧版本已保存的槽位 id 必须仍能解析
+        listOf("lock_toggle", "climate", "windows", "tailgate", "find_car").forEach {
+            assertEquals(it, QuickControlSlot.fromId(it)?.id)
+        }
+        listOf("window_vent", "engine_start", "sentinel", "front_defrost", "steering_heat", "charge_toggle").forEach {
+            assertEquals(it, QuickControlSlot.fromId(it)?.id)
+        }
+        assertNull(QuickControlSlot.fromId("detail_card"))
+    }
+
+    @Test
+    fun slotCommandsToggleAccordingToTheVehicleState() {
+        val base = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.PHEV),
+            DemoVehicleFactory.stateFor(PowertrainType.PHEV), RuiUserSettings(), isDemo = true,
+        )
+        fun cmd(slot: QuickControlSlot, s: com.example.ruichekong.data.CachedWidgetSnapshot = base) = WidgetCommand.forSlot(slot, s)
+
+        assertEquals(WidgetCommand.Unlock, cmd(QuickControlSlot.LockToggle, base.copy(doorLocked = true)))
+        assertEquals(WidgetCommand.Lock, cmd(QuickControlSlot.LockToggle, base.copy(doorLocked = false)))
+        assertEquals(WidgetCommand.ClimateOff, cmd(QuickControlSlot.Climate, base.copy(acOn = true)))
+        assertEquals(WidgetCommand.ClimateOn, cmd(QuickControlSlot.Climate, base.copy(acOn = false)))
+        assertEquals(WidgetCommand.CloseWindows, cmd(QuickControlSlot.Windows))
+        assertEquals(WidgetCommand.VentWindows, cmd(QuickControlSlot.WindowVent))
+        assertEquals(WidgetCommand.OpenTailgate, cmd(QuickControlSlot.Tailgate, base.copy(doorsOpen = mapOf("trunk" to false))))
+        assertEquals(WidgetCommand.CloseTailgate, cmd(QuickControlSlot.Tailgate, base.copy(doorsOpen = mapOf("trunk" to true))))
+        assertEquals(WidgetCommand.FindCar, cmd(QuickControlSlot.FindCar))
+        assertEquals(WidgetCommand.EngineStart, cmd(QuickControlSlot.EngineStart, base.copy(engineRunning = false)))
+        assertEquals(WidgetCommand.EngineStop, cmd(QuickControlSlot.EngineStart, base.copy(engineRunning = true)))
+        assertEquals(WidgetCommand.SentinelOn, cmd(QuickControlSlot.Sentinel, base.copy(sentinelMode = false)))
+        assertEquals(WidgetCommand.SentinelOff, cmd(QuickControlSlot.Sentinel, base.copy(sentinelMode = true)))
+        assertEquals(WidgetCommand.FrontDefrostOn, cmd(QuickControlSlot.FrontDefrost, base.copy(frontDefrostOn = null)))
+        assertEquals(WidgetCommand.FrontDefrostOff, cmd(QuickControlSlot.FrontDefrost, base.copy(frontDefrostOn = true)))
+        assertEquals(WidgetCommand.SteeringHeatOn, cmd(QuickControlSlot.SteeringHeat, base.copy(steeringHeatOn = false)))
+        assertEquals(WidgetCommand.SteeringHeatOff, cmd(QuickControlSlot.SteeringHeat, base.copy(steeringHeatOn = true)))
+        assertEquals(WidgetCommand.ChargeStart, cmd(QuickControlSlot.ChargeToggle, base.copy(isCharging = false)))
+        assertEquals(WidgetCommand.ChargeStop, cmd(QuickControlSlot.ChargeToggle, base.copy(isCharging = true)))
+
+        // 演示车况的新快照字段
+        assertEquals(false, base.frontDefrostOn)
+        assertEquals(false, base.steeringHeatOn)
+    }
+
+    @Test
+    fun everyWidgetCommandBelongsToItsSlotAndToggleRoundTrips() {
+        val base = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.PHEV),
+            DemoVehicleFactory.stateFor(PowertrainType.PHEV), RuiUserSettings(), isDemo = true,
+        )
+        assertEquals(19, WidgetCommand.entries.size)
+        assertEquals(QuickControlSlot.entries.toSet(), WidgetCommand.entries.map { it.slot }.toSet())
+        // 任意槽位的两个方向指令都归属同一槽位
+        QuickControlSlot.entries.forEach { slot ->
+            assertEquals(slot, WidgetCommand.forSlot(slot, base).slot)
+        }
+        assertEquals(QuickControlSlot.EngineStart, WidgetCommand.EngineStop.slot)
+        assertEquals(QuickControlSlot.SteeringHeat, WidgetCommand.SteeringHeatOn.slot)
+        assertEquals(QuickControlSlot.Sentinel, WidgetCommand.SentinelOff.slot)
+    }
+
+    @Test
+    fun busySlotOnlyShowsWhileCommandIsRunningAndNotExpired() {
+        val id = QuickControlSlot.LockToggle.id
+        assertEquals(id, resolveWidgetBusySlot("正在锁车…", true, id, expiresAtMs = now + 1_000L, nowMs = now))
+        assertEquals("", resolveWidgetBusySlot("正在锁车…", true, id, expiresAtMs = now, nowMs = now))
+        assertEquals("", resolveWidgetBusySlot("正在锁车…", true, id, expiresAtMs = now - 5L, nowMs = now))
+        assertEquals("", resolveWidgetBusySlot("锁车成功", false, id, expiresAtMs = now + 1_000L, nowMs = now))
+        assertEquals("", resolveWidgetBusySlot("", true, id, expiresAtMs = now + 1_000L, nowMs = now))
+    }
+
+    private fun decide(
+        source: WidgetSyncSource,
+        autoSync: Boolean = true,
+        widgets: Boolean = true,
+        interval: Int = 30,
+        fetchedAgo: Long? = null,
+        lastAttemptAgo: Long = 24 * 60 * minute,
+        rateLimitRemaining: Long = 0L,
+    ) = evaluateWidgetSyncDecision(
+        source = source,
+        autoSyncEnabled = autoSync,
+        hasActiveWidgets = widgets,
+        intervalMinutes = interval,
+        fetchedAtMs = fetchedAgo?.let { now - it } ?: 0L,
+        lastAttemptMs = now - lastAttemptAgo,
+        rateLimitUntilMs = now + rateLimitRemaining,
+        nowMs = now,
+    )
+
+    @Test
+    fun rateLimitCooldownBlocksEveryChannel() {
+        for (source in WidgetSyncSource.entries) {
+            assertEquals(WidgetSyncDecision.SkipRateLimited, decide(source, rateLimitRemaining = 10 * minute))
+        }
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Manual, rateLimitRemaining = 0L))
+    }
+
+    @Test
+    fun manualRefreshIsDebouncedButIgnoresAutoSwitches() {
+        assertEquals(WidgetSyncDecision.SkipManualCooldown, decide(WidgetSyncSource.Manual, lastAttemptAgo = 5_000L))
+        assertEquals(
+            WidgetSyncDecision.Proceed,
+            decide(WidgetSyncSource.Manual, autoSync = false, widgets = false, lastAttemptAgo = 20_000L),
+        )
+    }
+
+    @Test
+    fun automaticChannelsNeedSwitchWidgetAndQuietWindow() {
+        assertEquals(WidgetSyncDecision.SkipDisabled, decide(WidgetSyncSource.Periodic, autoSync = false))
+        assertEquals(WidgetSyncDecision.SkipNoWidgets, decide(WidgetSyncSource.Alarm, widgets = false))
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.Alarm, lastAttemptAgo = 30_000L))
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Alarm, lastAttemptAgo = 90_000L))
+    }
+
+    @Test
+    fun freshnessThresholdsFollowTheSource() {
+        // 周期与闹钟：间隔的 80%，且不少于 10 分钟
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.Periodic, interval = 30, fetchedAgo = 20 * minute))
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Periodic, interval = 30, fetchedAgo = 25 * minute))
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.Alarm, interval = 15, fetchedAgo = 11 * minute))
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Alarm, interval = 15, fetchedAgo = 13 * minute))
+        // 桌面重载与开机：5 分钟内不重复请求
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.WidgetUpdate, fetchedAgo = 4 * minute))
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Boot, fetchedAgo = 6 * minute))
+        // 从未同步过一定放行
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.WidgetUpdate, fetchedAgo = null))
+    }
+
+    @Test
+    fun widgetSnapshotEnablesRemoteControlForLegacyTspV2AndHidesFrontDefrost() {
+        val v2Vehicle = VehicleInfo(
+            vin = "LVTD1234567895217",
+            vinKey = "vk_arr8_v2",
+            vinMasked = "LVTD*********5217",
+            vehicleName = "艾瑞泽 8",
+            platformRaw = "1",
+            platform = PlatformKind.LEGACY_TSP_V2,
+            supportControl = true,
+        )
+        val v2State = VehicleState(
+            vinKey = "vk_arr8_v2",
+            vinMasked = "LVTD*********5217",
+            platform = PlatformKind.LEGACY_TSP_V2,
+            dataTime = "2026-12-03 15:20:00",
+            fetchedAtMs = now,
+            fuelPercent = 45,
+            fuelRangeKm = 397.0,
+            totalRangeKm = 397.0,
+            doorLocked = true,
+            engineRunning = false,
+            acOn = false,
+            frontDefrostOn = false,
+        )
+        val snapshot = widgetSnapshotOf(v2Vehicle, v2State, RuiUserSettings(), isDemo = false)
+        assertTrue(snapshot.supportControl)
+        assertEquals(PlatformKind.LEGACY_TSP_V2, snapshot.platform)
+        assertEquals(PowertrainType.ICE, snapshot.powertrain)
+        assertFalse(QuickControlSlot.FrontDefrost in snapshot.supportedSlots)
+        assertFalse(QuickControlSlot.ChargeToggle in snapshot.supportedSlots)
+        assertTrue(QuickControlSlot.LockToggle in snapshot.supportedSlots)
+        assertTrue(QuickControlSlot.Climate in snapshot.supportedSlots)
+        assertTrue(QuickControlSlot.EngineStart in snapshot.supportedSlots)
+        assertEquals(false, snapshot.engineRunning)
+
+        val zhiyunVehicle = v2Vehicle.copy(platform = PlatformKind.ZHIYUN_V0300, supportControl = false)
+        val zhiyunSnap = widgetSnapshotOf(zhiyunVehicle, v2State.copy(platform = PlatformKind.ZHIYUN_V0300), RuiUserSettings(), isDemo = false)
+        assertFalse(zhiyunSnap.supportControl)
+    }
+
+    @Test
+    fun dashboard4x2VerticalBudgetNeverClipsParkLineAcrossLauncherHeightsAndFontScales() {
+        val widths = listOf(260f, 320f, 360f)
+        val heights = listOf(126f, 140f, 148f, 152f, 160f, 168f, 184f)
+        val scales = listOf(1.0f, 1.15f, 1.30f)
+        // Android TextView（含 Flyme/HyperOS 等中文字体 font padding）按保守 1.45x 行高系数校核
+        val lineHeightFactor = 1.45f
+
+        for (w in widths) {
+            for (h in heights) {
+                for (scale in scales) {
+                    // 极矮卡片配超大字体跳过不现实的 126dp@1.3x 组合，其余常见桌面尺寸必须全部零裁切
+                    if (h < 140f && scale > 1.15f) continue
+                    val m = resolveDashboardMetrics(w, h, scale)
+                    val fixedChrome = m.topDp + m.bottomWithDockDp + m.dockGapDp + m.dockHeightDp
+                    val leftColumn = (m.nameSp + m.rangeSp + m.parkSp) * scale * lineHeightFactor +
+                        m.nameRangeGapDp + m.rangeParkGapDp
+                    assertTrue(
+                        "4x2 overflow at ${w}x${h}dp fontScale=$scale: needed=${fixedChrome + leftColumn}dp > ${h}dp",
+                        fixedChrome + leftColumn <= h,
+                    )
+                }
+            }
+        }
+    }
+}

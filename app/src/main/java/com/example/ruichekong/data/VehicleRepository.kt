@@ -1,0 +1,2108 @@
+package com.example.ruichekong.data
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.Stable
+import androidx.core.content.pm.PackageInfoCompat
+import com.chery.sdk.AuthExpiredException
+import com.chery.sdk.BusinessRejectedException
+import com.chery.sdk.CacheMode
+import com.chery.sdk.CherySdk
+import com.chery.sdk.CommandTicket
+import com.chery.sdk.CommandUncertainException
+import com.chery.sdk.ControlAction
+import com.chery.sdk.ControlEventType
+import com.chery.sdk.DeviceBindRequiredException
+import com.chery.sdk.PlatformKind
+import com.chery.sdk.RateLimitException
+import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
+import com.chery.sdk.TransportException
+import com.chery.sdk.UnsupportedPlatformException
+import com.chery.sdk.VehicleInfo
+import com.chery.sdk.VehicleState
+import com.chery.sdk.crypto.CheryCrypto
+import com.example.ruichekong.ui.components.RuiCarBitmapCache
+import com.example.ruichekong.ui.components.heroDrawableRes
+import com.example.ruichekong.ui.components.widgetDrawableRes
+import com.example.ruichekong.widget.RuiCarWidgetUpdater
+import com.example.ruichekong.widget.RuiWidgetScheduler
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONException
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * 全局统一车控数据仓库：
+ * - 单例托管 CherySdk 与 DataStore 持久化
+ * - 已登录时走真实奇瑞极速接口（FAST 首屏秒开 / LIVE 主动刷新 / 流式控车不重试）
+ * - 未登录时提供三动力（插混/纯电/燃油）完整交互演示，登录后立即无感切至实车数据
+ * - 每次车况或控车终态更新均同步写入 DataStore 并刷新全部桌面小组件
+ */
+@Stable
+class VehicleRepository(
+    private val context: Context,
+    private val cherySdk: CherySdk,
+    val preferencesStore: RuiPreferencesStore,
+    private val appScope: CoroutineScope,
+    val diagnosticLogger: RuiDiagnosticLogger = RuiDiagnosticLogger(),
+) {
+    private val _uiState = MutableStateFlow(RuiUiState())
+    val uiState: StateFlow<RuiUiState> = _uiState.asStateFlow()
+
+    private val accountClient by lazy { CheryAccountClient(cherySdk.config.bffBase) }
+    private val profileMutex = Mutex()
+    private var profileRevision = -1L
+    private var nextProfileReadAt = 0L
+
+    // 接单、标记忙碌和处理回执在同一串行调度器上；等待网络时仍可处理后续点击。
+    private val controlDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @Volatile
+    private var activeControlJob: Job? = null
+    private var loggingOut = false
+    private var widgetUpdateJob: Job? = null
+    @Volatile
+    private var lastCloudRefreshAtMs = 0L
+    private val enrichedDetailVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val probedZhiyunMenuVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val probedZhiyunUserInfoVinKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private fun describeVehicleForLog(v: VehicleInfo): String =
+        "vin=${v.vinMasked} name=${v.vehicleName} platform=${v.platform}(raw=${v.platformRaw}) typeId=${v.vehicleTypeId} supportControl=${v.supportControl} auth=${v.authMethods}"
+
+    private fun platformPriority(v: VehicleInfo): Int = when (v.platform) {
+        PlatformKind.NTSP_V3 -> 40
+        PlatformKind.LEGACY_TSP_V2 -> 30
+        PlatformKind.ZHIYUN_V0300 -> 20
+        PlatformKind.UNSUPPORTED -> 10
+    } + if (v.isRemoteControlSupported) 5 else 0
+
+    /**
+     * 当同一台车同时出现在奇瑞主通道（NTSP/二代直连）与智云通道时，按 VIN 去重并优先保留支持远控的直连通道，
+     * 同时继承更清晰的正式车名，避免切换登录方式后旧智云只读记录覆盖新直连通道。
+     */
+    private fun deduplicateVehiclesByVin(list: List<VehicleInfo>): List<VehicleInfo> {
+        val byVin = linkedMapOf<String, VehicleInfo>()
+        for (v in list) {
+            val key = v.vinKey.ifBlank { v.vin }
+            val existing = byVin[key]
+            if (existing == null) {
+                byVin[key] = v
+            } else {
+                val winner = if (platformPriority(v) > platformPriority(existing)) v else existing
+                val loser = if (winner === v) existing else v
+                byVin[key] = if (shouldUpgradeVehicleModelName(winner.vehicleName, loser.vehicleName)) {
+                    winner.copy(vehicleName = loser.vehicleName)
+                } else {
+                    winner
+                }
+            }
+        }
+        return byVin.values.toList()
+    }
+
+    private suspend fun upgradeVehicleModelNameIfBetter(vinKey: String, candidateName: String?) {
+        val cleanName = candidateName?.trim().orEmpty()
+        if (cleanName.isEmpty()) return
+        val curSnap = _uiState.value
+        val baseVehicle = curSnap.selectedVehicle?.takeIf { it.vinKey == vinKey }
+            ?: curSnap.vehicles.firstOrNull { it.vinKey == vinKey }
+            ?: return
+        if (!shouldUpgradeVehicleModelName(baseVehicle.vehicleName, cleanName)) return
+
+        val upgraded = baseVehicle.copy(vehicleName = cleanName)
+        var isStillSelected = false
+        _uiState.update { cur ->
+            if (cur.isDemoMode) return@update cur
+            val nextVehicles = cur.vehicles.map { if (it.vinKey == upgraded.vinKey) upgraded else it }
+            val nextSelected = if (cur.selectedVehicle?.vinKey == upgraded.vinKey) {
+                isStillSelected = true
+                upgraded
+            } else {
+                cur.selectedVehicle
+            }
+            cur.copy(vehicles = nextVehicles, selectedVehicle = nextSelected)
+        }
+        if (isStillSelected) {
+            val snap = _uiState.value
+            preferencesStore.saveSelectedVehicle(upgraded)
+            preloadVehicleArtwork(upgraded, snap.settings)
+            snap.vehicleState?.let { st ->
+                val nextPt = detectPowertrain(st, snap.permissions, upgraded)
+                val nextCaps = resolveVehicleControlCapabilities(st, snap.permissions, nextPt, isDemoMode = false)
+                _uiState.update { cur ->
+                    if (cur.selectedVehicle?.vinKey == upgraded.vinKey) {
+                        cur.copy(powertrain = nextPt, controlCapabilities = nextCaps)
+                    } else cur
+                }
+                preferencesStore.saveLastVehicleState(upgraded, st, snap.settings, isDemo = false, permissions = snap.permissions)
+            }
+            scheduleWidgetRefresh()
+        }
+    }
+
+    private suspend fun applyZhiyunAuthorityPermissions(vehicle: VehicleInfo, payload: Any?) {
+        val zyPerms = parseZhiyunAuthorityPermissions(payload)
+        if (zyPerms.isEmpty()) return
+        var applied = false
+        _uiState.update { cur ->
+            if (cur.isDemoMode || cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
+            applied = true
+            val st = cur.vehicleState
+            val nextPt = st?.let { detectPowertrain(it, zyPerms, cur.selectedVehicle) } ?: cur.powertrain
+            cur.copy(
+                permissions = zyPerms,
+                powertrain = nextPt,
+                cabinCapabilities = resolveCabinCapabilities(
+                    state = st,
+                    permissions = zyPerms,
+                    isDemoMode = false,
+                    seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                ),
+                controlCapabilities = resolveVehicleControlCapabilities(
+                    state = st,
+                    permissions = zyPerms,
+                    powertrain = nextPt,
+                    isDemoMode = false,
+                ),
+            )
+        }
+        if (applied) {
+            preferencesStore.saveLastPermissions(zyPerms)
+            val snap = _uiState.value
+            snap.vehicleState?.let { st ->
+                preferencesStore.saveLastVehicleState(
+                    snap.selectedVehicle,
+                    st,
+                    snap.settings,
+                    isDemo = false,
+                    permissions = zyPerms,
+                )
+                scheduleWidgetRefresh()
+            }
+        }
+    }
+
+    /**
+     * 智云车辆仅只读采集一次控制菜单（serviceType=969），用于写入脱敏诊断日志与解析真实远控能力，绝不下发任何控车指令。
+     */
+    private fun probeZhiyunControlMenuAsync(vehicle: VehicleInfo) {
+        if (!cherySdk.session.hasZhiyun || vehicle.platform != PlatformKind.ZHIYUN_V0300 || vehicle.vin.isBlank()) return
+        if (!probedZhiyunMenuVinKeys.add(vehicle.vinKey)) return
+        appScope.launch {
+            runCatching {
+                cherySdk.getZhiyunControlMenu(vehicle.vin).first
+            }.onSuccess { payload ->
+                diagnosticLogger.info(
+                    "ZHIYUN_969",
+                    "vin=${vehicle.vinMasked} menu=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
+                )
+                diagnosticLogger.info(
+                    "ZHIYUN_969_NODES",
+                    "vin=${vehicle.vinMasked} nodes=${RuiLogSanitizer.summarizeZhiyunAuthorityTree(payload)}",
+                )
+                applyZhiyunAuthorityPermissions(vehicle, payload)
+            }.onFailure { err ->
+                probedZhiyunMenuVinKeys.remove(vehicle.vinKey)
+                diagnosticLogger.warn(
+                    "ZHIYUN_969",
+                    "vin=${vehicle.vinMasked} failed=${RuiLogSanitizer.describeThrowable(err)}",
+                )
+            }
+        }
+    }
+
+    /**
+     * 智云车辆只读查询一次用户信息（serviceType=112），尝试补全「智云车辆 #1」缺失的真实车型名称并写入脱敏诊断日志。
+     */
+    private fun probeZhiyunUserInfoAsync(vehicle: VehicleInfo) {
+        if (!cherySdk.session.hasZhiyun || vehicle.platform != PlatformKind.ZHIYUN_V0300 || vehicle.vin.isBlank()) return
+        if (!probedZhiyunUserInfoVinKeys.add(vehicle.vinKey)) return
+        appScope.launch {
+            runCatching {
+                cherySdk.getZhiyunUserInfo().first
+            }.onSuccess { payload ->
+                val extracted = extractBestModelNameFromDetailPayload(payload)
+                diagnosticLogger.info(
+                    "ZHIYUN_112",
+                    "vin=${vehicle.vinMasked} extracted=$extracted payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 4800, maxDepth = 10)}",
+                )
+                if (extracted != null) {
+                    upgradeVehicleModelNameIfBetter(vehicle.vinKey, extracted)
+                }
+            }.onFailure { err ->
+                probedZhiyunUserInfoVinKeys.remove(vehicle.vinKey)
+                diagnosticLogger.warn(
+                    "ZHIYUN_112",
+                    "vin=${vehicle.vinMasked} failed=${RuiLogSanitizer.describeThrowable(err)}",
+                )
+            }
+        }
+    }
+
+    private fun scheduleWidgetRefresh() {
+        widgetUpdateJob?.cancel()
+        widgetUpdateJob = appScope.launch {
+            delay(80L)
+            RuiCarWidgetUpdater.requestUpdate(context)
+        }
+    }
+
+    private fun preloadVehicleArtwork(vehicle: VehicleInfo?, settings: RuiUserSettings) {
+        val model = resolveCarModelPreset(
+            vehicle = vehicle,
+            customNames = settings.customVehicleNames,
+            modelOverrides = settings.carModelOverrides,
+        )
+        appScope.launch {
+            runCatching {
+                RuiCarBitmapCache.preload(context, model.heroDrawableRes(settings.carPaint))
+                RuiCarBitmapCache.preload(context, model.widgetDrawableRes(settings.carPaint))
+            }
+        }
+    }
+
+    /**
+     * 登录后按需读取一次奇瑞 BFF detail-simple，补全列表接口仅返回内部代号（如 T18 / T18FL3）时的完整官方车系名，
+     * 确保首页车名、实车模型图与桌面小组件全链路精准匹配（如瑞虎 8 PRO）。
+     */
+    private fun enrichVehicleModelFromDetailAsync(vehicle: VehicleInfo) {
+        if (!cherySdk.session.hasNtspSdk || vehicle.vin.isBlank()) return
+        if (!enrichedDetailVinKeys.add(vehicle.vinKey)) return
+        appScope.launch {
+            val payload = runCatching {
+                cherySdk.getVehicleDetailSimple(vehicle.vin).first
+            }.onFailure { err ->
+                diagnosticLogger.warn(
+                    "DETAIL",
+                    "detail-simple failed vin=${vehicle.vinMasked} ${RuiLogSanitizer.describeThrowable(err)}",
+                )
+            }.getOrNull() ?: return@launch
+            val detailName = extractBestModelNameFromDetailPayload(payload)
+            diagnosticLogger.info(
+                "DETAIL",
+                "detail-simple vin=${vehicle.vinMasked} extracted=$detailName payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 700)}",
+            )
+            if (detailName == null) return@launch
+            upgradeVehicleModelNameIfBetter(vehicle.vinKey, detailName)
+        }
+    }
+
+    /**
+     * 冷启动只读本地缓存，立即可用（小组件控车 Worker 也会等待它）。
+     * 云端刷新交给 [onAppForeground]，避免桌面小组件在后台唤醒进程时重复请求。
+     */
+    fun initialize(autoRefreshCloud: Boolean = false) {
+        appScope.launch {
+            val settings = preferencesStore.loadSettings()
+            val session = cherySdk.session
+            val loggedIn = session.hasNtspSdk || session.hasZhiyun
+
+            if (loggedIn) {
+                val cachedVehicle = preferencesStore.loadSelectedVehicle()
+                diagnosticLogger.info(
+                    "INIT",
+                    "loggedIn=true hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} cached=${cachedVehicle?.let(::describeVehicleForLog)}",
+                )
+                if (cachedVehicle != null) {
+                    cherySdk.registerVehicle(cachedVehicle)
+                    preloadVehicleArtwork(cachedVehicle, settings)
+                }
+                val cachedState = preferencesStore.loadLastVehicleState()?.let(::sanitizeVehicleState)
+                val cachedPermissions = preferencesStore.loadLastPermissions()
+                val initialPowertrain = cachedState?.let { detectPowertrain(it, cachedPermissions, cachedVehicle) }
+                    ?: inferPowertrainHintFromVehicle(cachedVehicle, PowertrainType.ICE)
+                val initialControlCaps = resolveVehicleControlCapabilities(
+                    state = cachedState,
+                    permissions = cachedPermissions,
+                    powertrain = initialPowertrain,
+                    isDemoMode = false,
+                    vehiclePlatform = cachedVehicle?.platform,
+                )
+                _uiState.update {
+                    it.copy(
+                        isInitialized = true,
+                        isLoggedIn = true,
+                        isDemoMode = false,
+                        accountPhoneMasked = CheryCrypto.maskPhone(session.phone),
+                        accountRevision = it.accountRevision + 1,
+                        accountProfile = null,
+                        vehicles = listOfNotNull(cachedVehicle),
+                        selectedVehicle = cachedVehicle,
+                        vehicleState = cachedState,
+                        powertrain = initialPowertrain,
+                        permissions = cachedPermissions,
+                        cabinComfort = syncCabinComfortFromState(cachedState, it.cabinComfort),
+                        cabinCapabilities = resolveCabinCapabilities(
+                            state = cachedState,
+                            permissions = cachedPermissions,
+                            isDemoMode = false,
+                            seatOverride = settings.seatLayoutOverrides[cachedVehicle?.vinKey] ?: SeatLayoutOverride.Auto,
+                            vehiclePlatform = cachedVehicle?.platform,
+                        ),
+                        controlCapabilities = initialControlCaps,
+                        settings = settings,
+                    )
+                }
+                RuiWidgetScheduler.syncSchedule(context, settings)
+                if (autoRefreshCloud) {
+                    val needsMetadataRefresh = cachedVehicle == null ||
+                        (cachedVehicle.platform == PlatformKind.LEGACY_TSP_V2 && !cachedVehicle.supportControl)
+                    refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = needsMetadataRefresh)
+                }
+            } else {
+                applyDemoMode(settings)
+            }
+        }
+    }
+
+    /** 应用回到前台：用极速缓存刷新车况，15 秒内不重复；同时自检小组件后台同步链。 */
+    fun onAppForeground() {
+        appScope.launch {
+            val ui = _uiState.first { it.isInitialized }
+            if (!ui.isLoggedIn || ui.isDemoMode) return@launch
+            ui.selectedVehicle?.let { v ->
+                enrichVehicleModelFromDetailAsync(v)
+                probeZhiyunControlMenuAsync(v)
+                probeZhiyunUserInfoAsync(v)
+            }
+            if (SystemClock.elapsedRealtime() - lastCloudRefreshAtMs < 15_000L) return@launch
+            refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = ui.selectedVehicle == null)
+            RuiWidgetScheduler.syncSchedule(context, _uiState.value.settings)
+        }
+    }
+
+    /**
+     * 合并后台同步 Worker 刚拉回的最新车况（主进程恰好存活时让首页同步），
+     * 保留内存中的停车坐标；演示模式、换车或控车进行中一律不覆盖。
+     */
+    internal fun applyBackgroundState(vehicle: VehicleInfo, state: VehicleState) {
+        val cleanState = sanitizeVehicleState(state)
+        _uiState.update { cur ->
+            if (cur.isDemoMode || cur.selectedVehicle?.vinKey != vehicle.vinKey || cur.controlProgress.inProgress) {
+                return@update cur
+            }
+            val prev = cur.vehicleState
+            val merged = if (cleanState.gcj02Lat == null && cleanState.wgs84Lat == null && prev != null) {
+                cleanState.copy(
+                    gcj02Lat = prev.gcj02Lat,
+                    gcj02Lon = prev.gcj02Lon,
+                    wgs84Lat = prev.wgs84Lat,
+                    wgs84Lon = prev.wgs84Lon,
+                )
+            } else cleanState
+            val nextPowertrain = detectPowertrain(merged, cur.permissions, vehicle)
+            cur.copy(
+                vehicleState = merged,
+                powertrain = nextPowertrain,
+                cabinComfort = syncCabinComfortFromState(merged, cur.cabinComfort),
+                cabinCapabilities = resolveCabinCapabilities(
+                    state = merged,
+                    permissions = cur.permissions,
+                    isDemoMode = false,
+                    seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                ),
+                controlCapabilities = resolveVehicleControlCapabilities(
+                    state = merged,
+                    permissions = cur.permissions,
+                    powertrain = nextPowertrain,
+                    isDemoMode = false,
+                ),
+            )
+        }
+    }
+
+    private suspend fun applyDemoMode(settings: RuiUserSettings) {
+        val demoVehicle = DemoVehicleFactory.vehicleFor(settings.demoPowertrain)
+        val demoState = DemoVehicleFactory.stateFor(settings.demoPowertrain)
+        preloadVehicleArtwork(demoVehicle, settings)
+        _uiState.update {
+            it.copy(
+                isInitialized = true,
+                isLoggedIn = false,
+                isDemoMode = true,
+                accountPhoneMasked = "",
+                accountProfile = null,
+                vehicles = PowertrainType.entries.map(DemoVehicleFactory::vehicleFor),
+                selectedVehicle = demoVehicle,
+                vehicleState = demoState,
+                powertrain = settings.demoPowertrain,
+                permissions = emptyList(),
+                settings = settings,
+                cabinComfort = syncCabinComfortFromState(demoState),
+                cabinCapabilities = resolveCabinCapabilities(
+                    state = demoState,
+                    permissions = emptyList(),
+                    isDemoMode = true,
+                    seatOverride = settings.seatLayoutOverrides[demoVehicle.vinKey] ?: SeatLayoutOverride.Auto,
+                ),
+                controlCapabilities = resolveVehicleControlCapabilities(
+                    state = demoState,
+                    permissions = emptyList(),
+                    powertrain = settings.demoPowertrain,
+                    isDemoMode = true,
+                ),
+                energyHistory = DemoVehicleFactory.energyHistoryFor(settings.demoPowertrain),
+                chargingCurveKw = DemoVehicleFactory.chargingCurveFor(settings.demoPowertrain),
+                bannerMessage = null,
+            )
+        }
+        preferencesStore.saveLastVehicleState(demoVehicle, demoState, settings, isDemo = true)
+        RuiCarWidgetUpdater.requestUpdate(context)
+    }
+
+    // ------------------------------------------------------------------
+    // 认证与账号管理（支持套一 NTSP + 套二 智云 v0300）
+    // ------------------------------------------------------------------
+
+    suspend fun sendNtspSms(phone: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "sendNtspSms phone=${RuiLogSanitizer.maskPhone(phone)}")
+        cherySdk.sendSms(phone.trim())
+        diagnosticLogger.info("AUTH", "sendNtspSms ok")
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "sendNtspSms failed", err)
+    }
+
+    suspend fun loginNtspSms(phone: String, code: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "loginNtspSms start phone=${RuiLogSanitizer.maskPhone(phone)}")
+        val result = cherySdk.loginSms(phone.trim(), code.trim(), fetchVehicles = true)
+        diagnosticLogger.info(
+            "AUTH",
+            "loginNtspSms ok vehicles=${result.vehicles.size} list=[${result.vehicles.joinToString("; ", transform = ::describeVehicleForLog)}]",
+        )
+        onLoginSuccess(result.vehicles)
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "loginNtspSms failed", err)
+    }
+
+    suspend fun loginNtspPassword(phone: String, password: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "loginNtspPassword start phone=${RuiLogSanitizer.maskPhone(phone)}")
+        val result = cherySdk.loginPassword(phone.trim(), password, fetchVehicles = true)
+        diagnosticLogger.info(
+            "AUTH",
+            "loginNtspPassword ok vehicles=${result.vehicles.size} list=[${result.vehicles.joinToString("; ", transform = ::describeVehicleForLog)}]",
+        )
+        onLoginSuccess(result.vehicles)
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "loginNtspPassword failed", err)
+    }
+
+    suspend fun sendZhiyunSms(phone: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "sendZhiyunSms phone=${RuiLogSanitizer.maskPhone(phone)}")
+        cherySdk.sendZhiyunSms(phone.trim())
+        diagnosticLogger.info("AUTH", "sendZhiyunSms ok")
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "sendZhiyunSms failed", err)
+    }
+
+    suspend fun loginZhiyunSms(phone: String, code: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "loginZhiyunSms start phone=${RuiLogSanitizer.maskPhone(phone)}")
+        val vehicles = cherySdk.loginZhiyunSms(phone.trim(), code.trim())
+        diagnosticLogger.info(
+            "AUTH",
+            "loginZhiyunSms ok vehicles=${vehicles.size} list=[${vehicles.joinToString("; ", transform = ::describeVehicleForLog)}]",
+        )
+        onLoginSuccess(vehicles)
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "loginZhiyunSms failed", err)
+    }
+
+    suspend fun loginZhiyunPassword(username: String, password: String): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "loginZhiyunPassword start user=${RuiLogSanitizer.maskPhone(username)}")
+        val vehicles = cherySdk.loginZhiyunPassword(username.trim(), password)
+        diagnosticLogger.info(
+            "AUTH",
+            "loginZhiyunPassword ok vehicles=${vehicles.size} list=[${vehicles.joinToString("; ", transform = ::describeVehicleForLog)}]",
+        )
+        onLoginSuccess(vehicles)
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "loginZhiyunPassword failed", err)
+    }
+
+    suspend fun confirmZhiyunDeviceBind(
+        loginName: String,
+        code: String,
+        loginMethod: String,
+    ): Result<Unit> = runCatching {
+        diagnosticLogger.info("AUTH", "confirmZhiyunDeviceBind method=$loginMethod")
+        cherySdk.confirmZhiyunDeviceBind(loginName.trim(), code.trim(), loginMethod)
+        diagnosticLogger.info("AUTH", "confirmZhiyunDeviceBind ok")
+    }.onFailure { err ->
+        diagnosticLogger.error("AUTH", "confirmZhiyunDeviceBind failed method=$loginMethod", err)
+    }
+
+    private suspend fun onLoginSuccess(vehicles: List<VehicleInfo>) {
+        enrichedDetailVinKeys.clear()
+        probedZhiyunMenuVinKeys.clear()
+        probedZhiyunUserInfoVinKeys.clear()
+        val session = cherySdk.session
+        // 若同账号刚通过新平台拿到过真实车名（如「艾瑞泽8」）而智云列表仅回退「智云车辆 #1」，按相同 vinKey 保留真实车名
+        val prevSnap = _uiState.value
+        val prevByVin = if (!prevSnap.isDemoMode) {
+            (prevSnap.vehicles + listOfNotNull(prevSnap.selectedVehicle)).associateBy { it.vinKey }
+        } else {
+            emptyMap()
+        }
+        val mergedVehicles = deduplicateVehiclesByVin(
+            vehicles.map { fresh ->
+                val prev = prevByVin[fresh.vinKey]
+                if (prev != null && shouldUpgradeVehicleModelName(fresh.vehicleName, prev.vehicleName)) {
+                    fresh.copy(vehicleName = prev.vehicleName)
+                } else {
+                    fresh
+                }
+            },
+        )
+        mergedVehicles.forEach(cherySdk::registerVehicle)
+        val chosen = mergedVehicles.firstOrNull()
+        val currentSettings = prevSnap.settings
+        preferencesStore.saveSelectedVehicle(chosen)
+        if (chosen != null) {
+            cherySdk.registerVehicle(chosen)
+            preloadVehicleArtwork(chosen, currentSettings)
+        }
+        val initialPowertrain = inferPowertrainHintFromVehicle(chosen, PowertrainType.ICE)
+        val initialControlCaps = resolveVehicleControlCapabilities(
+            state = null,
+            permissions = emptyList(),
+            powertrain = initialPowertrain,
+            isDemoMode = false,
+            vehiclePlatform = chosen?.platform,
+        )
+        _uiState.update {
+            it.copy(
+                isLoggedIn = true,
+                isDemoMode = false,
+                accountPhoneMasked = CheryCrypto.maskPhone(session.phone),
+                accountRevision = it.accountRevision + 1,
+                accountProfile = null,
+                vehicles = mergedVehicles,
+                selectedVehicle = chosen,
+                vehicleState = null,
+                powertrain = initialPowertrain,
+                permissions = emptyList(),
+                cabinComfort = CabinComfortState(),
+                cabinCapabilities = CabinCapabilities(),
+                controlCapabilities = initialControlCaps,
+                energyHistory = emptyList(),
+                chargingCurveKw = emptyList(),
+                bannerMessage = null,
+                rateLimitRemainingSec = 0L,
+            )
+        }
+        scheduleWidgetRefresh()
+        RuiWidgetScheduler.syncSchedule(context, currentSettings, forceUpdate = true)
+        if (chosen != null) {
+            enrichVehicleModelFromDetailAsync(chosen)
+            probeZhiyunControlMenuAsync(chosen)
+            probeZhiyunUserInfoAsync(chosen)
+            refreshFromCloud(mode = CacheMode.LIVE, refreshVehiclesFirst = false)
+        }
+    }
+
+    fun logout() {
+        appScope.launch(controlDispatcher) {
+            if (loggingOut) return@launch
+            loggingOut = true
+            try {
+                diagnosticLogger.info("AUTH", "logout")
+                enrichedDetailVinKeys.clear()
+                probedZhiyunMenuVinKeys.clear()
+                probedZhiyunUserInfoVinKeys.clear()
+                activeControlJob?.cancelAndJoin()
+                _uiState.update {
+                    it.copy(
+                        isLoggedIn = false,
+                        accountRevision = it.accountRevision + 1,
+                        accountPhoneMasked = "",
+                        accountProfile = null,
+                        controlProgress = ControlProgressState(),
+                    )
+                }
+                cherySdk.logout()
+                preferencesStore.clearSessionCaches()
+                RuiWidgetScheduler.cancelPeriodicSync(context)
+                applyDemoMode(preferencesStore.loadSettings())
+            } finally {
+                loggingOut = false
+            }
+        }
+    }
+
+    /** 仅在查看个人页时读取；同一账号的重复访问共享结果，退出后的旧响应不能写回。 */
+    suspend fun loadAccountProfile(): Unit = withContext(Dispatchers.IO) {
+        profileMutex.withLock {
+            val before = _uiState.value
+            val session = cherySdk.session
+            val token = session.appAccessToken
+            if (!before.isLoggedIn || !session.hasNtspSdk || token.isBlank()) return@withLock
+            val now = SystemClock.elapsedRealtime()
+            if (profileRevision == before.accountRevision && now < nextProfileReadAt) return@withLock
+            profileRevision = before.accountRevision
+            nextProfileReadAt = now + 60_000L
+            try {
+                val profile = accountClient.fetch(token)
+                nextProfileReadAt = now + 30 * 60_000L
+                _uiState.update { current ->
+                    if (current.isLoggedIn && current.accountRevision == before.accountRevision &&
+                        cherySdk.session.appAccessToken == token
+                    ) {
+                        current.copy(accountProfile = profile)
+                    } else current
+                }
+            } catch (e: AccountDetailsException) {
+                if (e.status == 429) nextProfileReadAt = now + cherySdk.config.rateLimitBackoffMs
+                diagnosticLogger.warn("ACCOUNT", "fetch profile failed status=${e.status}")
+                Log.w("RuiAccount", "账号资料暂不可用（${e.status}）")
+            } catch (e: IOException) {
+                diagnosticLogger.warn("ACCOUNT", "fetch profile io failed ${RuiLogSanitizer.describeThrowable(e)}")
+                Log.w("RuiAccount", "账号资料读取失败（${e.javaClass.simpleName}）")
+            } catch (_: JSONException) {
+                diagnosticLogger.warn("ACCOUNT", "fetch profile invalid json")
+                Log.w("RuiAccount", "账号资料响应格式无效")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 车辆选择与车况极速拉取（FAST 首屏 / LIVE 主动刷新）
+    // ------------------------------------------------------------------
+
+    fun selectVehicle(vehicle: VehicleInfo) {
+        appScope.launch {
+            if (_uiState.value.isDemoMode) {
+                val targetPt = when (vehicle.vinKey) {
+                    "demo_bev_e03" -> PowertrainType.BEV
+                    "demo_ice_t9" -> PowertrainType.ICE
+                    else -> PowertrainType.PHEV
+                }
+                setDemoPowertrain(targetPt)
+                return@launch
+            }
+            cherySdk.registerVehicle(vehicle)
+            preferencesStore.saveSelectedVehicle(vehicle)
+            preloadVehicleArtwork(vehicle, _uiState.value.settings)
+            val hintedPowertrain = inferPowertrainHintFromVehicle(vehicle, PowertrainType.ICE)
+            val hintedControlCaps = resolveVehicleControlCapabilities(
+                state = null,
+                permissions = emptyList(),
+                powertrain = hintedPowertrain,
+                isDemoMode = false,
+                vehiclePlatform = vehicle.platform,
+            )
+            _uiState.update {
+                it.copy(
+                    selectedVehicle = vehicle,
+                    vehicleState = null,
+                    powertrain = hintedPowertrain,
+                    permissions = emptyList(),
+                    cabinComfort = CabinComfortState(),
+                    controlCapabilities = hintedControlCaps,
+                    bannerMessage = null,
+                )
+            }
+            scheduleWidgetRefresh()
+            enrichVehicleModelFromDetailAsync(vehicle)
+            probeZhiyunControlMenuAsync(vehicle)
+            probeZhiyunUserInfoAsync(vehicle)
+            refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = false)
+        }
+    }
+
+    fun refreshState(mode: CacheMode = CacheMode.LIVE, onComplete: ((error: String?) -> Unit)? = null) {
+        appScope.launch {
+            val error = if (_uiState.value.isDemoMode) {
+                _uiState.update { it.copy(isRefreshing = true) }
+                delay(280L)
+                val settings = _uiState.value.settings
+                val fresh = DemoVehicleFactory.stateFor(settings.demoPowertrain)
+                val currentVehicle = _uiState.value.selectedVehicle
+                _uiState.update {
+                    it.copy(
+                        isRefreshing = false,
+                        vehicleState = fresh,
+                        cabinComfort = syncCabinComfortFromState(fresh),
+                        cabinCapabilities = resolveCabinCapabilities(
+                            state = fresh,
+                            permissions = emptyList(),
+                            isDemoMode = true,
+                            seatOverride = settings.seatLayoutOverrides[currentVehicle?.vinKey] ?: SeatLayoutOverride.Auto,
+                        ),
+                        bannerMessage = null,
+                    )
+                }
+                try {
+                    preferencesStore.saveLastVehicleState(currentVehicle, fresh, settings, isDemo = true)
+                    RuiCarWidgetUpdater.requestUpdate(context)
+                    null
+                } catch (e: IOException) {
+                    Log.w("RuiSync", "桌面数据保存失败（${e.javaClass.simpleName}）")
+                    "车况已刷新，桌面数据暂未保存"
+                }
+            } else {
+                val sel = _uiState.value.selectedVehicle
+                val needsMetadataRefresh = sel == null ||
+                    (sel.platform == PlatformKind.LEGACY_TSP_V2 && !sel.supportControl)
+                refreshFromCloud(mode, refreshVehiclesFirst = needsMetadataRefresh)
+            }
+            if (onComplete != null) withContext(Dispatchers.Main.immediate) { onComplete(error) }
+        }
+    }
+
+    private suspend fun refreshFromCloud(mode: CacheMode, refreshVehiclesFirst: Boolean): String? {
+        lastCloudRefreshAtMs = SystemClock.elapsedRealtime()
+        _uiState.update { it.copy(isRefreshing = true, bannerMessage = null) }
+        try {
+            var vehicles = _uiState.value.vehicles
+            var selected = _uiState.value.selectedVehicle
+            if (refreshVehiclesFirst || vehicles.isEmpty()) {
+                val existingByVin = (vehicles + listOfNotNull(selected)).associateBy { it.vinKey }
+                val forceList = mode == CacheMode.LIVE ||
+                    (selected?.platform == PlatformKind.LEGACY_TSP_V2 && !selected.supportControl)
+                vehicles = deduplicateVehiclesByVin(
+                    cherySdk.getVehicles(force = forceList).map { fresh ->
+                        val prev = existingByVin[fresh.vinKey]
+                        if (prev != null && shouldUpgradeVehicleModelName(fresh.vehicleName, prev.vehicleName)) {
+                            fresh.copy(vehicleName = prev.vehicleName)
+                        } else {
+                            fresh
+                        }
+                    },
+                )
+                vehicles.forEach(cherySdk::registerVehicle)
+                selected = vehicles.firstOrNull { it.vin == selected?.vin } ?: vehicles.firstOrNull()
+                if (selected != null) {
+                    preferencesStore.saveSelectedVehicle(selected)
+                    preloadVehicleArtwork(selected, _uiState.value.settings)
+                }
+            }
+            val target = selected
+            if (target == null) {
+                val message = "当前账号尚未绑定车辆"
+                _uiState.update {
+                    it.copy(
+                        isRefreshing = false,
+                        vehicles = vehicles,
+                        selectedVehicle = null,
+                        bannerMessage = message,
+                    )
+                }
+                return message
+            }
+            enrichVehicleModelFromDetailAsync(target)
+            probeZhiyunControlMenuAsync(target)
+            probeZhiyunUserInfoAsync(target)
+            diagnosticLogger.info(
+                "SYNC",
+                "getDashboard start mode=${mode.name} ${describeVehicleForLog(target)} includeLoc=${_uiState.value.settings.includeLocation}",
+            )
+
+            val settings = _uiState.value.settings
+            val dash = cherySdk.getDashboard(
+                vin = target.vin,
+                mode = mode,
+                includeLocation = settings.includeLocation,
+                includePermissions = target.platform == PlatformKind.NTSP_V3 || target.platform == PlatformKind.LEGACY_TSP_V2,
+                includeExtensions = emptyList(),
+            )
+            var state = sanitizeVehicleState(dash.state)
+            // 若 rtData 未携带定位坐标但已开启定位预览，依次尝试奇瑞两个只读定位接口兜底（纯内存，绝不落盘）
+            if (settings.includeLocation &&
+                target.platform == PlatformKind.NTSP_V3 &&
+                state.gcj02Lat == null &&
+                state.wgs84Lat == null
+            ) {
+                val locPair = runCatching {
+                    extractCoordsFromLocationPayload(cherySdk.getLocationSnapshot(target.vin).first)
+                }.getOrNull() ?: runCatching {
+                    extractCoordsFromLocationPayload(
+                        cherySdk.queryReadonly("/asc/v1/vc/vehicleLocation", target.vin).first,
+                    )
+                }.getOrNull()
+                if (locPair != null) {
+                    state = state.copy(gcj02Lat = locPair.first, gcj02Lon = locPair.second)
+                } else {
+                    val prev = _uiState.value.vehicleState
+                    if (_uiState.value.selectedVehicle?.vin == target.vin &&
+                        prev != null &&
+                        (prev.gcj02Lat != null || prev.wgs84Lat != null)
+                    ) {
+                        state = state.copy(
+                            gcj02Lat = prev.gcj02Lat,
+                            gcj02Lon = prev.gcj02Lon,
+                            wgs84Lat = prev.wgs84Lat,
+                            wgs84Lon = prev.wgs84Lon,
+                        )
+                    }
+                }
+            } else if (!settings.includeLocation) {
+                state = state.copy(gcj02Lat = null, gcj02Lon = null, wgs84Lat = null, wgs84Lon = null)
+            }
+            val curSnap = _uiState.value
+            val rawModelCandidate = extractBestModelNameFromDetailPayload(state.rawRedacted)
+            var latestTarget = curSnap.selectedVehicle?.takeIf {
+                it.vinKey == target.vinKey && shouldUpgradeVehicleModelName(target.vehicleName, it.vehicleName)
+            } ?: target
+            if (rawModelCandidate != null && shouldUpgradeVehicleModelName(latestTarget.vehicleName, rawModelCandidate)) {
+                latestTarget = latestTarget.copy(vehicleName = rawModelCandidate)
+                preferencesStore.saveSelectedVehicle(latestTarget)
+                preloadVehicleArtwork(latestTarget, settings)
+            }
+            // 1) 新平台若本次权限树临时报错返回空，保留同车辆已有权限树；2) 智云车辆不走 NTSP 权限接口，保留已解析的 969 权限树
+            val keepExistingPerms = curSnap.selectedVehicle?.vinKey == latestTarget.vinKey &&
+                curSnap.permissions.isNotEmpty() &&
+                (
+                    (dash.permissions.isEmpty() && dash.errors.containsKey("permissions")) ||
+                        latestTarget.platform == PlatformKind.ZHIYUN_V0300
+                    )
+            val effectivePermissions = if (keepExistingPerms) curSnap.permissions else dash.permissions
+            val pt = detectPowertrain(state, effectivePermissions, latestTarget)
+            val controlCaps = resolveVehicleControlCapabilities(
+                state = state,
+                permissions = effectivePermissions,
+                powertrain = pt,
+                isDemoMode = false,
+            )
+            val latestVehicles = vehicles.map { v ->
+                if (v.vinKey == latestTarget.vinKey && shouldUpgradeVehicleModelName(v.vehicleName, latestTarget.vehicleName)) {
+                    latestTarget
+                } else {
+                    v
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isRefreshing = false,
+                    vehicles = latestVehicles,
+                    selectedVehicle = latestTarget,
+                    vehicleState = state,
+                    powertrain = pt,
+                    permissions = effectivePermissions,
+                    rateLimitRemainingSec = 0L,
+                    bannerMessage = null,
+                    cabinComfort = syncCabinComfortFromState(state, it.cabinComfort),
+                    cabinCapabilities = resolveCabinCapabilities(
+                        state = state,
+                        permissions = effectivePermissions,
+                        isDemoMode = false,
+                        seatOverride = settings.seatLayoutOverrides[latestTarget.vinKey] ?: SeatLayoutOverride.Auto,
+                    ),
+                    controlCapabilities = controlCaps,
+                )
+            }
+            preferencesStore.saveLastPermissions(effectivePermissions)
+            preferencesStore.saveLastVehicleState(
+                latestTarget,
+                state,
+                settings,
+                isDemo = false,
+                permissions = effectivePermissions,
+            )
+            diagnosticLogger.info(
+                "SYNC",
+                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} lock=${state.doorLocked} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+            )
+            if (effectivePermissions.isNotEmpty()) {
+                val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
+                diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [$permSummary]")
+            } else if (latestTarget.platform == PlatformKind.NTSP_V3 || latestTarget.platform == PlatformKind.LEGACY_TSP_V2) {
+                diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [] (empty)")
+            }
+            if (state.rawRedacted.isNotEmpty()) {
+                diagnosticLogger.info(
+                    "STATE_RAW",
+                    "vin=${latestTarget.vinMasked} raw=${RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)}",
+                )
+            }
+            RuiCarWidgetUpdater.requestUpdate(context)
+            return null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val currentTarget = _uiState.value.selectedVehicle
+            val isLegacyAuthMissing = e.message?.contains("attachLegacyV2Capture") == true
+            diagnosticLogger.error(
+                "SYNC",
+                "refreshFromCloud failed mode=${mode.name} target=${currentTarget?.let(::describeVehicleForLog)}",
+                e,
+            )
+            val message = when {
+                e is RateLimitException -> "刷新过于频繁，请稍后再试"
+                isLegacyAuthMissing -> "二代平台凭证缺失，请在「我的」重新使用奇瑞账号登录"
+                e is AuthExpiredException -> "登录已过期，请在「我的」重新登录"
+                e is TransportException -> "奇瑞云端响应超时，请切换网络或稍后下拉重试"
+                else -> "暂时无法刷新车况，请稍后再试"
+            }
+            Log.w("RuiSync", "车况刷新失败（${e.javaClass.simpleName}）")
+            _uiState.update {
+                it.copy(
+                    isRefreshing = false,
+                    rateLimitRemainingSec = (e as? RateLimitException)?.retryAfterMs?.div(1000L) ?: it.rateLimitRemainingSec,
+                    bannerMessage = message,
+                )
+            }
+            return message
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 远程控车（严守单发不重试 + 乐观态 + 仅查回执）
+    // ------------------------------------------------------------------
+
+    fun executeControl(action: ControlAction, actionLabel: String) {
+        val previousJob = activeControlJob
+        val snapshot = _uiState.value
+        appScope.launch(controlDispatcher) { runControl(action, actionLabel, snapshot, previousJob) }
+    }
+
+    internal suspend fun runControl(
+        action: ControlAction,
+        actionLabel: String,
+        snapshot: RuiUiState,
+        previousJob: Job? = activeControlJob,
+    ): ControlProgressState? {
+        if (snapshot.controlProgress.inProgress) return null
+        val vehicle = snapshot.selectedVehicle ?: return null
+        if (!snapshot.canRemoteControl) {
+            diagnosticLogger.warn(
+                "CTRL",
+                "blocked read-only action=${action.javaClass.simpleName} label=$actionLabel vehicle=${describeVehicleForLog(vehicle)}",
+            )
+            val notice = when (vehicle.platform) {
+                PlatformKind.ZHIYUN_V0300 -> "智云通道仅支持查车况，二代老车请在「我的」改用奇瑞账号登录"
+                PlatformKind.LEGACY_TSP_V2 -> "当前二代平台车辆暂未开通远程控车权限"
+                else -> "当前车辆仅支持查看车况"
+            }
+            _uiState.update {
+                it.copy(bannerMessage = notice)
+            }
+            return null
+        }
+
+        return withContext(controlDispatcher) {
+            val current = _uiState.value
+            if (loggingOut || activeControlJob !== previousJob || current.controlProgress.inProgress ||
+                current.selectedVehicle?.vinKey != vehicle.vinKey ||
+                current.isDemoMode != snapshot.isDemoMode || current.accountRevision != snapshot.accountRevision ||
+                !current.canRemoteControl
+            ) return@withContext null
+            previousJob?.cancel()
+            activeControlJob = coroutineContext.job
+            val preControlState = current.vehicleState
+            var appliedOptimistic = false
+            try {
+                if (snapshot.isDemoMode) {
+                    runDemoControl(action, actionLabel)
+                    return@withContext _uiState.value.controlProgress
+                }
+                _uiState.update {
+                    it.copy(
+                        bannerMessage = null,
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            message = "正在发送指令…",
+                            inProgress = true,
+                        ),
+                    )
+                }
+                val wireAction = resolveWireControlAction(vehicle.platform, action)
+                val wireTag = if (wireAction === action) {
+                    action.javaClass.simpleName
+                } else {
+                    "${action.javaClass.simpleName}->Raw(windowState=0)"
+                }
+                diagnosticLogger.info(
+                    "CTRL",
+                    "start action=$wireTag label=$actionLabel vin=${vehicle.vinMasked} platform=${vehicle.platform}",
+                )
+                cherySdk.controlFlow(vehicle.vin, wireAction).collect { ev ->
+                    when (ev.type) {
+                        ControlEventType.ACCEPTED -> {
+                            diagnosticLogger.info(
+                                "CTRL",
+                                "ACCEPTED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                            )
+                            acceptControl(
+                                action,
+                                ControlProgressState(
+                                    actionLabel = actionLabel,
+                                    phase = ev.type,
+                                    message = "云端已受理，等待车端响应",
+                                    elapsedMs = ev.elapsedMs,
+                                    ticket = ev.ticket,
+                                    inProgress = true,
+                                ),
+                            )
+                            appliedOptimistic = true
+                            // 云端受理后立刻同步乐观态到桌面小组件，无需干等 5-15 秒 STATE_SYNCED 才翻转按钮
+                            val afterAccept = _uiState.value
+                            afterAccept.vehicleState?.let { optimistic ->
+                                preferencesStore.saveLastVehicleState(
+                                    vehicle,
+                                    optimistic,
+                                    afterAccept.settings,
+                                    isDemo = false,
+                                    permissions = afterAccept.permissions,
+                                )
+                                RuiCarWidgetUpdater.requestUpdate(context)
+                            }
+                        }
+
+                        ControlEventType.POLLING, ControlEventType.INTERMEDIATE -> {
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = if (ev.type == ControlEventType.INTERMEDIATE) {
+                                            "车辆已响应，正在执行中"
+                                        } else {
+                                            "正在等待车辆响应"
+                                        },
+                                        elapsedMs = ev.elapsedMs,
+                                        ticket = ev.ticket,
+                                        inProgress = true,
+                                    ),
+                                )
+                            }
+                        }
+
+                        ControlEventType.SUCCESS -> {
+                            diagnosticLogger.info(
+                                "CTRL",
+                                "SUCCESS action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = "${actionLabel}已执行成功",
+                                        elapsedMs = ev.elapsedMs,
+                                        ticket = ev.ticket,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                        }
+
+                        ControlEventType.STATE_SYNCED -> {
+                            diagnosticLogger.info(
+                                "CTRL",
+                                "STATE_SYNCED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} hasState=${ev.state != null}",
+                            )
+                            val rawSynced = ev.state?.let(::sanitizeVehicleState)
+                            if (rawSynced != null) {
+                                val prev = _uiState.value.vehicleState
+                                val synced = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
+                                    rawSynced.copy(
+                                        gcj02Lat = prev.gcj02Lat,
+                                        gcj02Lon = prev.gcj02Lon,
+                                        wgs84Lat = prev.wgs84Lat,
+                                        wgs84Lon = prev.wgs84Lon,
+                                    )
+                                } else {
+                                    rawSynced
+                                }
+                                val curPermissions = _uiState.value.permissions
+                                val pt = detectPowertrain(synced, curPermissions, vehicle)
+                                val controlCaps = resolveVehicleControlCapabilities(
+                                    state = synced,
+                                    permissions = curPermissions,
+                                    powertrain = pt,
+                                    isDemoMode = false,
+                                )
+                                _uiState.update {
+                                    it.copy(
+                                        vehicleState = synced,
+                                        powertrain = pt,
+                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
+                                        cabinCapabilities = resolveCabinCapabilities(
+                                            state = synced,
+                                            permissions = it.permissions,
+                                            isDemoMode = false,
+                                            seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
+                                                ?: SeatLayoutOverride.Auto,
+                                        ),
+                                        controlCapabilities = controlCaps,
+                                        controlProgress = it.controlProgress.copy(
+                                            phase = ev.type,
+                                            message = "车况已更新",
+                                            elapsedMs = ev.elapsedMs,
+                                            inProgress = false,
+                                        ),
+                                    )
+                                }
+                                preferencesStore.saveLastVehicleState(
+                                    vehicle,
+                                    synced,
+                                    _uiState.value.settings,
+                                    isDemo = false,
+                                    permissions = curPermissions,
+                                )
+                                RuiCarWidgetUpdater.requestUpdate(context)
+                            }
+                        }
+
+                        ControlEventType.FAILED -> {
+                            diagnosticLogger.warn(
+                                "CTRL",
+                                "FAILED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} msg=${ev.message}",
+                            )
+                            _uiState.update {
+                                val reverted = if (appliedOptimistic && preControlState != null && it.selectedVehicle?.vinKey == vehicle.vinKey) {
+                                    preControlState
+                                } else {
+                                    it.vehicleState
+                                }
+                                it.copy(
+                                    vehicleState = reverted,
+                                    cabinComfort = syncCabinComfortFromState(reverted, it.cabinComfort),
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = formatControlFailureMessage(actionLabel, ev.message),
+                                        elapsedMs = ev.elapsedMs,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                            if (appliedOptimistic && preControlState != null) {
+                                val snap = _uiState.value
+                                preferencesStore.saveLastVehicleState(
+                                    vehicle,
+                                    preControlState,
+                                    snap.settings,
+                                    isDemo = false,
+                                    permissions = snap.permissions,
+                                )
+                                RuiCarWidgetUpdater.requestUpdate(context)
+                            }
+                        }
+
+                        ControlEventType.TIMEOUT -> {
+                            diagnosticLogger.warn(
+                                "CTRL",
+                                "TIMEOUT action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                            )
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = "暂未等到最终回执，请勿重复发送，可点击仅查回执",
+                                        elapsedMs = ev.elapsedMs,
+                                        ticket = ev.ticket,
+                                        uncertain = true,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _uiState.update { state ->
+                    val progress = state.controlProgress
+                    if (!progress.inProgress || state.selectedVehicle?.vinKey != vehicle.vinKey) state
+                    else state.copy(controlProgress = progress.copy(
+                        inProgress = false,
+                        uncertain = !snapshot.isDemoMode,
+                        phase = ControlEventType.TIMEOUT,
+                        message = if (progress.ticket != null) "操作中断，可查回执" else "操作中断，请刷新车况",
+                    ))
+                }
+                throw e
+            } catch (e: CommandUncertainException) {
+                // 最高安全红线：绝不自动重发物理车控，仅保留 ticket 供用户主动查回执
+                diagnosticLogger.warn(
+                    "CTRL",
+                    "uncertain action=${action.javaClass.simpleName} ${RuiLogSanitizer.describeThrowable(e)}",
+                )
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.TIMEOUT,
+                            message = "暂未确认是否送达，可查回执",
+                            ticket = e.ticket,
+                            uncertain = true,
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: RateLimitException) {
+                diagnosticLogger.warn(
+                    "CTRL",
+                    "rate-limited action=${action.javaClass.simpleName} retryAfterMs=${e.retryAfterMs}",
+                )
+                _uiState.update {
+                    it.copy(
+                        rateLimitRemainingSec = e.retryAfterMs / 1000L,
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = "操作过于频繁，请稍后再试",
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: BusinessRejectedException) {
+                diagnosticLogger.error("CTRL", "rejected action=${action.javaClass.simpleName}", e)
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = e.serverMessage.ifBlank { e.message ?: "指令被车端拒绝" },
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: UnsupportedPlatformException) {
+                diagnosticLogger.warn(
+                    "CTRL",
+                    "unsupported action=${action.javaClass.simpleName} ${RuiLogSanitizer.describeThrowable(e)}",
+                )
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = "当前车型平台暂不支持该项远控",
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: AuthExpiredException) {
+                diagnosticLogger.error("CTRL", "auth/param failed action=${action.javaClass.simpleName}", e)
+                val userMsg = if (e.message?.contains("请求参数格式不正确") == true) {
+                    "当前车型暂不支持该项远控"
+                } else {
+                    "登录已过期，请在「我的」重新登录"
+                }
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = userMsg,
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: TransportException) {
+                diagnosticLogger.error("CTRL", "transport failed action=${action.javaClass.simpleName}", e)
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = "网络连接不稳定，请稍后核对车况",
+                            inProgress = false,
+                        ),
+                    )
+                }
+            } catch (e: Exception) {
+                diagnosticLogger.error("CTRL", "failed action=${action.javaClass.simpleName}", e)
+                _uiState.update {
+                    it.copy(
+                        controlProgress = ControlProgressState(
+                            actionLabel = actionLabel,
+                            phase = ControlEventType.FAILED,
+                            message = formatControlFailureMessage(actionLabel, e.message),
+                            inProgress = false,
+                        ),
+                    )
+                }
+            }
+            _uiState.value.controlProgress
+        }
+    }
+
+    /**
+     * 仅查询回执（用于 CommandUncertainException / TIMEOUT 后确认真实结果，绝不重发控车）。
+     */
+    fun pollUncertainReceipt(ticket: CommandTicket) {
+        val previousJob = activeControlJob
+        appScope.launch(controlDispatcher) {
+            val progress = _uiState.value.controlProgress
+            if (loggingOut || activeControlJob !== previousJob || progress.inProgress ||
+                !progress.uncertain || progress.ticket != ticket
+            ) return@launch
+            previousJob?.cancel()
+            activeControlJob = coroutineContext.job
+            _uiState.update {
+                it.copy(
+                    controlProgress = it.controlProgress.copy(
+                        message = "正在查询指令回执…",
+                        uncertain = false,
+                        inProgress = true,
+                    ),
+                )
+            }
+            try {
+                diagnosticLogger.info("CTRL", "pollReceipt start")
+                cherySdk.pollReceiptFlow(ticket).collect { ev ->
+                    when (ev.type) {
+                        ControlEventType.SUCCESS -> {
+                            diagnosticLogger.info("CTRL", "pollReceipt SUCCESS elapsedMs=${ev.elapsedMs}")
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = "回执确认：车辆已执行成功",
+                                        elapsedMs = ev.elapsedMs,
+                                        uncertain = false,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                        }
+
+                        ControlEventType.STATE_SYNCED -> {
+                            diagnosticLogger.info("CTRL", "pollReceipt STATE_SYNCED hasState=${ev.state != null}")
+                            val rawSynced = ev.state?.let(::sanitizeVehicleState)
+                            val vehicle = _uiState.value.selectedVehicle
+                            if (rawSynced != null) {
+                                val prev = _uiState.value.vehicleState
+                                val synced = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
+                                    rawSynced.copy(
+                                        gcj02Lat = prev.gcj02Lat,
+                                        gcj02Lon = prev.gcj02Lon,
+                                        wgs84Lat = prev.wgs84Lat,
+                                        wgs84Lon = prev.wgs84Lon,
+                                    )
+                                } else {
+                                    rawSynced
+                                }
+                                val curPermissions = _uiState.value.permissions
+                                val pt = detectPowertrain(synced, curPermissions, vehicle)
+                                val controlCaps = resolveVehicleControlCapabilities(
+                                    state = synced,
+                                    permissions = curPermissions,
+                                    powertrain = pt,
+                                    isDemoMode = false,
+                                )
+                                _uiState.update {
+                                    it.copy(
+                                        vehicleState = synced,
+                                        powertrain = pt,
+                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
+                                        cabinCapabilities = resolveCabinCapabilities(
+                                            state = synced,
+                                            permissions = it.permissions,
+                                            isDemoMode = false,
+                                            seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
+                                                ?: SeatLayoutOverride.Auto,
+                                        ),
+                                        controlCapabilities = controlCaps,
+                                        controlProgress = it.controlProgress.copy(
+                                            phase = ev.type,
+                                            message = "车况已更新",
+                                            uncertain = false,
+                                            inProgress = false,
+                                        ),
+                                    )
+                                }
+                                preferencesStore.saveLastVehicleState(
+                                    vehicle,
+                                    synced,
+                                    _uiState.value.settings,
+                                    isDemo = false,
+                                    permissions = curPermissions,
+                                )
+                                RuiCarWidgetUpdater.requestUpdate(context)
+                            }
+                        }
+
+                        ControlEventType.FAILED -> {
+                            diagnosticLogger.warn("CTRL", "pollReceipt FAILED msg=${ev.message}")
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = formatControlFailureMessage(it.controlProgress.actionLabel, ev.message),
+                                        uncertain = false,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                        }
+
+                        ControlEventType.TIMEOUT -> {
+                            diagnosticLogger.warn("CTRL", "pollReceipt TIMEOUT")
+                            _uiState.update {
+                                it.copy(
+                                    controlProgress = it.controlProgress.copy(
+                                        phase = ev.type,
+                                        message = "仍未收到回执，可稍后再次仅查回执或刷新车况",
+                                        uncertain = true,
+                                        inProgress = false,
+                                    ),
+                                )
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticLogger.error("CTRL", "pollReceipt failed", e)
+                _uiState.update {
+                    it.copy(
+                        controlProgress = it.controlProgress.copy(
+                            message = e.message ?: "回执查询失败",
+                            uncertain = true,
+                            inProgress = false,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissControlBanner(expected: ControlProgressState = _uiState.value.controlProgress) {
+        _uiState.update {
+            if (it.controlProgress !== expected || expected.inProgress || expected.uncertain) it
+            else it.copy(controlProgress = ControlProgressState())
+        }
+    }
+
+    fun clearBannerError(expected: String? = _uiState.value.bannerMessage) {
+        _uiState.update { if (it.bannerMessage == expected) it.copy(bannerMessage = null) else it }
+    }
+
+    private suspend fun runDemoControl(action: ControlAction, actionLabel: String) {
+        acceptControl(
+            action,
+            ControlProgressState(
+                actionLabel = actionLabel,
+                phase = ControlEventType.ACCEPTED,
+                message = "演示车辆已收到指令",
+                elapsedMs = 180L,
+                inProgress = true,
+            ),
+        )
+        _uiState.value.vehicleState?.let { optimistic ->
+            preferencesStore.saveLastVehicleState(
+                _uiState.value.selectedVehicle,
+                optimistic,
+                _uiState.value.settings,
+                isDemo = true,
+            )
+            RuiCarWidgetUpdater.requestUpdate(context)
+        }
+        delay(220L)
+        _uiState.update {
+            it.copy(
+                controlProgress = it.controlProgress.copy(
+                    phase = ControlEventType.INTERMEDIATE,
+                    message = "演示车辆正在执行…",
+                    elapsedMs = 400L,
+                ),
+            )
+        }
+        delay(220L)
+        val updatedState = _uiState.value.vehicleState
+        if (updatedState != null) {
+            preferencesStore.saveLastVehicleState(
+                _uiState.value.selectedVehicle,
+                updatedState,
+                _uiState.value.settings,
+                isDemo = true,
+            )
+            RuiCarWidgetUpdater.requestUpdate(context)
+        }
+        _uiState.update {
+            it.copy(
+                controlProgress = it.controlProgress.copy(
+                    phase = ControlEventType.STATE_SYNCED,
+                    message = "演示模式：${actionLabel}已同步",
+                    elapsedMs = 620L,
+                    inProgress = false,
+                ),
+            )
+        }
+    }
+
+    private fun acceptControl(action: ControlAction, progress: ControlProgressState) {
+        _uiState.update { cur ->
+            val st = cur.vehicleState ?: return@update cur.copy(controlProgress = progress)
+            var airPurifyNext = cur.cabinComfort.airPurifyOn
+            val patched = when (action) {
+                ControlAction.Lock -> st.copy(doorLocked = true)
+                ControlAction.Unlock -> st.copy(doorLocked = false)
+                is ControlAction.EngineStart -> st.copy(engineRunning = true)
+                ControlAction.EngineStop -> st.copy(engineRunning = false)
+                ControlAction.WindowClose -> st.copy(
+                    windowsState = mapOf("fl" to "closed", "fr" to "closed", "rl" to "closed", "rr" to "closed"),
+                )
+                ControlAction.WindowOpen -> st.copy(
+                    windowsState = mapOf("fl" to "open", "fr" to "open", "rl" to "open", "rr" to "open"),
+                )
+                ControlAction.WindowVent -> st.copy(
+                    windowsState = mapOf("fl" to "vent", "fr" to "vent", "rl" to "vent", "rr" to "vent"),
+                )
+                ControlAction.TailgateOpen -> st.copy(
+                    doorsOpen = st.doorsOpen + ("trunk" to true),
+                    trunkLocked = false,
+                )
+                ControlAction.TailgateClose -> st.copy(
+                    doorsOpen = st.doorsOpen + ("trunk" to false),
+                    trunkLocked = true,
+                )
+                is ControlAction.Climate -> {
+                    airPurifyNext = if (action.turnOn) action.airPurify else false
+                    var heatMap = st.seatHeating
+                    var ventMap = st.seatVentilating
+                    if (action.seatThermal.isNotEmpty()) {
+                        val hMut = heatMap.toMutableMap()
+                        val vMut = ventMap.toMutableMap()
+                        action.seatThermal.forEach { (pair, lv) ->
+                            val key = pair.first.stateKey
+                            val clamped = lv.coerceIn(0, 3)
+                            if (pair.second == SdkSeatThermalMode.HEATING) {
+                                hMut[key] = clamped
+                                if (clamped > 0 && vMut.containsKey(key)) vMut[key] = 0
+                            } else {
+                                vMut[key] = clamped
+                                if (clamped > 0 && hMut.containsKey(key)) hMut[key] = 0
+                            }
+                        }
+                        heatMap = hMut.toMap()
+                        ventMap = vMut.toMap()
+                    }
+                    st.copy(
+                        acOn = action.turnOn,
+                        acTargetTempC = action.temperatureC,
+                        frontDefrostOn = if (action.turnOn) action.frontDefrosting else false,
+                        rearDefrostOn = if (action.turnOn) action.backDefrosting else false,
+                        seatHeating = heatMap,
+                        seatVentilating = ventMap,
+                    )
+                }
+                is ControlAction.FrontWindshield -> st.copy(frontDefrostOn = action.turnOn)
+                is ControlAction.RearWindowDefrost -> st.copy(rearDefrostOn = action.turnOn)
+                is ControlAction.SteeringWheelHeat -> st.copy(steeringHeatOn = action.turnOn)
+                is ControlAction.SentinelMode -> st.copy(sentinelMode = action.turnOn)
+                is ControlAction.ChargeStartStop -> st.copy(isCharging = action.start)
+                is ControlAction.SeatThermal -> {
+                    val key = action.position.stateKey
+                    val lv = action.level.coerceIn(0, 3)
+                    val hMut = st.seatHeating.toMutableMap()
+                    val vMut = st.seatVentilating.toMutableMap()
+                    if (action.mode == SdkSeatThermalMode.HEATING) {
+                        hMut[key] = lv
+                        if (lv > 0 && vMut.containsKey(key)) vMut[key] = 0
+                    } else {
+                        vMut[key] = lv
+                        if (lv > 0 && hMut.containsKey(key)) hMut[key] = 0
+                    }
+                    st.copy(seatHeating = hMut.toMap(), seatVentilating = vMut.toMap())
+                }
+                is ControlAction.MultiSeatThermal -> {
+                    val hMut = st.seatHeating.toMutableMap()
+                    val vMut = st.seatVentilating.toMutableMap()
+                    action.seats.forEach { (pair, lv) ->
+                        val key = pair.first.stateKey
+                        val clamped = lv.coerceIn(0, 3)
+                        if (pair.second == SdkSeatThermalMode.HEATING) {
+                            hMut[key] = clamped
+                            if (clamped > 0 && vMut.containsKey(key)) vMut[key] = 0
+                        } else {
+                            vMut[key] = clamped
+                            if (clamped > 0 && hMut.containsKey(key)) hMut[key] = 0
+                        }
+                    }
+                    st.copy(seatHeating = hMut.toMap(), seatVentilating = vMut.toMap())
+                }
+                is ControlAction.QuickCool -> {
+                    val hMut = st.seatHeating.toMutableMap()
+                    val vMut = st.seatVentilating.toMutableMap()
+                    action.seatVentPositions.forEach { sdkPos ->
+                        val key = sdkPos.stateKey
+                        vMut[key] = if (action.turnOn) 3 else 0
+                        if (action.turnOn && hMut.containsKey(key)) hMut[key] = 0
+                    }
+                    st.copy(
+                        acOn = action.turnOn,
+                        acTargetTempC = action.temperatureC,
+                        seatHeating = hMut.toMap(),
+                        seatVentilating = vMut.toMap(),
+                    )
+                }
+                is ControlAction.QuickHeat -> {
+                    val hMut = st.seatHeating.toMutableMap()
+                    val vMut = st.seatVentilating.toMutableMap()
+                    action.seatHeatPositions.forEach { sdkPos ->
+                        val key = sdkPos.stateKey
+                        hMut[key] = if (action.turnOn) 3 else 0
+                        if (action.turnOn && vMut.containsKey(key)) vMut[key] = 0
+                    }
+                    st.copy(
+                        acOn = action.turnOn,
+                        acTargetTempC = action.temperatureC,
+                        frontDefrostOn = if (action.turnOn) action.frontWindshield else false,
+                        rearDefrostOn = if (action.turnOn) action.rearDefrost else false,
+                        steeringHeatOn = if (st.steeringHeatOn != null || action.steeringWheel) {
+                            if (action.turnOn) action.steeringWheel else false
+                        } else {
+                            null
+                        },
+                        seatHeating = hMut.toMap(),
+                        seatVentilating = vMut.toMap(),
+                    )
+                }
+                else -> st
+            }
+            val stamped = patched.copy(fetchedAtMs = System.currentTimeMillis())
+            cur.copy(
+                controlProgress = progress,
+                vehicleState = stamped,
+                cabinComfort = syncCabinComfortFromState(
+                    state = stamped,
+                    current = cur.cabinComfort.copy(airPurifyOn = airPurifyNext),
+                ),
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 用户设置
+    // ------------------------------------------------------------------
+
+    fun setDemoPowertrain(powertrain: PowertrainType) {
+        appScope.launch {
+            val updated = preferencesStore.updateSettings { it.copy(demoPowertrain = powertrain) }
+            if (_uiState.value.isDemoMode) {
+                applyDemoMode(updated)
+            } else {
+                _uiState.update { it.copy(settings = updated) }
+            }
+        }
+    }
+
+    fun updateSettings(transform: (RuiUserSettings) -> RuiUserSettings) {
+        val prevSettings = _uiState.value.settings
+        val optimistic = transform(prevSettings)
+        _uiState.update { cur ->
+            val recomputeCaps = optimistic.seatLayoutOverrides != prevSettings.seatLayoutOverrides
+            cur.copy(
+                settings = optimistic,
+                cabinCapabilities = if (recomputeCaps) {
+                    resolveCabinCapabilities(
+                        state = cur.vehicleState,
+                        permissions = cur.permissions,
+                        isDemoMode = cur.isDemoMode,
+                        seatOverride = optimistic.seatLayoutOverrides[cur.selectedVehicle?.vinKey]
+                            ?: SeatLayoutOverride.Auto,
+                    )
+                } else {
+                    cur.cabinCapabilities
+                },
+            )
+        }
+
+        // 开启「车辆定位」后立即向云端拉取一次实车位置，让首页右上角停车地图立刻呈现
+        if (optimistic.includeLocation && !prevSettings.includeLocation && _uiState.value.isLoggedIn) {
+            refreshState(CacheMode.LIVE)
+        }
+
+        // 切换车型外观或漆色时立即异步预热新高清图与小组件图，确保切回首页 0ms 秒出不闪
+        if (optimistic.carPaint != prevSettings.carPaint ||
+            optimistic.carModelOverrides != prevSettings.carModelOverrides ||
+            optimistic.customVehicleNames != prevSettings.customVehicleNames
+        ) {
+            val nextPaint = optimistic.carPaint
+            val nextModel = resolveCarModelPreset(
+                vehicle = _uiState.value.selectedVehicle,
+                customNames = optimistic.customVehicleNames,
+                modelOverrides = optimistic.carModelOverrides,
+            )
+            appScope.launch {
+                runCatching {
+                    RuiCarBitmapCache.preload(context, nextModel.heroDrawableRes(nextPaint))
+                    RuiCarBitmapCache.preload(context, nextModel.widgetDrawableRes(nextPaint))
+                }
+            }
+        }
+
+        appScope.launch {
+            val updated = preferencesStore.updateSettings(transform)
+            if (updated != optimistic) {
+                _uiState.update { it.copy(settings = updated) }
+            }
+            if (updated.widgetAutoSyncActive != prevSettings.widgetAutoSyncActive ||
+                updated.widgetRefreshMinutes != prevSettings.widgetRefreshMinutes
+            ) {
+                RuiWidgetScheduler.syncSchedule(context, updated, forceUpdate = true)
+            }
+            val affectsWidget = updated.rangeStandard != prevSettings.rangeStandard ||
+                updated.widgetSlots != prevSettings.widgetSlots ||
+                updated.colorPaletteMode != prevSettings.colorPaletteMode ||
+                updated.pureBlackDark != prevSettings.pureBlackDark ||
+                updated.themeMode != prevSettings.themeMode ||
+                updated.demoPowertrain != prevSettings.demoPowertrain ||
+                updated.carPaint != prevSettings.carPaint ||
+                updated.carModelOverrides != prevSettings.carModelOverrides ||
+                updated.customVehicleNames != prevSettings.customVehicleNames
+            if (affectsWidget) {
+                _uiState.value.vehicleState?.let { st ->
+                    preferencesStore.saveLastVehicleState(
+                        _uiState.value.selectedVehicle,
+                        st,
+                        updated,
+                        isDemo = _uiState.value.isDemoMode,
+                    )
+                }
+                scheduleWidgetRefresh()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 座舱热舒适真实控制（Chery SDK 1.1.0：座椅加热/通风 + A00084 自动回退、方向盘加热、后挡除霜、极速降/升温）
+    // ------------------------------------------------------------------
+
+    fun setSeatThermal(
+        position: SeatPosition,
+        mode: SeatThermalMode,
+        level: Int,
+    ) {
+        val snapshot = _uiState.value
+        val cap = snapshot.cabinCapabilities.seat(position)
+        val curSeat = snapshot.cabinComfort.seat(position)
+        val clampedLevel = if (mode == SeatThermalMode.Off) 0 else level.coerceIn(0, 3)
+
+        // 严格尊重本车硬件配置，禁止向未配备的座椅通道发指令
+        if (clampedLevel > 0) {
+            if (mode == SeatThermalMode.Heat && !cap.heat) return
+            if (mode == SeatThermalMode.Vent && !cap.vent) return
+        }
+
+        if (clampedLevel == 0) {
+            val offSdkMode = curSeat.mode.toSdkModeOrNull()
+                ?: mode.toSdkModeOrNull()
+                ?: return
+            val modeLabel = if (offSdkMode == SdkSeatThermalMode.HEATING) "加热" else "通风"
+            executeControl(
+                action = ControlAction.SeatThermal(
+                    position = position.sdkPosition,
+                    mode = offSdkMode,
+                    level = 0,
+                    minutes = 15,
+                    autoFallbackToAirOnNoPermission = true,
+                ),
+                actionLabel = "关闭${position.label}${modeLabel}",
+            )
+            return
+        }
+
+        val targetSdkMode = mode.toSdkModeOrNull() ?: return
+        val label = "${position.label}${mode.label} ${clampedLevel}档"
+        val curSdkMode = curSeat.mode.toSdkModeOrNull()
+        val isLegacyV2 = !_uiState.value.isDemoMode &&
+            _uiState.value.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
+        val action: ControlAction = if (!isLegacyV2 && curSeat.isActive && curSdkMode != null && curSdkMode != targetSdkMode) {
+            // 加热 ↔ 通风直接切换时在单次指令中先置 0 旧模式再开启新模式，避免互斥冲突（二代平台仅支持单通道指令）
+            ControlAction.MultiSeatThermal(
+                seats = linkedMapOf(
+                    (position.sdkPosition to curSdkMode) to 0,
+                    (position.sdkPosition to targetSdkMode) to clampedLevel,
+                ),
+                minutes = 15,
+                autoFallbackToAirOnNoPermission = true,
+            )
+        } else {
+            ControlAction.SeatThermal(
+                position = position.sdkPosition,
+                mode = targetSdkMode,
+                level = clampedLevel,
+                minutes = 15,
+                autoFallbackToAirOnNoPermission = true,
+            )
+        }
+        executeControl(action = action, actionLabel = label)
+    }
+
+    fun toggleSteeringHeat(turnOn: Boolean) {
+        if (!_uiState.value.cabinCapabilities.steeringHeat) return
+        executeControl(
+            action = ControlAction.SteeringWheelHeat(turnOn = turnOn),
+            actionLabel = if (turnOn) "开启方向盘加热" else "关闭方向盘加热",
+        )
+    }
+
+    fun toggleRearDefrost(turnOn: Boolean) {
+        if (!_uiState.value.cabinCapabilities.rearDefrost) return
+        executeControl(
+            action = ControlAction.RearWindowDefrost(turnOn = turnOn, minutes = 15),
+            actionLabel = if (turnOn) "开启后挡除霜" else "关闭后挡除霜",
+        )
+    }
+
+    fun triggerQuickCool(turnOn: Boolean = true, minutes: Int = 15) {
+        val stateSnap = _uiState.value
+        val caps = stateSnap.cabinCapabilities
+        val isLegacyV2 = !stateSnap.isDemoMode &&
+            stateSnap.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
+        executeControl(
+            action = if (isLegacyV2) {
+                ControlAction.Climate(turnOn = turnOn, temperatureC = 18.0, minutes = minutes)
+            } else {
+                ControlAction.QuickCool(
+                    turnOn = turnOn,
+                    minutes = minutes,
+                    temperatureC = 18.0,
+                    seatVentPositions = caps.equippedVentSdkSeats,
+                )
+            },
+            actionLabel = if (turnOn) "一键极速降温" else "关闭极速降温",
+        )
+    }
+
+    fun triggerQuickHeat(turnOn: Boolean = true, minutes: Int = 15) {
+        val caps = _uiState.value.cabinCapabilities
+        executeControl(
+            action = ControlAction.QuickHeat(
+                turnOn = turnOn,
+                minutes = minutes,
+                temperatureC = 28.0,
+                frontWindshield = caps.frontDefrost,
+                rearDefrost = caps.rearDefrost,
+                steeringWheel = caps.steeringHeat,
+                seatHeatPositions = caps.equippedHeatSdkSeats,
+            ),
+            actionLabel = if (turnOn) "一键极速制热" else "关闭极速制热",
+        )
+    }
+
+    /**
+     * 从 /asd/v1/vehicle/location 或 /asc/v1/vc/vehicleLocation 响应中提取有效内存坐标
+     * （兼容顶层/嵌套节点及 1e6 微度整数格式，绝不落盘或打印日志）。
+     */
+    private fun extractCoordsFromLocationPayload(payload: Any?): Pair<Double, Double>? {
+        val map = payload as? Map<*, *> ?: return null
+        val candidates = buildList {
+            add(map)
+            for (nestedKey in listOf("data", "location", "position", "vehicleLocation", "gps")) {
+                val sub = map[nestedKey] as? Map<*, *>
+                if (sub != null) {
+                    add(sub)
+                    for (deepKey in listOf("location", "position", "gps")) {
+                        (sub[deepKey] as? Map<*, *>)?.let { add(it) }
+                    }
+                }
+            }
+        }
+        fun normalizeDegree(raw: Double): Double =
+            if (kotlin.math.abs(raw) > 1000.0) raw / 1_000_000.0 else raw
+
+        fun readDouble(node: Map<*, *>, vararg keys: String): Double? {
+            for (k in keys) {
+                val raw = node[k] ?: continue
+                val d = when (raw) {
+                    is Number -> raw.toDouble()
+                    is String -> raw.trim().toDoubleOrNull()
+                    else -> null
+                }?.let(::normalizeDegree)
+                if (d != null && d.isFinite() && kotlin.math.abs(d) > 0.01) return d
+            }
+            return null
+        }
+        for (node in candidates) {
+            val lat = readDouble(node, "lat", "latitude", "gcj02Lat", "vehicleLat", "gpsLat")
+            val lon = readDouble(node, "lon", "lng", "longitude", "gcj02Lon", "vehicleLon", "gpsLon")
+            if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+                return lat to lon
+            }
+        }
+        return null
+    }
+
+    // ------------------------------------------------------------------
+    // 诊断日志导出与清理（严格脱敏，不含任何凭据/完整 VIN/定位/明文手机号）
+    // ------------------------------------------------------------------
+
+    /**
+     * 导出前对尚未采集过控制菜单（969）或用户信息（112）的智云车辆补做一次只读探测（各最多等待 4 秒），
+     * 以便日志直接带回真实车型的只读控制菜单结构与车名信息；绝不下发任何控车指令。
+     */
+    private suspend fun ensureZhiyunMenuProbedBeforeExport() {
+        val selected = _uiState.value.selectedVehicle ?: return
+        if (!cherySdk.session.hasZhiyun || selected.platform != PlatformKind.ZHIYUN_V0300 || selected.vin.isBlank()) return
+        if (probedZhiyunMenuVinKeys.add(selected.vinKey)) {
+            val outcome = withTimeoutOrNull(4_000L) {
+                runCatching { cherySdk.getZhiyunControlMenu(selected.vin).first }
+            }
+            when {
+                outcome == null -> {
+                    probedZhiyunMenuVinKeys.remove(selected.vinKey)
+                    diagnosticLogger.warn("ZHIYUN_969", "vin=${selected.vinMasked} export-probe timeout")
+                }
+                outcome.isSuccess -> {
+                    val payload = outcome.getOrNull()
+                    diagnosticLogger.info(
+                        "ZHIYUN_969",
+                        "vin=${selected.vinMasked} menu=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
+                    )
+                    diagnosticLogger.info(
+                        "ZHIYUN_969_NODES",
+                        "vin=${selected.vinMasked} nodes=${RuiLogSanitizer.summarizeZhiyunAuthorityTree(payload)}",
+                    )
+                    applyZhiyunAuthorityPermissions(selected, payload)
+                }
+                else -> {
+                    probedZhiyunMenuVinKeys.remove(selected.vinKey)
+                    diagnosticLogger.warn(
+                        "ZHIYUN_969",
+                        "vin=${selected.vinMasked} failed=${outcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                    )
+                }
+            }
+        }
+        if (probedZhiyunUserInfoVinKeys.add(selected.vinKey)) {
+            val userOutcome = withTimeoutOrNull(4_000L) {
+                runCatching { cherySdk.getZhiyunUserInfo().first }
+            }
+            when {
+                userOutcome == null -> {
+                    probedZhiyunUserInfoVinKeys.remove(selected.vinKey)
+                    diagnosticLogger.warn("ZHIYUN_112", "vin=${selected.vinMasked} export-probe timeout")
+                }
+                userOutcome.isSuccess -> {
+                    val payload = userOutcome.getOrNull()
+                    val extracted = extractBestModelNameFromDetailPayload(payload)
+                    diagnosticLogger.info(
+                        "ZHIYUN_112",
+                        "vin=${selected.vinMasked} extracted=$extracted payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 4800, maxDepth = 10)}",
+                    )
+                    if (extracted != null) {
+                        upgradeVehicleModelNameIfBetter(selected.vinKey, extracted)
+                    }
+                }
+                else -> {
+                    probedZhiyunUserInfoVinKeys.remove(selected.vinKey)
+                    diagnosticLogger.warn(
+                        "ZHIYUN_112",
+                        "vin=${selected.vinMasked} failed=${userOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildDiagnosticHeaderLines(): List<String> {
+        val ui = _uiState.value
+        val session = cherySdk.session
+        val appVersion = runCatching {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            "${info.versionName ?: "unknown"} (${PackageInfoCompat.getLongVersionCode(info)})"
+        }.getOrDefault("unknown")
+
+        return buildList {
+            add("应用版本: $appVersion")
+            add("系统环境: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) | ${Build.MANUFACTURER} ${Build.MODEL}")
+            add(
+                "会话状态: loggedIn=${ui.isLoggedIn} demo=${ui.isDemoMode} hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} phone=${ui.accountPhoneMasked.ifBlank { "(none)" }}",
+            )
+            add("车辆数量: ${ui.vehicles.size}")
+            ui.vehicles.forEachIndexed { idx, v ->
+                val mark = if (v.vinKey == ui.selectedVehicle?.vinKey) "*" else " "
+                add("  [$mark$idx] ${describeVehicleForLog(v)}")
+            }
+            val caps = ui.controlCapabilities
+            add(
+                "当前判定: powertrain=${ui.powertrain} canRemoteControl=${ui.canRemoteControl} permissions=${ui.permissions.size} caps(lock=${caps.lock},climate=${caps.climate},eng=${caps.engineStart},chg=${caps.chargeControl},sentinel=${caps.sentinel},defrost=${caps.frontDefrost},steer=${caps.steeringHeat},tailgate=${caps.tailgate},win=${caps.windows},tyres=${caps.tyres})",
+            )
+            val st = ui.vehicleState
+            if (st != null) {
+                add(
+                    "最近车况: soc=${st.socPercent} fuel=${st.fuelPercent} evKm=${st.evRangeDynKm} fuelKm=${st.fuelRangeKm} totalKm=${st.totalRangeKm} hvV=${st.packVoltageV} chg=${st.isCharging} lock=${st.doorLocked} eng=${st.engineRunning} ac=${st.acOn} tyres=${st.tyres.size}",
+                )
+            }
+            if (!ui.bannerMessage.isNullOrBlank()) {
+                add("当前提示: ${ui.bannerMessage}")
+            }
+            if (ui.rateLimitRemainingSec > 0L) {
+                add("限流冷却: ${ui.rateLimitRemainingSec}s")
+            }
+        }
+    }
+
+    suspend fun buildDiagnosticReport(): String = withContext(Dispatchers.IO) {
+        ensureZhiyunMenuProbedBeforeExport()
+        diagnosticLogger.buildExportReport(buildDiagnosticHeaderLines())
+    }
+
+    suspend fun exportDiagnosticLogFile(): File = withContext(Dispatchers.IO) {
+        ensureZhiyunMenuProbedBeforeExport()
+        diagnosticLogger.writeExportFile(context, buildDiagnosticHeaderLines())
+    }
+
+    fun clearDiagnosticLogs() {
+        diagnosticLogger.clear()
+        probedZhiyunMenuVinKeys.clear()
+        probedZhiyunUserInfoVinKeys.clear()
+        diagnosticLogger.info("DIAG", "logs cleared by user")
+    }
+}
+
+/**
+ * 将逻辑控车指令映射到当前平台云端真实协议参数：
+ * - 第 2 代雄狮（platform=1 / cloudrivechery）实测 `windowState="1"` 开窗透气有效、SDK 默认 `"2"` 关窗必被拒码 `[1] 1`，
+ *   与同协议 `doorState`/`engineState`/`airState`/`liftgateOperateState`/`sunroofOperateState` 一致，关窗指令值为 `"0"`。
+ */
+internal fun resolveWireControlAction(
+    platform: PlatformKind,
+    action: ControlAction,
+): ControlAction = if (platform == PlatformKind.LEGACY_TSP_V2 && action === ControlAction.WindowClose) {
+    ControlAction.Raw(
+        kindOrPath = "windowState",
+        params = mapOf("windowState" to "0"),
+    )
+} else {
+    action
+}
+
+/**
+ * 将云端回执的原始失败描述整理为清晰中文，避免向界面直接展示 `[1] 1` 这类无语义原始错误码。
+ */
+internal fun formatControlFailureMessage(actionLabel: String, rawMessage: String?): String {
+    val trimmed = rawMessage?.trim().orEmpty()
+    val prefix = actionLabel.takeIf { it.isNotBlank() } ?: "指令"
+    if (trimmed.contains("请求参数格式不正确")) return "当前车型暂不支持该项远控"
+    if (trimmed.contains("dtsp:/") || trimmed.contains("/cheryApp") || trimmed.contains("/asc/")) {
+        return "${prefix}执行失败，请稍后重试"
+    }
+    if (trimmed.any { it in '\u4E00'..'\u9FFF' }) return trimmed
+    val meaningfulAscii = trimmed
+        .replace(Regex("\\[[^\\]]*\\]"), "")
+        .replace(Regex("[\\d\\s_.:;,-]+"), "")
+    if (meaningfulAscii.length >= 4) return trimmed
+    return "${prefix}执行失败，请检查车辆状态后重试"
+}
