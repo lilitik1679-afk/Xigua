@@ -116,7 +116,7 @@ import com.example.ruichekong.data.VehicleControlCapabilities
 import com.example.ruichekong.data.isRemoteControlSupported
 import com.example.ruichekong.data.VehicleRepository
 import com.example.ruichekong.data.effectiveTyreBar
-import com.example.ruichekong.data.formatRelativeSyncTime
+import com.example.ruichekong.data.formatVehicleSyncStatus
 import com.example.ruichekong.data.isAllTyres255Sentinel
 import com.example.ruichekong.data.preferredEvRangeKm
 import com.example.ruichekong.data.primaryRangeKm
@@ -304,7 +304,7 @@ fun VehicleControlScreen(
             fallback = if (uiState.isDemoMode) "风云 A9L" else "奇瑞车辆",
         )
     }
-    val syncLabel = state?.let { formatRelativeSyncTime(it.fetchedAtMs) } ?: "未同步"
+    val syncLabel = formatVehicleSyncStatus(state)
 
     Box(
         modifier = modifier
@@ -2052,7 +2052,9 @@ private fun RightRangeBentoCard(
                         PowertrainType.BEV -> state?.avgElecKwh100km?.let {
                             "电耗 ${String.format(Locale.US, "%.1f", it)}"
                         } ?: "电耗 --"
-                        PowertrainType.ICE -> state?.afterOilKm?.let { "油后 ${it.roundToInt()} km" } ?: "燃油"
+                        PowertrainType.ICE -> state?.afterOilKm?.let { "油后 ${it.roundToInt()} km" }
+                            ?: state?.odometerKm?.let { "里程 ${it.roundToInt()} km" }
+                            ?: "燃油"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,

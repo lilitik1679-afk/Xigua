@@ -10,8 +10,35 @@ import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
 import com.chery.sdk.TyreSnapshot
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
+
+private val CHINA_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val TELEMETRY_TIME_FORMATTERS: List<DateTimeFormatter> = listOf(
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
+    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
+)
+
+/**
+ * 解析车况遥测上报时间（如 `2026-12-03 18:25:10`）为毫秒时间戳；演示文案或非法格式返回 null。
+ */
+internal fun parseVehicleTelemetryEpochMs(rawTime: String?): Long? {
+    val trimmed = rawTime?.trim().orEmpty()
+    if (trimmed.length < 16 || !trimmed[0].isDigit()) return null
+    val normalized = trimmed.substringBefore('.').removeSuffix("Z")
+    for (fmt in TELEMETRY_TIME_FORMATTERS) {
+        val parsed = runCatching {
+            LocalDateTime.parse(normalized, fmt).atZone(CHINA_ZONE).toInstant().toEpochMilli()
+        }.getOrNull()
+        if (parsed != null) return parsed
+    }
+    return null
+}
 
 internal data class WindowStateSummary(val openCount: Int, val ventCount: Int, val closedCount: Int) {
     val isAllClosed get() = closedCount == 4
@@ -297,6 +324,30 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         state.dcStationPowerKw
     }
 
+    // 燃油车驶入地库或熄火断网时，云端常长期滞留数小时前的最后一帧行车遥测（online="0" + engineState="1" + speedCar>0）。
+    // 当车机明确离线且遥测时间距服务端/拉取时间已超 15 分钟（超过远程启动自动熄火上限），将过期 engineRunning 归位为 false，
+    // 既保留 engineStart 能力判定，又避免车停地库数小时后仍误报「发动机运行中」并把按钮锁死在「远程熄火」。
+    val isExplicitlyOffline = state.online == false ||
+        state.rawRedacted["online"]?.toString()?.trim() == "0"
+    val dataEpochMs = parseVehicleTelemetryEpochMs(state.dataTime)
+    val refEpochMs = parseVehicleTelemetryEpochMs(state.rawRedacted["systemDatetime"]?.toString())
+        ?: state.fetchedAtMs.takeIf { it > 0L }
+    val telemetryAgeMs = if (dataEpochMs != null && refEpochMs != null) {
+        (refEpochMs - dataEpochMs).coerceAtLeast(0L)
+    } else {
+        null
+    }
+    val cleanedEngineRunning = if (
+        state.engineRunning == true &&
+        isExplicitlyOffline &&
+        telemetryAgeMs != null &&
+        telemetryAgeMs >= 15 * 60_000L
+    ) {
+        false
+    } else {
+        state.engineRunning
+    }
+
     fun normalizeCoord(lat: Double?, lon: Double?): Pair<Double?, Double?> {
         if (lat == null || lon == null || !lat.isFinite() || !lon.isFinite()) return null to null
         val nLat = if (kotlin.math.abs(lat) > 1000.0) lat / 1_000_000.0 else lat
@@ -327,6 +378,7 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         avgFuelL100km = cleanedAvgFuel,
         afterChargeKm = cleanedAfterCharge,
         afterOilKm = cleanedAfterOil,
+        engineRunning = cleanedEngineRunning,
         windowsState = cleanedWindows,
         cabinTempC = cleanedCabinTemp,
         acTargetTempC = cleanedAcTargetTemp,
@@ -1238,8 +1290,13 @@ fun inferPowertrainHintFromVehicle(
         Regex("(?:^|[^A-Z0-9])ICE(?:$|[^A-Z0-9])").containsMatchIn(rawUpper) ||
             key.contains("奇瑞燃油") || key.contains("燃油") || key.contains("瑞虎") || key.contains("TIGGO") ||
             key.contains("艾瑞泽") || key.contains("ARRIZO") || key.contains("探索06") ||
+            key.contains("欧萌达") || key.contains("OMODA") ||
             key.contains("T18") || key.contains("T26") || key.contains("T1E") || key.contains("T15") ||
-            key.contains("T17") || key.contains("M1E") || key.contains("M1D") -> PowertrainType.ICE
+            key.contains("T17") || key.contains("T19") || key.contains("T1C") || key.contains("T1D") ||
+            key.contains("T1G") || key.contains("T13") || key.contains("T11") || key.contains("T21") ||
+            key.contains("M1E") || key.contains("M1D") || key.contains("M1A") || key.contains("M16") ||
+            key.contains("M1X") || key.contains("S15") ||
+            Regex("(?:^|[^A-Z0-9])(?:15T|16T|20T|15L|16L|730DHB|7DCT|8AT|6MT|5MT|CVT|SQRF4J16|SQRF4J20|SQRE4T15|SQRE4G15)").containsMatchIn(rawUpper) -> PowertrainType.ICE
 
         else -> fallback
     }
@@ -1505,44 +1562,90 @@ private val CHERY_INTERNAL_CODE_MAP: Map<String, String> = mapOf(
     // 风云 / 高端新能源
     "E01" to "风云 A9L",
     "E01PHEV" to "风云 A9L",
+    "E01REEV" to "风云 A9L",
     "E02" to "风云 A9",
     "E03" to "星纪元 ES",
     "E0Y" to "星纪元 ET",
     "T28" to "风云 T9",
     "T28PHEV" to "风云 T9",
+    "T28L" to "风云 T9L",
     "T36" to "风云 T10",
     "T36PHEV" to "风云 T10",
     "M1EPHEV" to "风云 A8",
+    "M1ECDM" to "风云 A8",
+    "M1EL" to "风云 A8L",
+    "M1ELPHEV" to "风云 A8L",
+    "M1ELCDM" to "风云 A8L",
+    "T1EJPHEV" to "风云 T6",
+    "T1EJCDM" to "风云 T6",
     // 瑞虎 9 / 瑞虎 8 家族（长代号优先）
+    "T26X" to "瑞虎 9X",
+    "T26PHEV" to "瑞虎 9 C-DM",
+    "T26CDM" to "瑞虎 9 C-DM",
+    "T26FL" to "瑞虎 9",
     "T26" to "瑞虎 9",
     "T26J" to "瑞虎 9",
     "M36" to "瑞虎 9",
     "T18FL3" to "瑞虎 8 PRO",
+    "T18FL3C" to "瑞虎 8 PRO",
     "T18FL3E" to "瑞虎 8 PRO",
     "T18FL3PHEV" to "瑞虎 8 PRO",
     "T18PRO" to "瑞虎 8 PRO",
     "T18P" to "瑞虎 8 PRO",
-    "T18D" to "瑞虎 8 PLUS",
+    "T18FL4" to "瑞虎 8 PLUS",
     "T18FL2" to "瑞虎 8 PLUS",
     "T18PLUS" to "瑞虎 8 PLUS",
     "T1D" to "瑞虎 8 PLUS",
+    "T18D" to "瑞虎 8L",
+    "T18L" to "瑞虎 8L",
     "T18FL" to "瑞虎 8",
+    "T18C" to "瑞虎 8",
     "T18" to "瑞虎 8",
-    // 瑞虎 7 / 探索 06 / 瑞虎 5x 家族
+    // 瑞虎 7 / 探索 06 / 欧萌达 / 瑞虎 5x / 瑞虎 5 / 瑞虎 3 家族
     "T1EJ" to "探索 06",
+    "T1EJFL" to "探索 06",
+    "T1EFL" to "瑞虎 7 PLUS",
+    "T1EFL2" to "瑞虎 7 PLUS",
+    "T1EFL3" to "瑞虎 7 PLUS",
+    "T1EPLUS" to "瑞虎 7 PLUS",
+    "T1GC" to "瑞虎 7 PLUS",
     "T1E" to "瑞虎 7",
     "T15" to "瑞虎 7",
-    "T1GC" to "瑞虎 7",
-    "T17" to "瑞虎 5x",
+    "T15FL" to "瑞虎 7",
+    "T1G" to "瑞虎 7",
+    "T1C" to "欧萌达",
+    "T19C" to "瑞虎 5x",
+    "T19FL" to "瑞虎 5x",
     "T19" to "瑞虎 5x",
+    "T17" to "瑞虎 5x",
+    "T17FL" to "瑞虎 5x",
+    "T21" to "瑞虎 5",
+    "T21FL" to "瑞虎 5",
+    "T13" to "瑞虎 3x",
+    "T13FL" to "瑞虎 3x",
+    "S15" to "瑞虎 3x",
+    "A13T" to "瑞虎 3x",
+    "T11" to "瑞虎 3",
+    "T11FL" to "瑞虎 3",
     // 艾瑞泽家族
+    "M1EPRO" to "艾瑞泽 8 PRO",
+    "M1EFL" to "艾瑞泽 8 PRO",
     "M1E" to "艾瑞泽 8",
-    "M1D" to "艾瑞泽 5",
+    "M16" to "艾瑞泽 7",
+    "A16" to "艾瑞泽 7",
+    "M1D" to "艾瑞泽 5 PLUS",
+    "M1DFL" to "艾瑞泽 5 PLUS",
     "M1A" to "艾瑞泽 5",
+    "M1AFL" to "艾瑞泽 5",
+    "M1X" to "艾瑞泽 5",
+    "A19" to "艾瑞泽 5",
+    "A13" to "艾瑞泽 5",
     // QQ / 奇瑞新能源 / iCAR
     "S51" to "QQ 小蚂蚁",
     "EQ1" to "QQ 小蚂蚁",
     "EC1" to "QQ 冰淇淋",
+    "S61" to "奇瑞大蚂蚁",
+    "EQ5" to "奇瑞大蚂蚁",
     "S56" to "iCAR 03",
 )
 
@@ -1554,14 +1657,20 @@ private val CHERY_INTERNAL_CODE_PREFIXES: List<Pair<String, String>> =
 private fun lookupCheryInternalCode(rawToken: String): String? {
     val compact = rawToken.uppercase(Locale.ROOT).replace("-", "")
     CHERY_INTERNAL_CODE_MAP[compact]?.let { return it }
-    // 兼容带动力后缀的衍生工程代号（如 T28PHEV / T36CDM / T18FL3PHEV，先精确匹配再剥离后缀，避免 M1EPHEV 误落到 M1E）
-    val strippedPowertrain = compact.replace(Regex("(?:PHEV|REEV|BEV|CDM|ICE|EV)$"), "")
-    if (strippedPowertrain.isNotEmpty() && strippedPowertrain != compact) {
+    // 剥离云端直连的年款标记（如 T18FL323MY -> T18FL3、M1E26MY -> M1E、M1E24MYPHEV -> M1EPHEV）
+    val withoutModelYear = compact.replace(Regex("(?:20)?\\d{2}MY"), "")
+    if (withoutModelYear.isNotEmpty() && withoutModelYear != compact) {
+        CHERY_INTERNAL_CODE_MAP[withoutModelYear]?.let { return it }
+    }
+    // 兼容带动力后缀的衍生工程代号（如 T28PHEV / T36CDM / M1E26MYICE，先精确匹配再剥离后缀，避免 M1EPHEV 误落到 M1E）
+    val strippedPowertrain = withoutModelYear.replace(Regex("(?:PHEV|REEV|BEV|CDM|ICE|EV|HEV|MHEV|DPI)$"), "")
+    if (strippedPowertrain.isNotEmpty() && strippedPowertrain != withoutModelYear) {
         CHERY_INTERNAL_CODE_MAP[strippedPowertrain]?.let { return it }
     }
-    if (compact.length >= 4) {
+    val candidate = strippedPowertrain.ifEmpty { withoutModelYear }
+    if (candidate.length >= 4) {
         CHERY_INTERNAL_CODE_PREFIXES.firstOrNull { (code, _) ->
-            code.length >= 4 && compact.startsWith(code)
+            code.length >= 4 && candidate.startsWith(code)
         }?.let { return it.second }
     }
     return null
@@ -1591,10 +1700,10 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
         .replace(Regex("[\\s\\-_·]+"), "")
 
     return when {
-        // 风云序列（长后缀优先）
+        // 风云序列（长后缀优先；严防老瑞虎 3 工程代号 T11 误匹配风云 T11）
         key.contains("A9L") -> CarModelPreset.FulwinA9L
         key.contains("风云A9") || key.contains("风云9") -> CarModelPreset.FulwinA9
-        key.contains("T11") -> CarModelPreset.FulwinT11
+        key.contains("风云T11") || key.contains("FULWINT11") -> CarModelPreset.FulwinT11
         key.contains("T9L") -> CarModelPreset.FulwinT9L
         key.contains("风云T9") || key.contains("T9长续航") || key.contains("FULWINT9") -> CarModelPreset.FulwinT9
         key.contains("风云T7") || key.contains("FULWINT7") -> CarModelPreset.FulwinT7
@@ -1613,21 +1722,23 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
         key.contains("瑞虎8") && (key.contains("虎款") || key.contains("第五代")) -> CarModelPreset.Tiggo8Tiger
         key.contains("瑞虎8") || key.contains("TIGGO8") -> CarModelPreset.Tiggo8Zhuoyue
         key.contains("瑞虎7L") || key.contains("TIGGO7L") -> CarModelPreset.Tiggo7L
-        key.contains("瑞虎7PLUS") || key.contains("TIGGO7PLUS") -> CarModelPreset.Tiggo7Plus
+        key.contains("瑞虎7PLUS") || key.contains("TIGGO7PLUS") || key.contains("欧萌达") || key.contains("OMODA") -> CarModelPreset.Tiggo7Plus
         (key.contains("瑞虎7") && key.contains("高能")) || key.contains("探索06") -> CarModelPreset.Tiggo7Gaoneng
         key.contains("瑞虎7") || key.contains("TIGGO7") -> CarModelPreset.Tiggo7
         (key.contains("瑞虎5") && key.contains("运动")) -> CarModelPreset.Tiggo5Yundong
-        (key.contains("瑞虎5") && key.contains("卓越")) -> CarModelPreset.Tiggo5xZhuoyue
-        key.contains("瑞虎5") || key.contains("TIGGO5") -> CarModelPreset.Tiggo5x
+        (key.contains("瑞虎5") && key.contains("卓越")) || key.contains("瑞虎3X") || key.contains("TIGGO3X") -> CarModelPreset.Tiggo5xZhuoyue
+        key.contains("瑞虎5X") || key.contains("TIGGO5X") -> CarModelPreset.Tiggo5x
+        key.contains("瑞虎5") || key.contains("TIGGO5") || key.contains("瑞虎3") || key.contains("TIGGO3") -> CarModelPreset.Tiggo5Yundong
 
         // 艾瑞泽序列
         key.contains("艾瑞泽8PRO") || key.contains("ARRIZO8PRO") -> CarModelPreset.Arrizo8Pro
         key.contains("艾瑞泽8") || key.contains("ARRIZO8") -> CarModelPreset.Arrizo8
         key.contains("艾瑞泽7") || key.contains("ARRIZO7") -> CarModelPreset.Arrizo7
-        key.contains("艾瑞泽5") || key.contains("ARRIZO5") -> CarModelPreset.Arrizo5
+        key.contains("艾瑞泽5") || key.contains("艾瑞泽GX") || key.contains("艾瑞泽3") || key.contains("ARRIZO5") || key.contains("ARRIZOGX") -> CarModelPreset.Arrizo5
 
         // QQ 新能源序列
         key.contains("QQ3") -> CarModelPreset.Qq3
+        key.contains("大蚂蚁") || key.contains("EQ5") -> CarModelPreset.FulwinT7
         key.contains("小蚂蚁") || key.contains("XIAOMAYI") || key.contains("EQ1") -> CarModelPreset.QqXiaoMaYi
         key.contains("多米") || key.contains("DUOMI") -> CarModelPreset.QqDuoMi
         key.contains("冰淇淋") || key.contains("BINGQILIN") || key.contains("ICECREAM") -> CarModelPreset.QqBingQiLin
@@ -1796,8 +1907,8 @@ fun extractVehicleModelName(rawName: String?, fallback: String = "奇瑞车辆")
     val trimmed = rawName?.trim().orEmpty()
     if (trimmed.isEmpty()) return fallback
 
-    // 0. 识别奇瑞云端返回的内部研发代号格式（如 "E01_普通_2023 车型..." / "T18FL3_普通_2022 车型" / "M1E-PHEV"）
-    val codeHead = Regex("^([A-Za-z][A-Za-z0-9\\-]{1,11})(?:[_\\s].*)?$")
+    // 0. 识别奇瑞云端返回的内部研发代号格式（如 "E01_普通_2023 车型..." / "T18FL323MY_16T_730DHB_标准型" / "M1E26MY"）
+    val codeHead = Regex("^([A-Za-z][A-Za-z0-9\\-]{1,20})(?:[_\\s].*)?$")
         .find(trimmed)
         ?.groupValues
         ?.getOrNull(1)
@@ -1911,4 +2022,42 @@ fun formatRelativeSyncTime(fetchedAtMs: Long, nowMs: Long = System.currentTimeMi
         diffSec < 86400L -> "${diffSec / 3600L} 小时前"
         else -> "${diffSec / 86400L} 天前"
     }
+}
+
+/**
+ * 结合车机在线状态与遥测上报时间生成诚实简洁的同步标签：
+ * - 车机明确离线且遥测已滞后 >=10 分钟时，直接提示「离线 · 18:25」（跨天提示「离线 · 12-01 17:52」），避免误导为「刚刚更新」；
+ * - 遥测滞后 >=30 分钟但未明确离线时，提示「上报于 HH:mm」；
+ * - 其余情况沿用相对拉取时间。
+ */
+fun formatVehicleSyncStatus(
+    state: VehicleState?,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    if (state == null) return "未同步"
+    val dataEpochMs = parseVehicleTelemetryEpochMs(state.dataTime)
+    if (dataEpochMs != null) {
+        val refMs = parseVehicleTelemetryEpochMs(state.rawRedacted["systemDatetime"]?.toString())
+            ?: nowMs
+        val staleMs = (refMs - dataEpochMs).coerceAtLeast(0L)
+        val isOffline = state.online == false || state.rawRedacted["online"]?.toString()?.trim() == "0"
+        val timeText = formatShortTelemetryTime(state.dataTime, dataEpochMs, refMs)
+        if (isOffline && staleMs >= 10 * 60_000L && timeText != null) {
+            return "离线 · $timeText"
+        }
+        if (staleMs >= 30 * 60_000L && timeText != null) {
+            return "上报于 $timeText"
+        }
+    }
+    return formatRelativeSyncTime(state.fetchedAtMs, nowMs)
+}
+
+private fun formatShortTelemetryTime(rawDataTime: String, dataEpochMs: Long, refEpochMs: Long): String? {
+    val match = Regex("(\\d{4})[-/](\\d{2})[-/](\\d{2})[T\\s](\\d{2}:\\d{2})").find(rawDataTime.trim())
+        ?: return null
+    val mmDd = "${match.groupValues[2]}-${match.groupValues[3]}"
+    val hhMm = match.groupValues[4]
+    val dataDay = java.time.Instant.ofEpochMilli(dataEpochMs).atZone(CHINA_ZONE).toLocalDate()
+    val refDay = java.time.Instant.ofEpochMilli(refEpochMs).atZone(CHINA_ZONE).toLocalDate()
+    return if (dataDay == refDay) hhMm else "$mmDd $hhMm"
 }

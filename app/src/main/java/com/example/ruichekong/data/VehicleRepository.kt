@@ -926,7 +926,7 @@ class VehicleRepository(
             )
             diagnosticLogger.info(
                 "SYNC",
-                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
             )
             if (effectivePermissions.isNotEmpty()) {
                 val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
@@ -1306,6 +1306,10 @@ class VehicleRepository(
                         action is ControlAction.Climate &&
                         vehicle.platform == PlatformKind.LEGACY_TSP_V2 ->
                         "二代平台空调协议参数待适配，暂无法远程开启"
+                    e.message?.contains("请求参数格式不正确") == true &&
+                        (action is ControlAction.EngineStart || action is ControlAction.EngineStop) &&
+                        vehicle.platform == PlatformKind.LEGACY_TSP_V2 ->
+                        "二代平台远程启停协议参数待适配，暂无法执行"
                     e.message?.contains("请求参数格式不正确") == true ->
                         "当前车型暂不支持该项远控"
                     else ->
@@ -2235,6 +2239,9 @@ internal fun formatControlFailureMessage(actionLabel: String, rawMessage: String
     val prefix = actionLabel.takeIf { it.isNotBlank() } ?: "指令"
     if (trimmed.contains("/vehicleCommand/airState") && trimmed.contains("请求参数格式不正确")) {
         return "二代平台空调协议参数待适配，暂无法远程开启"
+    }
+    if (trimmed.contains("/vehicleCommand/engineState") && trimmed.contains("请求参数格式不正确")) {
+        return "二代平台远程启停协议参数待适配，暂无法执行"
     }
     if (trimmed.contains("请求参数格式不正确")) return "当前车型暂不支持该项远控"
     if (trimmed.contains("dtsp:/") || trimmed.contains("/cheryApp") || trimmed.contains("/asc/")) {

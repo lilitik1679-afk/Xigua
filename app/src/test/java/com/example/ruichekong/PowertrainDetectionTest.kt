@@ -27,6 +27,7 @@ import com.example.ruichekong.data.extractBestModelNameFromDetailPayload
 import com.example.ruichekong.data.extractVehicleModelName
 import com.example.ruichekong.data.formatControlFailureMessage
 import com.example.ruichekong.data.formatRelativeSyncTime
+import com.example.ruichekong.data.formatVehicleSyncStatus
 import com.example.ruichekong.data.inferPowertrainHintFromVehicle
 import com.example.ruichekong.data.isRemoteControlSupported
 import com.example.ruichekong.data.matchCarModelPreset
@@ -1183,6 +1184,13 @@ class PowertrainDetectionTest {
                 "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确",
             ),
         )
+        assertEquals(
+            "二代平台远程启停协议参数待适配，暂无法执行",
+            formatControlFailureMessage(
+                "远程熄火",
+                "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/engineState 令牌失效 (401): 请求参数格式不正确",
+            ),
+        )
     }
 
     @Test
@@ -1516,5 +1524,121 @@ class PowertrainDetectionTest {
             ),
         )
         assertEquals(255.0, dcFast.dcStationPowerKw!!, 0.001)
+    }
+
+    @Test
+    fun cleansStaleOfflineEngineRunningAndMatchesFullLegacyIceModelCatalog() {
+        val tiggo8Pro23 = VehicleInfo(
+            vin = "LVTD1234567890914",
+            vinKey = "vk_t18fl3_0914",
+            vinMasked = "LVTD*********0914",
+            vehicleName = "T18FL323MY_16T_730DHB_标准型",
+            platformRaw = "1",
+            platform = PlatformKind.LEGACY_TSP_V2,
+            vehicleTypeId = "5668509",
+            supportControl = true,
+        )
+        assertEquals("瑞虎 8 PRO", extractVehicleModelName(tiggo8Pro23.vehicleName))
+        assertEquals(CarModelPreset.Tiggo8Pro, resolveCarModelPreset(tiggo8Pro23))
+        assertEquals(PowertrainType.ICE, inferPowertrainHintFromVehicle(tiggo8Pro23))
+
+        // 实车日志 LVTD*********0914：18:25 行驶中进地库断网，20:50 仍滞留 online=0 / engineState=1 / speedCar=13.8
+        val staleGarageFrame = VehicleState(
+            vinKey = tiggo8Pro23.vinKey,
+            vinMasked = tiggo8Pro23.vinMasked,
+            platform = PlatformKind.LEGACY_TSP_V2,
+            dataTime = "2026-12-03 18:25:10",
+            fetchedAtMs = 1_796_302_223_000L,
+            online = false,
+            fuelPercent = 61,
+            fuelRangeKm = 301.0,
+            totalRangeKm = 301.0,
+            odometerKm = 13610.0,
+            speedKmh = 13.8,
+            avgFuelL100km = 9.3,
+            doorLocked = true,
+            engineRunning = true,
+            acOn = false,
+            rawRedacted = mapOf(
+                "online" to "0",
+                "engineState" to "1",
+                "speedCar" to "13.8",
+                "doorLock" to "0",
+                "time" to "2026-12-03 18:25:10",
+                "systemDatetime" to "2026-12-03 20:50:23",
+            ),
+        )
+        val cleaned = sanitizeVehicleState(staleGarageFrame)
+        assertEquals(false, cleaned.engineRunning)
+        assertEquals("离线 · 18:25", formatVehicleSyncStatus(cleaned))
+        val caps = resolveVehicleControlCapabilities(cleaned, emptyList(), PowertrainType.ICE, isDemoMode = false)
+        assertTrue(caps.engineStart)
+        assertFalse(caps.chargeControl)
+        assertFalse(caps.sentinel)
+        assertFalse(caps.frontDefrost)
+
+        // 跨天离线帧直接展示月日+时间
+        val crossDayOffline = staleGarageFrame.copy(
+            dataTime = "2026-12-01 17:52:37",
+            rawRedacted = mapOf("online" to "0", "systemDatetime" to "2026-12-03 15:53:05"),
+        )
+        assertEquals("离线 · 12-01 17:52", formatVehicleSyncStatus(crossDayOffline))
+
+        // 实时在线发动机运行中绝不误清
+        val liveRunning = sanitizeVehicleState(
+            staleGarageFrame.copy(
+                online = true,
+                dataTime = "2026-12-03 20:50:18",
+                rawRedacted = mapOf("online" to "1", "systemDatetime" to "2026-12-03 20:50:23"),
+            ),
+        )
+        assertEquals(true, liveRunning.engineRunning)
+
+        // 奇瑞老燃油车及全系 <CODE><YY>MY 直连命名与经典老车代号全覆盖核验
+        data class ModelCase(
+            val raw: String,
+            val expectedName: String,
+            val expectedPreset: CarModelPreset,
+            val expectedHint: PowertrainType,
+        )
+        val cases = listOf(
+            ModelCase("M1E23MY_16T_730DHB_雅", "艾瑞泽 8", CarModelPreset.Arrizo8, PowertrainType.ICE),
+            ModelCase("M1E26MYICE_豪华型", "艾瑞泽 8", CarModelPreset.Arrizo8, PowertrainType.ICE),
+            ModelCase("M1E24MYPHEV_100KM", "风云 A8", CarModelPreset.Arrizo8, PowertrainType.PHEV),
+            ModelCase("M1D22MY_15T_CVT_小泽", "艾瑞泽 5 PLUS", CarModelPreset.Arrizo5, PowertrainType.ICE),
+            ModelCase("M1A20MY_15L_MT", "艾瑞泽 5", CarModelPreset.Arrizo5, PowertrainType.ICE),
+            ModelCase("M16_2018_手动致领版", "艾瑞泽 7", CarModelPreset.Arrizo7, PowertrainType.ICE),
+            ModelCase("T1821MY_16T_7DCT_鲲鹏版", "瑞虎 8", CarModelPreset.Tiggo8Zhuoyue, PowertrainType.ICE),
+            ModelCase("T18FL4_2025_标准型", "瑞虎 8 PLUS", CarModelPreset.Tiggo8Plus, PowertrainType.ICE),
+            ModelCase("T18D_2025_20T_8AT", "瑞虎 8L", CarModelPreset.Tiggo8Plus, PowertrainType.ICE),
+            ModelCase("T1E23MY_15T_CVT_超能版", "瑞虎 7", CarModelPreset.Tiggo7, PowertrainType.ICE),
+            ModelCase("T1EFL23MY_16T_7DCT", "瑞虎 7 PLUS", CarModelPreset.Tiggo7Plus, PowertrainType.ICE),
+            ModelCase("T1922MY_15L_CVT_英雄版", "瑞虎 5x", CarModelPreset.Tiggo5x, PowertrainType.ICE),
+            ModelCase("T1721MY_15L_MT", "瑞虎 5x", CarModelPreset.Tiggo5x, PowertrainType.ICE),
+            ModelCase("T1520MY_15T_自动", "瑞虎 7", CarModelPreset.Tiggo7, PowertrainType.ICE),
+            ModelCase("T1C23MY_16T_潮跑", "欧萌达", CarModelPreset.Tiggo7Plus, PowertrainType.ICE),
+            ModelCase("T11_2019_百万全球版", "瑞虎 3", CarModelPreset.Tiggo5Yundong, PowertrainType.ICE),
+            ModelCase("T13_2021_钻石版", "瑞虎 3x", CarModelPreset.Tiggo5xZhuoyue, PowertrainType.ICE),
+            ModelCase("S15_2020_都市版", "瑞虎 3x", CarModelPreset.Tiggo5xZhuoyue, PowertrainType.ICE),
+            ModelCase("T21_2018_家享版", "瑞虎 5", CarModelPreset.Tiggo5Yundong, PowertrainType.ICE),
+            ModelCase("T2624MY_20T_8AT", "瑞虎 9", CarModelPreset.Tiggo9, PowertrainType.ICE),
+            ModelCase("T2824MY_豪华型", "风云 T9", CarModelPreset.FulwinT9, PowertrainType.PHEV),
+            ModelCase("E0125MY_伯牙奢享版", "风云 A9L", CarModelPreset.FulwinA9L, PowertrainType.PHEV),
+            ModelCase("S5123MY_301KM", "QQ 小蚂蚁", CarModelPreset.QqXiaoMaYi, PowertrainType.BEV),
+        )
+        for (c in cases) {
+            assertEquals("extract failed for ${c.raw}", c.expectedName, extractVehicleModelName(c.raw))
+            assertEquals("preset failed for ${c.raw}", c.expectedPreset, matchCarModelPreset(c.raw))
+            val v = VehicleInfo(
+                vin = "LVTD1234567890001",
+                vinKey = "vk_case_${c.raw}",
+                vinMasked = "LVTD*********0001",
+                vehicleName = c.raw,
+                platformRaw = "1",
+                platform = PlatformKind.LEGACY_TSP_V2,
+                supportControl = true,
+            )
+            assertEquals("powertrain hint failed for ${c.raw}", c.expectedHint, inferPowertrainHintFromVehicle(v))
+        }
     }
 }
