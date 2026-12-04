@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.example.ruichekong.ui.theme.RuiRadius
 import com.example.ruichekong.ui.theme.RuiSize
 import com.example.ruichekong.ui.theme.RuiSpacing
@@ -35,7 +36,8 @@ fun RuiOverlayHost(
     modifier: Modifier = Modifier,
 ) {
     if (state.entries.isEmpty()) return
-    Box(modifier = modifier.fillMaxSize()) {
+    // 高于所有二级全屏页（RuiSubPageHost zIndex=5f），确保二级页弹窗始终位于最顶层
+    Box(modifier = modifier.fillMaxSize().zIndex(20f)) {
         state.entries.forEach { entry ->
             entry.content()
         }

@@ -9,9 +9,14 @@ import com.example.ruichekong.data.TripTrackPoint
 import com.example.ruichekong.ui.components.RuiMiniMapThemeVariant
 import com.example.ruichekong.ui.components.RuiTripMapMath
 import com.example.ruichekong.data.buildSanitizedTripSchemaReport
+import com.example.ruichekong.data.buildTripWeekCalendar
 import com.example.ruichekong.data.demoTripFootprintState
+import com.example.ruichekong.data.estimateTripCo2SavedKg
+import com.example.ruichekong.data.estimateTripCostYuan
 import com.example.ruichekong.data.extractEnergySegmentBreakdown
 import com.example.ruichekong.data.formatChinaDateLabel
+import com.example.ruichekong.data.formatChinaMonthTitle
+import com.example.ruichekong.data.formatCompactChineseAddressText
 import com.example.ruichekong.data.hasNextTripPage
 import com.example.ruichekong.data.mergeTripRecord
 import com.example.ruichekong.data.parseDriveRecordSwitchState
@@ -275,5 +280,75 @@ class TripFootprintTest {
         val keyStandard = RuiTripMapMath.buildViewportCacheKey(cityVp, HomeMapStyle.ShowroomSlate, RuiMiniMapThemeVariant.Dark)
         val keySat = RuiTripMapMath.buildViewportCacheKey(cityVp, HomeMapStyle.Satellite, RuiMiniMapThemeVariant.Dark)
         assertTrue(keyStandard != keySat)
+    }
+
+    @Test
+    fun groupedDatePayloadCalendarStripGeocoderAndCostEstimateWork() {
+        val groupedPayload = mapOf(
+            "data" to mapOf(
+                "dayList" to listOf(
+                    mapOf(
+                        "date" to "2026-12-03",
+                        "recordList" to listOf(
+                            mapOf(
+                                "recordId" to "g-1",
+                                "drivMileage" to 15.0,
+                                "duration" to 24,
+                                "startLat" to 31.3264,
+                                "startLon" to 118.3596,
+                                "endLat" to 31.3660,
+                                "endLon" to 118.3994,
+                                "startDistrict" to "弋江区",
+                                "startRoad" to "滨江大道",
+                                "endDistrict" to "镜湖区",
+                                "endRoad" to "中山南路",
+                                "energyConsume" to 2.2,
+                                "totalFuel" to 0.3,
+                                "rapidAccelCount" to 1,
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        val parsed = parseTripRecords(groupedPayload, defaultCanDelete = true)
+        assertEquals(1, parsed.size)
+        val item = parsed.first()
+        assertEquals("2026-12-03", item.dateKey)
+        assertEquals("弋江区 · 滨江大道", item.startLabel)
+        assertEquals("镜湖区 · 中山南路", item.endLabel)
+        assertEquals(2, item.effectiveMapPoints.size)
+        assertEquals(1, item.rapidAccelCount)
+
+        val cost = estimateTripCostYuan(item, PowertrainType.PHEV)
+        assertNotNull(cost)
+        assertEquals(2.2 * 0.8 + 0.3 * 7.8, cost!!, 0.05)
+        val co2 = estimateTripCo2SavedKg(item, PowertrainType.PHEV)
+        assertNotNull(co2)
+        assertTrue(co2!! > 0.5)
+
+        // 周日历条：2026-12-04 为周五，周六周日应标为 isFuture=true
+        val week = buildTripWeekCalendar(
+            anchorDateKey = "2026-12-04",
+            todayKey = "2026-12-04",
+            activeTripDates = setOf("2026-12-03", "2026-12-04"),
+        )
+        assertEquals(7, week.size)
+        assertEquals("2026年12月", formatChinaMonthTitle("2026-12-04"))
+        assertTrue(week.first { it.dateKey == "2026-12-04" }.isToday)
+        assertTrue(week.first { it.dateKey == "2026-12-03" }.hasTrips)
+        assertTrue(week.last().isFuture)
+
+        assertEquals(
+            "镜湖区 · 中山南路",
+            formatCompactChineseAddressText(
+                district = "镜湖区",
+                road = "中山南路",
+                feature = "",
+                fullLine = "中国安徽省芜湖市镜湖区中山南路88号",
+                city = "芜湖市",
+                province = "安徽省",
+            ),
+        )
     }
 }

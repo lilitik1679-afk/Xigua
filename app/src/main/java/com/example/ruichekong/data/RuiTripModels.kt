@@ -54,10 +54,35 @@ data class TripRecordItem(
     val energyUsedKwh: Double? = null,
     val fuelUsedL: Double? = null,
     val score: Int? = null,
+    val rapidAccelCount: Int? = null,
+    val rapidDecelCount: Int? = null,
+    val sharpTurnCount: Int? = null,
     val startLabel: String = "",
     val endLabel: String = "",
+    val startPoint: TripTrackPoint? = null,
+    val endPoint: TripTrackPoint? = null,
     val trackPoints: List<TripTrackPoint> = emptyList(),
     val canDelete: Boolean = false,
+) {
+    /** 供详情地图使用的路线点集：优先完整轨迹，其次起终点坐标。 */
+    val effectiveMapPoints: List<TripTrackPoint>
+        get() = when {
+            trackPoints.size >= 2 -> trackPoints
+            startPoint != null && endPoint != null -> listOf(startPoint, endPoint)
+            startPoint != null -> listOf(startPoint)
+            endPoint != null -> listOf(endPoint)
+            else -> emptyList()
+        }
+}
+
+@Immutable
+data class TripCalendarDay(
+    val dateKey: String,
+    val dayOfMonth: Int,
+    val weekdayLabel: String,
+    val isToday: Boolean,
+    val isFuture: Boolean,
+    val hasTrips: Boolean,
 )
 
 @Immutable
@@ -120,6 +145,7 @@ data class TripFootprintState(
     val recordSwitchOn: Boolean? = null,
     val recordSwitchSupported: Boolean = true,
     val selectedDay: String = currentChinaDateKey(),
+    val activeTripDates: Set<String> = emptySet(),
     val lastTrip: TripRecordItem? = null,
     val lastTripTrack: List<TripTrackPoint> = emptyList(),
     val records: List<TripRecordItem> = emptyList(),
@@ -156,6 +182,66 @@ fun formatChinaDateLabel(dateKey: String, todayKey: String = currentChinaDateKey
     val yesterdayKey = shiftChinaDateKey(todayKey, -1L, maxDateKey = todayKey)
     if (dateKey == yesterdayKey) return "$dateKey · 昨天"
     return dateKey
+}
+
+fun formatChinaMonthTitle(dateKey: String): String {
+    val d = runCatching { LocalDate.parse(dateKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+    return "${d.year}年${d.monthValue}月"
+}
+
+/**
+ * 构建包含 [anchorDateKey] 所在自然周（周一至周日）的 7 天日历条数据：
+ * - 标记今天、未来不可选日期、以及有行程记录的活跃日期小圆点。
+ */
+fun buildTripWeekCalendar(
+    anchorDateKey: String,
+    todayKey: String = currentChinaDateKey(),
+    activeTripDates: Set<String> = emptySet(),
+): List<TripCalendarDay> {
+    val anchor = runCatching { LocalDate.parse(anchorDateKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+    val today = runCatching { LocalDate.parse(todayKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+    val monday = anchor.minusDays((anchor.dayOfWeek.value - 1).toLong())
+    val weekLabels = listOf("一", "二", "三", "四", "五", "六", "日")
+    return List(7) { idx ->
+        val day = monday.plusDays(idx.toLong())
+        val key = day.format(TRIP_DATE_FMT)
+        TripCalendarDay(
+            dateKey = key,
+            dayOfMonth = day.dayOfMonth,
+            weekdayLabel = weekLabels[idx],
+            isToday = key == todayKey,
+            isFuture = day.isAfter(today),
+            hasTrips = key in activeTripDates,
+        )
+    }
+}
+
+/** 根据已耗电/油估算本程参考花费（电 0.8 元/度，油 7.8 元/L；无耗能数据时返回 null）。 */
+fun estimateTripCostYuan(trip: TripRecordItem, powertrain: PowertrainType): Double? {
+    val elecKwh = if (powertrain != PowertrainType.ICE) {
+        trip.energyUsedKwh ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null) {
+            trip.distanceKm * trip.avgElecKwh100km / 100.0
+        } else null
+    } else null
+    val fuelL = if (powertrain != PowertrainType.BEV) {
+        trip.fuelUsedL ?: if (trip.distanceKm != null && trip.avgFuelL100km != null) {
+            trip.distanceKm * trip.avgFuelL100km / 100.0
+        } else null
+    } else null
+    if (elecKwh == null && fuelL == null) return null
+    val cost = (elecKwh ?: 0.0) * 0.8 + (fuelL ?: 0.0) * 7.8
+    return cost.takeIf { it > 0.01 && it < 5000.0 }
+}
+
+/** 按同程燃油基准粗略估算纯电行驶带来的碳减排（kg）。 */
+fun estimateTripCo2SavedKg(trip: TripRecordItem, powertrain: PowertrainType): Double? {
+    if (powertrain == PowertrainType.ICE) return null
+    val elecKwh = trip.energyUsedKwh ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null) {
+        trip.distanceKm * trip.avgElecKwh100km / 100.0
+    } else null
+    if (elecKwh == null || elecKwh <= 0.1) return null
+    // 约 1 kWh 电驱替代 ~0.35 L 汽油（净减排约 0.55 kg CO2）
+    return (elecKwh * 0.55).takeIf { it in 0.1..500.0 }
 }
 
 /**
@@ -205,24 +291,59 @@ fun parseTripRecords(
         payload = payload,
         listKeys = listOf(
             "records", "list", "rows", "items", "tripList", "driveRecordList",
-            "travelList", "driveList", "dataList", "content", "tripRecords",
+            "travelList", "driveList", "dataList", "content", "tripRecords", "dayList",
         ),
     )
-    val nodes: List<Map<*, *>> = if (rawList != null) {
-        rawList.mapNotNull { it as? Map<*, *> }
+    val nodesWithDate: List<Pair<Map<*, *>, String>> = if (rawList != null) {
+        flattenGroupedTripNodes(rawList, fallbackDateKey)
     } else {
         val single = unwrapSingleRecordMap(payload)
-        if (single != null && looksLikeTripRecord(single)) listOf(single) else emptyList()
+        if (single != null && looksLikeTripRecord(single)) listOf(single to fallbackDateKey) else emptyList()
     }
 
-    return nodes.mapIndexedNotNull { idx, map ->
+    return nodesWithDate.mapIndexedNotNull { idx, (map, groupDate) ->
         parseSingleTripRecord(
             map = map,
             index = idx,
             defaultCanDelete = defaultCanDelete,
-            fallbackDateKey = fallbackDateKey,
+            fallbackDateKey = groupDate.ifBlank { fallbackDateKey },
         )
     }
+}
+
+/** 兼容按日期分组嵌套列表：如 `[{date:"2026-12-03", recordList:[...]}]` 自动展平并透传日期。 */
+private fun flattenGroupedTripNodes(
+    rawList: List<*>,
+    fallbackDateKey: String,
+): List<Pair<Map<*, *>, String>> {
+    val childListKeys = listOf(
+        "recordList", "driveRecordList", "tripList", "travelList", "list", "records", "items", "trips",
+    )
+    val out = ArrayList<Pair<Map<*, *>, String>>()
+    for (entry in rawList) {
+        val map = entry as? Map<*, *> ?: continue
+        val groupDate = readString(map, "date", "day", "tripDate", "driveDate", "statDate")
+            ?.takeIf { it.length >= 8 }
+            ?.let { raw ->
+                val clean = raw.replace('/', '-').replace('.', '-')
+                when {
+                    clean.length >= 10 && clean[4] == '-' -> clean.substring(0, 10)
+                    clean.length == 8 && clean.all(Char::isDigit) ->
+                        "${clean.substring(0, 4)}-${clean.substring(4, 6)}-${clean.substring(6, 8)}"
+                    else -> fallbackDateKey
+                }
+            }
+            ?: fallbackDateKey
+        val nested = childListKeys.firstNotNullOfOrNull { k -> map[k] as? List<*> }
+        if (nested != null) {
+            nested.forEach { child ->
+                (child as? Map<*, *>)?.let { out += it to groupDate }
+            }
+        } else {
+            out += map to groupDate
+        }
+    }
+    return out
 }
 
 fun parseSingleTripRecord(
@@ -318,17 +439,47 @@ private fun parseSingleTripRecord(
         "costFuel", "drivingFuel",
     )
     val score = readIntInRange(map, 1..100, "score", "driveScore", "drivingScore", "ecoScore", "totalScore")
+    val rapidAccel = readIntInRange(map, 0..999, "rapidAccelCount", "harshAccelCount", "rapidAcceleration", "accelCount")
+    val rapidDecel = readIntInRange(map, 0..999, "rapidDecelCount", "harshBrakeCount", "rapidDeceleration", "decelCount", "brakeCount")
+    val sharpTurn = readIntInRange(map, 0..999, "sharpTurnCount", "harshTurnCount", "turnCount")
 
-    val startLabel = readString(
-        map,
-        "startAddress", "startAddr", "startLocation", "beginAddress", "originAddress", "startPlace", "startName",
-    ).orEmpty().let(::sanitizeTripAddressDisplay)
-    val endLabel = readString(
-        map,
-        "endAddress", "endAddr", "endLocation", "finishAddress", "destAddress", "endPlace", "endName",
-    ).orEmpty().let(::sanitizeTripAddressDisplay)
+    val startLabel = readPlaceLabel(
+        map = map,
+        nestedKey = "startPoint",
+        directKeys = arrayOf(
+            "startAddress", "startAddr", "startLocation", "startLocationName", "startPoi", "startPoiName",
+            "beginAddress", "beginAddr", "originAddress", "fromAddress", "departAddress", "startPlace", "startName",
+        ),
+        districtKeys = arrayOf("startDistrict", "startArea", "startCounty", "beginDistrict"),
+        roadKeys = arrayOf("startRoad", "startStreet", "beginRoad"),
+        cityKeys = arrayOf("startCity", "beginCity"),
+    )
+    val endLabel = readPlaceLabel(
+        map = map,
+        nestedKey = "endPoint",
+        directKeys = arrayOf(
+            "endAddress", "endAddr", "endLocation", "endLocationName", "endPoi", "endPoiName",
+            "finishAddress", "finishAddr", "destAddress", "toAddress", "arrivalAddress", "endPlace", "endName",
+        ),
+        districtKeys = arrayOf("endDistrict", "endArea", "endCounty", "finishDistrict"),
+        roadKeys = arrayOf("endRoad", "endStreet", "finishRoad"),
+        cityKeys = arrayOf("endCity", "finishCity"),
+    )
 
     val trackPoints = parseTripTrackPoints(map)
+    val startPoint = readEndpointCoord(
+        map = map,
+        nestedKeys = arrayOf("startPoint", "beginPoint", "startLocation", "origin"),
+        latKeys = arrayOf("startLat", "startLatitude", "beginLat", "beginLatitude", "startGcj02Lat", "originLat"),
+        lonKeys = arrayOf("startLon", "startLng", "startLongitude", "beginLon", "beginLng", "startGcj02Lon", "originLon"),
+    ) ?: trackPoints.firstOrNull()
+    val endPoint = readEndpointCoord(
+        map = map,
+        nestedKeys = arrayOf("endPoint", "finishPoint", "endLocation", "destination"),
+        latKeys = arrayOf("endLat", "endLatitude", "finishLat", "finishLatitude", "endGcj02Lat", "destLat"),
+        lonKeys = arrayOf("endLon", "endLng", "endLongitude", "finishLon", "finishLng", "endGcj02Lon", "destLon"),
+    ) ?: trackPoints.lastOrNull()
+
     val hasAnyContent = distanceKm != null ||
         durationMin != null ||
         avgSpeed != null ||
@@ -341,6 +492,8 @@ private fun parseSingleTripRecord(
         startText.isNotEmpty() ||
         startLabel.isNotEmpty() ||
         endLabel.isNotEmpty() ||
+        startPoint != null ||
+        endPoint != null ||
         trackPoints.isNotEmpty()
     if (!hasAnyContent) {
         return null
@@ -364,8 +517,13 @@ private fun parseSingleTripRecord(
         energyUsedKwh = energyUsedKwh,
         fuelUsedL = fuelUsedL,
         score = score,
+        rapidAccelCount = rapidAccel,
+        rapidDecelCount = rapidDecel,
+        sharpTurnCount = sharpTurn,
         startLabel = startLabel,
         endLabel = endLabel,
+        startPoint = startPoint,
+        endPoint = endPoint,
         trackPoints = trackPoints,
         canDelete = defaultCanDelete && rawId.isNotEmpty(),
     )
@@ -621,8 +779,13 @@ fun mergeTripRecord(
         energyUsedKwh = primary.energyUsedKwh ?: detail.energyUsedKwh,
         fuelUsedL = primary.fuelUsedL ?: detail.fuelUsedL,
         score = primary.score ?: detail.score,
+        rapidAccelCount = primary.rapidAccelCount ?: detail.rapidAccelCount,
+        rapidDecelCount = primary.rapidDecelCount ?: detail.rapidDecelCount,
+        sharpTurnCount = primary.sharpTurnCount ?: detail.sharpTurnCount,
         startLabel = primary.startLabel.ifEmpty { detail.startLabel },
         endLabel = primary.endLabel.ifEmpty { detail.endLabel },
+        startPoint = primary.startPoint ?: detail.startPoint ?: mergedTrack.firstOrNull(),
+        endPoint = primary.endPoint ?: detail.endPoint ?: mergedTrack.lastOrNull(),
         trackPoints = mergedTrack,
         canDelete = primary.canDelete || detail.canDelete,
     )
@@ -785,8 +948,13 @@ fun demoTripFootprintState(
             energyUsedKwh = if (showElec) 2.6 else null,
             fuelUsedL = if (showFuel) (if (powertrain == PowertrainType.PHEV) 0.2 else 1.25) else null,
             score = 94,
-            startLabel = "滨江公园附近",
-            endLabel = "科创园东区",
+            rapidAccelCount = 0,
+            rapidDecelCount = 1,
+            sharpTurnCount = 0,
+            startLabel = "弋江区 · 滨江公园附近",
+            endLabel = "镜湖区 · 科创园东区",
+            startPoint = sampleTrack.first(),
+            endPoint = sampleTrack.last(),
             trackPoints = sampleTrack,
             canDelete = true,
         ),
@@ -805,8 +973,13 @@ fun demoTripFootprintState(
             energyUsedKwh = if (showElec) 3.3 else null,
             fuelUsedL = if (showFuel) (if (powertrain == PowertrainType.PHEV) 0.4 else 1.56) else null,
             score = 91,
-            startLabel = "科创园东区",
-            endLabel = "滨江公园附近",
+            rapidAccelCount = 1,
+            rapidDecelCount = 0,
+            sharpTurnCount = 0,
+            startLabel = "镜湖区 · 科创园东区",
+            endLabel = "弋江区 · 滨江公园附近",
+            startPoint = returnTrack.first(),
+            endPoint = returnTrack.last(),
             trackPoints = returnTrack,
             canDelete = true,
         ),
@@ -825,8 +998,13 @@ fun demoTripFootprintState(
             energyUsedKwh = if (showElec) 6.2 else null,
             fuelUsedL = if (showFuel) (if (powertrain == PowertrainType.PHEV) 2.5 else 4.1) else null,
             score = 89,
-            startLabel = "市区主干道",
-            endLabel = "环湖风景区",
+            rapidAccelCount = 2,
+            rapidDecelCount = 1,
+            sharpTurnCount = 1,
+            startLabel = "鸠江区 · 市区主干道",
+            endLabel = "芜湖东 · 环湖风景区",
+            startPoint = lakeTrack.first(),
+            endPoint = lakeTrack.last(),
             trackPoints = lakeTrack,
             canDelete = true,
         ),
@@ -857,6 +1035,7 @@ fun demoTripFootprintState(
         ),
     )
 
+    val activeDates = allTrips.map { it.dateKey }.filter { it.isNotBlank() }.toSet()
     val daily = allTrips.filter { it.dateKey == selectedDay }
     return TripFootprintState(
         platform = PlatformKind.NTSP_V3,
@@ -866,6 +1045,7 @@ fun demoTripFootprintState(
         recordSwitchOn = true,
         recordSwitchSupported = true,
         selectedDay = selectedDay,
+        activeTripDates = activeDates,
         lastTrip = allTrips.first(),
         lastTripTrack = sampleTrack,
         records = allTrips,
@@ -1093,5 +1273,58 @@ private fun cleanDisplayTimeText(raw: String, clockOnly: Boolean = false): Strin
 private fun sanitizeTripAddressDisplay(raw: String): String {
     val clean = raw.replace('\n', ' ').replace('\r', ' ').trim()
     if (clean.isEmpty()) return ""
+    // 剔除纯坐标串或无效占位，保留人类可读中文/路名
+    if (clean.matches(Regex("""^-?\d+(\.\d+)?\s*,\s*-?\d+(\.\d+)?$"""))) return ""
     return clean.take(40)
+}
+
+private fun readPlaceLabel(
+    map: Map<*, *>,
+    nestedKey: String,
+    directKeys: Array<String>,
+    districtKeys: Array<String>,
+    roadKeys: Array<String>,
+    cityKeys: Array<String>,
+): String {
+    val direct = readString(map, *directKeys)?.let(::sanitizeTripAddressDisplay).orEmpty()
+    if (direct.isNotEmpty()) return direct
+    val nested = map[nestedKey] as? Map<*, *>
+    if (nested != null) {
+        val nestedDirect = readString(nested, "address", "addr", "name", "poiName", "place", "location")
+            ?.let(::sanitizeTripAddressDisplay).orEmpty()
+        if (nestedDirect.isNotEmpty()) return nestedDirect
+    }
+    val district = readString(map, *districtKeys).orEmpty()
+    val road = readString(map, *roadKeys).orEmpty()
+    val city = readString(map, *cityKeys).orEmpty()
+    val composed = formatCompactChineseAddressText(
+        district = district,
+        road = road,
+        feature = "",
+        fullLine = listOf(city, district, road).filter { it.isNotBlank() }.joinToString(""),
+        city = city,
+    )
+    return sanitizeTripAddressDisplay(composed)
+}
+
+private fun readEndpointCoord(
+    map: Map<*, *>,
+    nestedKeys: Array<String>,
+    latKeys: Array<String>,
+    lonKeys: Array<String>,
+): TripTrackPoint? {
+    val directLat = readRawCoordinate(map, *latKeys)
+    val directLon = readRawCoordinate(map, *lonKeys)
+    if (directLat != null && directLon != null) {
+        toNormalizedPoint(directLat, directLon, firstIsLonHint = false)?.let { return it }
+    }
+    for (nk in nestedKeys) {
+        val sub = map[nk] as? Map<*, *> ?: continue
+        val lat = readRawCoordinate(sub, "lat", "latitude", "gcj02Lat", "wgs84Lat", "y")
+        val lon = readRawCoordinate(sub, "lon", "lng", "longitude", "gcj02Lon", "wgs84Lon", "x")
+        if (lat != null && lon != null) {
+            toNormalizedPoint(lat, lon, firstIsLonHint = false)?.let { return it }
+        }
+    }
+    return null
 }

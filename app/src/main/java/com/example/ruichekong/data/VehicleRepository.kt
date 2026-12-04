@@ -3159,6 +3159,7 @@ class VehicleRepository(
 
                         val dailyTrips = dailyRes.getOrNull()?.let {
                             parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = day)
+                                .map(::applyCachedTripPlaceNames)
                         }
                         val nextErrors = buildMap<String, String> {
                             dailyRes.exceptionOrNull()?.let { put("daily", formatTripErrorCopy(it)) }
@@ -3176,15 +3177,18 @@ class VehicleRepository(
                         )
                         val switchSupported = sdkCaps?.supports(ControlAction.TripSwitch(true)) ?: vehicle.supportControl
                         _tripFootprint.update { cur ->
+                            val nextDaily = dailyTrips ?: cur.dailyRecords
+                            val nextActive = if (nextDaily.isNotEmpty()) cur.activeTripDates + day else cur.activeTripDates
                             cur.copy(
                                 platform = platform,
                                 isSupported = true,
                                 isDemo = false,
                                 isLoading = false,
                                 recordSwitchSupported = switchSupported,
-                                dailyRecords = dailyTrips ?: cur.dailyRecords,
-                                lastTrip = dailyTrips?.firstOrNull() ?: cur.lastTrip,
-                                lastTripTrack = dailyTrips?.firstOrNull()?.trackPoints ?: cur.lastTripTrack,
+                                activeTripDates = nextActive,
+                                dailyRecords = nextDaily,
+                                lastTrip = nextDaily.firstOrNull() ?: cur.lastTrip,
+                                lastTripTrack = nextDaily.firstOrNull()?.trackPoints ?: cur.lastTripTrack,
                                 lastLoadedAtMs = System.currentTimeMillis(),
                                 globalError = if (dailyRes.isFailure && cur.dailyRecords.isEmpty()) {
                                     formatTripErrorCopy(dailyRes.exceptionOrNull())
@@ -3195,6 +3199,7 @@ class VehicleRepository(
                                 sanitizedSchemaReport = report,
                             )
                         }
+                        enrichMissingTripAddressesAsync(accountRev = accountRev, vinKey = vinKey)
                         return@withLock
                     }
 
@@ -3232,15 +3237,93 @@ class VehicleRepository(
                     val lastItem = bundle.last.getOrNull()?.let { parseSingleTripRecord(it, defaultCanDelete = true) }
                     val detailItem = bundle.detail.getOrNull()?.let { parseSingleTripRecord(it, defaultCanDelete = true) }
                     val detailTrack = bundle.detail.getOrNull()?.let(::parseTripTrackPoints).orEmpty()
-                    val parsedRecords = bundle.records.getOrNull()?.let { parseTripRecords(it, defaultCanDelete = true) }
-                    val parsedDaily = bundle.daily.getOrNull()?.let {
+                    val rawParsedRecords = bundle.records.getOrNull()?.let { parseTripRecords(it, defaultCanDelete = true) }
+                    val rawParsedDaily = bundle.daily.getOrNull()?.let {
                         parseTripRecords(it, defaultCanDelete = true, fallbackDateKey = day)
                     }
                     val parsedAnalysis = bundle.analysis.getOrNull()?.let(::parseTripAnalysisItems)
 
+                    // 若分页记录接口与今日按日接口均为空，自动向前补查近 2 天，避免今日未开车导致列表大片空白
+                    val backfillDailyTrips: List<TripRecordItem> = if (rawParsedRecords.isNullOrEmpty() && rawParsedDaily.isNullOrEmpty()) {
+                        coroutineScope {
+                            val d1 = shiftChinaDateKey(day, -1L, maxDateKey = currentChinaDateKey())
+                            val d2 = shiftChinaDateKey(day, -2L, maxDateKey = currentChinaDateKey())
+                            val j1 = async {
+                                runCatching {
+                                    parseTripRecords(
+                                        cherySdk.getDailyDriveRecords(vin, d1).first,
+                                        defaultCanDelete = true,
+                                        fallbackDateKey = d1,
+                                    )
+                                }.getOrDefault(emptyList())
+                            }
+                            val j2 = async {
+                                runCatching {
+                                    parseTripRecords(
+                                        cherySdk.getDailyDriveRecords(vin, d2).first,
+                                        defaultCanDelete = true,
+                                        fallbackDateKey = d2,
+                                    )
+                                }.getOrDefault(emptyList())
+                            }
+                            j1.await() + j2.await()
+                        }
+                    } else {
+                        emptyList()
+                    }
+
                     val mergedLast = mergeTripRecord(lastItem, detailItem, detailTrack)
-                        ?: parsedRecords?.firstOrNull()
+                        ?: rawParsedRecords?.firstOrNull()
+                        ?: backfillDailyTrips.firstOrNull()
                     val mergedTrack = mergedLast?.trackPoints.orEmpty().ifEmpty { detailTrack }
+
+                    // 合并历史行程：优先云端分页列表，自动吸收最近一次详情轨迹与补查日行程并去重
+                    val combinedRecords: List<TripRecordItem>? = when {
+                        rawParsedRecords != null -> {
+                            val patched = rawParsedRecords.map { rec ->
+                                if (mergedLast != null && (rec.id == mergedLast.id || (rec.rawRecordId.isNotEmpty() && rec.rawRecordId == mergedLast.rawRecordId))) {
+                                    mergeTripRecord(rec, mergedLast, mergedTrack) ?: rec
+                                } else {
+                                    rec
+                                }
+                            }
+                            val extras = buildList {
+                                if (mergedLast != null && patched.none { it.id == mergedLast.id || (mergedLast.rawRecordId.isNotEmpty() && it.rawRecordId == mergedLast.rawRecordId) }) {
+                                    add(mergedLast)
+                                }
+                                addAll(backfillDailyTrips)
+                            }
+                            (extras + patched).distinctBy { it.rawRecordId.ifEmpty { it.id } }
+                        }
+                        mergedLast != null || backfillDailyTrips.isNotEmpty() -> {
+                            (listOfNotNull(mergedLast) + backfillDailyTrips).distinctBy { it.rawRecordId.ifEmpty { it.id } }
+                        }
+                        else -> null
+                    }
+
+                    val activeDates = buildSet {
+                        combinedRecords.orEmpty().forEach { if (it.dateKey.length == 10) add(it.dateKey) }
+                        rawParsedDaily.orEmpty().forEach { if (it.dateKey.length == 10) add(it.dateKey) }
+                        mergedLast?.dateKey?.takeIf { it.length == 10 }?.let { add(it) }
+                    }
+
+                    // 若当前选中日（如今天）无行程且已有历史活跃日期，首次进入自动落在最近有行程的一天，避免回看页空白
+                    val autoFallbackDay = if (rawParsedDaily.isNullOrEmpty() && prev.lastLoadedAtMs == 0L && activeDates.isNotEmpty()) {
+                        activeDates.max()
+                    } else {
+                        day
+                    }
+                    val effectiveDaily: List<TripRecordItem>? = when {
+                        autoFallbackDay != day -> {
+                            val fromCombined = combinedRecords.orEmpty().filter { it.dateKey == autoFallbackDay }
+                            if (fromCombined.isNotEmpty()) fromCombined else rawParsedDaily
+                        }
+                        !rawParsedDaily.isNullOrEmpty() -> rawParsedDaily
+                        else -> {
+                            val fromCombined = combinedRecords.orEmpty().filter { it.dateKey == day }
+                            if (fromCombined.isNotEmpty()) fromCombined else rawParsedDaily
+                        }
+                    }
 
                     val nextSectionErrors = buildMap<String, String> {
                         bundle.state.exceptionOrNull()?.let { put("state", formatTripErrorCopy(it)) }
@@ -3262,7 +3345,7 @@ class VehicleRepository(
                     val report = buildSanitizedTripSchemaReport(
                         vinMasked = vinMasked,
                         platform = platform,
-                        selectedDay = day,
+                        selectedDay = autoFallbackDay,
                         sections = linkedMapOf(
                             "state" to bundle.state,
                             "last" to bundle.last,
@@ -3275,10 +3358,14 @@ class VehicleRepository(
                     )
                     diagnosticLogger.info(
                         "TRIP",
-                        "refresh gen3 switch=$switchState records=${parsedRecords?.size ?: -1} daily=${parsedDaily?.size ?: -1} analysis=${parsedAnalysis?.size ?: -1} trackPts=${mergedTrack.size} errs=${nextSectionErrors.keys.joinToString(",")}",
+                        "refresh gen3 switch=$switchState records=${combinedRecords?.size ?: -1} daily=${effectiveDaily?.size ?: -1} analysis=${parsedAnalysis?.size ?: -1} trackPts=${mergedTrack.size} activeDays=${activeDates.size} errs=${nextSectionErrors.keys.joinToString(",")}",
                     )
                     val switchSupported = sdkCaps?.driveRecordSwitch ?: true
                     _tripFootprint.update { cur ->
+                        val nextRecords = (combinedRecords ?: cur.records).map(::applyCachedTripPlaceNames)
+                        val nextDaily = (effectiveDaily ?: cur.dailyRecords).map(::applyCachedTripPlaceNames)
+                        val nextLast = (mergedLast ?: if (bundle.last.isSuccess && bundle.records.isSuccess) null else cur.lastTrip)
+                            ?.let(::applyCachedTripPlaceNames)
                         cur.copy(
                             platform = platform,
                             isSupported = true,
@@ -3286,20 +3373,22 @@ class VehicleRepository(
                             isLoading = false,
                             recordSwitchOn = switchState ?: cur.recordSwitchOn,
                             recordSwitchSupported = switchSupported,
-                            lastTrip = mergedLast ?: if (bundle.last.isSuccess && bundle.records.isSuccess) null else cur.lastTrip,
+                            selectedDay = autoFallbackDay,
+                            activeTripDates = cur.activeTripDates + activeDates,
+                            lastTrip = nextLast,
                             lastTripTrack = if (mergedTrack.isNotEmpty() || (bundle.detail.isSuccess && bundle.last.isSuccess)) {
                                 mergedTrack
                             } else {
                                 cur.lastTripTrack
                             },
-                            records = parsedRecords ?: cur.records,
-                            recordsPage = if (parsedRecords != null) 1 else cur.recordsPage,
-                            recordsHasNext = if (parsedRecords != null) {
-                                hasNextTripPage(bundle.records.getOrNull(), parsedRecords.size, pageNum = 1, pageSize = 10)
+                            records = nextRecords,
+                            recordsPage = if (rawParsedRecords != null) 1 else cur.recordsPage,
+                            recordsHasNext = if (rawParsedRecords != null) {
+                                hasNextTripPage(bundle.records.getOrNull(), rawParsedRecords.size, pageNum = 1, pageSize = 10)
                             } else {
                                 cur.recordsHasNext
                             },
-                            dailyRecords = parsedDaily ?: cur.dailyRecords,
+                            dailyRecords = nextDaily,
                             analysisItems = parsedAnalysis ?: cur.analysisItems,
                             analysisPage = if (parsedAnalysis != null) 1 else cur.analysisPage,
                             analysisHasNext = if (parsedAnalysis != null) {
@@ -3313,6 +3402,7 @@ class VehicleRepository(
                             sanitizedSchemaReport = report,
                         )
                     }
+                    enrichMissingTripAddressesAsync(accountRev = accountRev, vinKey = vinKey)
                 } catch (e: CancellationException) {
                     _tripFootprint.update { it.copy(isLoading = false) }
                     throw e
@@ -3348,11 +3438,12 @@ class VehicleRepository(
         val accountRev = snap.accountRevision
         val vin = vehicle.vin
         val vinKey = vehicle.vinKey
-        _tripFootprint.update {
-            it.copy(
+        _tripFootprint.update { cur ->
+            cur.copy(
                 selectedDay = cleanDay,
                 isLoadingDaily = true,
-                sectionErrors = it.sectionErrors - "daily",
+                dailyRecords = cur.records.filter { it.dateKey == cleanDay },
+                sectionErrors = cur.sectionErrors - "daily",
             )
         }
         appScope.launch(Dispatchers.IO) {
@@ -3366,16 +3457,21 @@ class VehicleRepository(
                     payload = payload,
                     defaultCanDelete = vehicle.platform == PlatformKind.NTSP_V3,
                     fallbackDateKey = cleanDay,
-                )
+                ).map(::applyCachedTripPlaceNames)
                 diagnosticLogger.info("TRIP", "selectDay day=$cleanDay count=${list.size}")
                 _tripFootprint.update { cur ->
                     if (cur.selectedDay != cleanDay) return@update cur
+                    val fallbackFromRecords = cur.records.filter { it.dateKey == cleanDay }
+                    val merged = if (list.isNotEmpty()) list else fallbackFromRecords
+                    val nextActive = if (merged.isNotEmpty()) cur.activeTripDates + cleanDay else cur.activeTripDates
                     cur.copy(
                         isLoadingDaily = false,
-                        dailyRecords = list,
+                        dailyRecords = merged,
+                        activeTripDates = nextActive,
                         sectionErrors = cur.sectionErrors - "daily",
                     )
                 }
+                enrichMissingTripAddressesAsync(accountRev = accountRev, vinKey = vinKey)
             }.onFailure { err ->
                 diagnosticLogger.warn("TRIP", "selectDay failed day=$cleanDay err=${RuiLogSanitizer.describeThrowable(err)}")
                 _tripFootprint.update { cur ->
@@ -3409,17 +3505,20 @@ class VehicleRepository(
                     if (_uiState.value.accountRevision != accountRev ||
                         _uiState.value.selectedVehicle?.vinKey != vinKey
                     ) return@withLock
-                    val more = parseTripRecords(payload, defaultCanDelete = true)
+                    val more = parseTripRecords(payload, defaultCanDelete = true).map(::applyCachedTripPlaceNames)
                     val hasNext = hasNextTripPage(payload, more.size, pageNum = nextPage, pageSize = 10)
+                    val moreDates = more.map { it.dateKey }.filter { it.length == 10 }.toSet()
                     _tripFootprint.update { cur ->
                         cur.copy(
                             isLoadingMoreRecords = false,
-                            records = (cur.records + more).distinctBy { it.id },
+                            records = (cur.records + more).distinctBy { it.rawRecordId.ifEmpty { it.id } },
+                            activeTripDates = cur.activeTripDates + moreDates,
                             recordsPage = nextPage,
                             recordsHasNext = hasNext,
                             sectionErrors = cur.sectionErrors - "records",
                         )
                     }
+                    enrichMissingTripAddressesAsync(accountRev = accountRev, vinKey = vinKey)
                 } catch (e: CancellationException) {
                     _tripFootprint.update { it.copy(isLoadingMoreRecords = false) }
                     throw e
@@ -3432,6 +3531,61 @@ class VehicleRepository(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    private fun applyCachedTripPlaceNames(item: TripRecordItem): TripRecordItem {
+        val sLabel = item.startLabel.ifBlank { RuiTripGeocoder.peek(item.startPoint).orEmpty() }
+        val eLabel = item.endLabel.ifBlank { RuiTripGeocoder.peek(item.endPoint).orEmpty() }
+        return if (sLabel == item.startLabel && eLabel == item.endLabel) {
+            item
+        } else {
+            item.copy(startLabel = sLabel, endLabel = eLabel)
+        }
+    }
+
+    /** 仅在内存按需将缺失地名的行程起终点坐标解析为简洁中文地名，绝不落盘或打印日志。 */
+    private fun enrichMissingTripAddressesAsync(accountRev: Long, vinKey: String) {
+        val snapshot = _tripFootprint.value
+        val candidates = (listOfNotNull(snapshot.lastTrip) + snapshot.records + snapshot.dailyRecords)
+            .distinctBy { it.id }
+            .filter { (it.startLabel.isBlank() && it.startPoint != null) || (it.endLabel.isBlank() && it.endPoint != null) }
+            .take(10)
+        if (candidates.isEmpty()) return
+        appScope.launch(Dispatchers.IO) {
+            val resolvedMap = LinkedHashMap<String, Pair<String, String>>()
+            for (item in candidates) {
+                if (_uiState.value.accountRevision != accountRev ||
+                    _uiState.value.selectedVehicle?.vinKey != vinKey
+                ) return@launch
+                val s = item.startLabel.ifBlank {
+                    RuiTripGeocoder.resolveShortPlace(context, item.startPoint).orEmpty()
+                }
+                val e = item.endLabel.ifBlank {
+                    RuiTripGeocoder.resolveShortPlace(context, item.endPoint).orEmpty()
+                }
+                if (s != item.startLabel || e != item.endLabel) {
+                    resolvedMap[item.id] = s to e
+                }
+            }
+            if (resolvedMap.isEmpty()) return@launch
+            if (_uiState.value.accountRevision != accountRev ||
+                _uiState.value.selectedVehicle?.vinKey != vinKey
+            ) return@launch
+            fun patch(t: TripRecordItem): TripRecordItem {
+                val pair = resolvedMap[t.id] ?: return t
+                return t.copy(
+                    startLabel = pair.first.ifBlank { t.startLabel },
+                    endLabel = pair.second.ifBlank { t.endLabel },
+                )
+            }
+            _tripFootprint.update { cur ->
+                cur.copy(
+                    lastTrip = cur.lastTrip?.let(::patch),
+                    records = cur.records.map(::patch),
+                    dailyRecords = cur.dailyRecords.map(::patch),
+                )
             }
         }
     }
