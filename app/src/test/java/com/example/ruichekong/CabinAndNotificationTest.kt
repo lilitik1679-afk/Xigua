@@ -546,5 +546,63 @@ class CabinAndNotificationTest {
         } catch (_: AuthExpiredException) {
             // expected
         }
+
+        // 5. 验证 GET 读通道遇到首次 EOFException 会自动 HTTP/1.1 自愈重试 1 次，而 POST 写通道绝不自动重试
+        var getAttempts = 0
+        val flakyGetHttp = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                getAttempts++
+                if (getAttempts == 1) {
+                    throw java.io.EOFException("stale socket closed by peer")
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("""{"status":200,"data":{"totalUnreadCount":4}}""".toResponseBody("application/json; charset=UTF-8".toMediaType()))
+                    .build()
+            })
+            .build()
+        val flakyClient = CheryMessageClient(
+            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
+            bodyKeyBytes = keyBytes,
+            client = flakyGetHttp,
+        )
+        val recovered = flakyClient.request(
+            path = "web/message/getInboxMessageUnreadCount",
+            method = "GET",
+            accessToken = "tok_demo_123",
+            query = mapOf("type" to "2"),
+            encrypted = true,
+        )
+        assertEquals(2, getAttempts)
+        assertEquals(4, parseNotificationUnreadCount(recovered))
+
+        var postAttempts = 0
+        val flakyPostHttp = OkHttpClient.Builder()
+            .addInterceptor(Interceptor {
+                postAttempts++
+                throw java.io.EOFException("post connection reset")
+            })
+            .build()
+        val flakyPostClient = CheryMessageClient(
+            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
+            bodyKeyBytes = keyBytes,
+            client = flakyPostHttp,
+        )
+        try {
+            flakyPostClient.request(
+                path = "web/message/readInboxMessage",
+                method = "POST",
+                accessToken = "tok_demo_123",
+                query = mapOf("type" to "1"),
+                body = emptyMap(),
+                encrypted = true,
+            )
+            fail("Expected EOFException on POST without auto-retry")
+        } catch (_: java.io.EOFException) {
+            assertEquals(1, postAttempts)
+        }
     }
 }

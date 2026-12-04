@@ -4,9 +4,11 @@ import com.chery.sdk.AuthExpiredException
 import com.chery.sdk.RateLimitException
 import com.chery.sdk.crypto.CheryCrypto
 import com.chery.sdk.json.StrictJson
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
@@ -36,10 +38,19 @@ internal class CheryMessageClient(
     private val appVersionCode: String = DEFAULT_APP_VERSION_CODE,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .followRedirects(false)
-        .callTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(8, 1, TimeUnit.MINUTES))
         .build(),
 ) {
     private val rootUrl = baseUrl.trimEnd('/').toHttpUrl().also { require(it.isHttps) }
+    private val http1FallbackClient by lazy {
+        client.newBuilder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .build()
+    }
 
     fun request(
         path: String,
@@ -75,6 +86,7 @@ internal class CheryMessageClient(
 
         val reqBuilder = Request.Builder()
             .url(urlBuilder.build())
+            .header("User-Agent", DEFAULT_USER_AGENT)
             .header("Accept", "application/json, text/plain, */*")
             .header("Content-Type", "application/json; charset=UTF-8")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
@@ -90,7 +102,8 @@ internal class CheryMessageClient(
             reqBuilder.header("Authorization", "Bearer $accessToken")
         }
 
-        if (method.equals("POST", ignoreCase = true)) {
+        val isPost = method.equals("POST", ignoreCase = true)
+        if (isPost) {
             val rawPayload = StrictJson.compact(body.orEmpty())
             val wirePayload = if (keyBytes != null) {
                 CheryCrypto.appEncrypt(rawPayload, keyBytes)
@@ -102,34 +115,44 @@ internal class CheryMessageClient(
             reqBuilder.get()
         }
 
-        return client.newCall(reqBuilder.build()).execute().use { response ->
-            val rawText = response.body?.string().orEmpty()
-            if (response.code == 401) {
+        val builtRequest = reqBuilder.build()
+        val response = try {
+            client.newCall(builtRequest).execute()
+        } catch (firstErr: IOException) {
+            if (isPost) throw firstErr
+            // 与 SDK v1.5.1 对齐：只读 GET 遇到失效长连接或弱网闪断时，清空连接池并降级 HTTP/1.1 自愈重试 1 次
+            client.connectionPool.evictAll()
+            http1FallbackClient.newCall(builtRequest).execute()
+        }
+
+        return response.use { res ->
+            val rawText = res.body?.string().orEmpty()
+            if (res.code == 401) {
                 throw AuthExpiredException("BFF HTTP 401")
             }
-            if (response.code == 429) {
+            if (res.code == 429) {
                 throw RateLimitException("BFF HTTP 429", 30_000L)
             }
-            if (!response.isSuccessful) {
+            if (!res.isSuccessful) {
                 throw BffMessageHttpException(
-                    httpCode = response.code,
-                    bizCode = response.code.toString(),
+                    httpCode = res.code,
+                    bizCode = res.code.toString(),
                     serverMessage = rawText.take(120),
                 )
             }
             val trimmed = rawText.trim()
             if (trimmed.isEmpty()) return@use emptyMap<String, Any?>()
             if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
-                throw BffMessageHttpException(response.code, "non_json", trimmed.take(80))
+                throw BffMessageHttpException(res.code, "non_json", trimmed.take(80))
             }
             val parsed = runCatching { StrictJson.parse(trimmed) }.getOrElse {
-                throw BffMessageHttpException(response.code, "invalid_json", trimmed.take(80))
+                throw BffMessageHttpException(res.code, "invalid_json", trimmed.take(80))
             }
             if (parsed is List<*>) {
                 return@use parsed
             }
             val envelope = parsed as? Map<*, *>
-                ?: throw BffMessageHttpException(response.code, "non_object", trimmed.take(80))
+                ?: throw BffMessageHttpException(res.code, "non_object", trimmed.take(80))
 
             val statusStr = envelope["status"]?.toString()?.trim().orEmpty()
             val codeStr = envelope["code"]?.toString()?.trim().orEmpty()
@@ -156,7 +179,7 @@ internal class CheryMessageClient(
             }
             if (!isOk) {
                 throw BffMessageHttpException(
-                    httpCode = response.code,
+                    httpCode = res.code,
                     bizCode = effectiveCode.ifEmpty { "unknown" },
                     serverMessage = msgStr.take(120),
                 )
@@ -171,6 +194,7 @@ internal class CheryMessageClient(
     }
 
     private companion object {
+        const val DEFAULT_USER_AGENT = "okhttp/4.12.0"
         const val DEFAULT_APP_VERSION = "3.7.4"
         const val DEFAULT_APP_VERSION_CODE = "26052101"
         val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()

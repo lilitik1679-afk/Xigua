@@ -119,6 +119,8 @@ class VehicleRepository(
     private val probedAirStatusVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val airHintsByVin = ConcurrentHashMap<String, AirStatusCabinHints>()
     private val lastRawStatePayloadByVin = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var lastConnectivitySummary: String? = null
 
     private fun describeVehicleForLog(v: VehicleInfo): String =
         "vin=${v.vinMasked} name=${v.vehicleName} platform=${v.platform}(raw=${v.platformRaw}) typeId=${v.vehicleTypeId} supportControl=${v.supportControl} auth=${v.authMethods}"
@@ -2834,6 +2836,22 @@ class VehicleRepository(
      * 以便日志直接带回真实车型的只读控制菜单/权限结构与车名信息；绝不下发任何控车指令。
      */
     private suspend fun ensurePlatformProbedBeforeExport() {
+        // 先并发做一次 5 域名只读连通性诊断（最多等待 4 秒），即使未登录也能定位 DNS/TLS/代理/超时异常
+        val netDiag = withTimeoutOrNull(4_000L) {
+            runCatching { cherySdk.diagnoseConnectivity() }.getOrNull()
+        }
+        if (!netDiag.isNullOrEmpty()) {
+            val summary = netDiag.joinToString(" | ") { item ->
+                if (item.ok) {
+                    "${item.host}=ok(${item.httpStatus ?: "-"},${item.elapsedMs}ms,${item.protocol.ifBlank { "-" }})"
+                } else {
+                    val reason = RuiLogSanitizer.sanitizeText(item.errorMessage).take(48)
+                    "${item.host}=ERR(${item.errorType.ifBlank { "IO" }}:${item.elapsedMs}ms${if (reason.isNotBlank()) ",$reason" else ""})"
+                }
+            }
+            lastConnectivitySummary = summary
+            diagnosticLogger.info("NET_DIAG", summary)
+        }
         val selected = _uiState.value.selectedVehicle ?: return
         if (selected.vin.isBlank()) return
         if (selected.platform == PlatformKind.LEGACY_TSP_V2 && cherySdk.session.hasNtspSdk) {
@@ -3039,6 +3057,9 @@ class VehicleRepository(
                     "SDK能力矩阵: source=${sc.source} pt=${sc.powertrain} seatRoute=${sc.seats.routeMode} perms=${sc.permissionNodeCount}(ctl=${sc.controlPermissionCount}) fridge=${sc.fridge} sunroof=${sc.sunroof} pet=${sc.petMode}",
                 )
             }
+            lastConnectivitySummary?.let { net ->
+                add("云端连通性: $net")
+            }
             val st = ui.vehicleState
             if (st != null) {
                 add(
@@ -3070,6 +3091,7 @@ class VehicleRepository(
         probedZhiyunUserInfoVinKeys.clear()
         probedLegacyV2PermsVinKeys.clear()
         lastRawStatePayloadByVin.clear()
+        lastConnectivitySummary = null
         diagnosticLogger.info("DIAG", "logs cleared by user")
     }
 }

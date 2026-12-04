@@ -1,6 +1,6 @@
-# Chery Android SDK (`v1.5.0`) 全量合订手册（Kotlin / Java + 国行三通道全协议 + 车型动态权限裁剪）
+# Chery Android SDK (`v1.5.1`) 全量合订手册（Kotlin / Java + 国行三通道全协议 + 车型动态权限裁剪）
 
-> **打包成品**：`dist/chery-android-sdk-1.5.0.aar`（`minSdk 26` · Java 11 字节码 `major 55` · Kotlin `2.0.0` 元数据 · 兼容 Kotlin `1.9.20`–`2.4+` & AGP `7/8/9` · 内置 R8/ProGuard 规则 · 零第三方 JSON 依赖）  
+> **打包成品**：`dist/chery-android-sdk-1.5.1.aar`（`minSdk 26` · Java 11 字节码 `major 55` · Kotlin `2.0.0` 元数据 · 兼容 Kotlin `1.9.20`–`2.4+` & AGP `7/8/9` · 内置 R8/ProGuard 规则 · 零第三方 JSON 依赖）  
 > **覆盖范围**：单包集成 **套一国行第 3 代雄狮 NTSP `platform=0`（43 条安全 `/asc/*` 远控 + 全量 `/asd/*` `/asp/*` `/ast/*` `/acs/*` `/uaas/user/*` `/app/v1/chargingpile/*` + BFF 账号/操作日志/完整收件箱/哨兵与智驾考试状态/首保与终身质保/充电地图/主题色/高阶智驾订阅状态）** + **套二 B 第 2 代雄狮 DTSP `platform=1`（`cloudrivechery.mychery.com` 免抓包原生 SHA-256 签名车况/权限/行程 + HTTPS 远控与 `remoteResult/find` 回执，含一键备车/预约备车/预约充电/行程开关等）** + **套二 A 智云 `v0300`（全 17 个 `serviceType`，含 `935` SIM 状态与 `1001` 车辆补充）** + **车型动态能力权限裁剪引擎（`VehicleCapabilities`，精细至 7 个座位各自的加热/通风、油混电分类、硬件选装与 `A00084` 自动指令裁剪）** + **官方数字钥匙 DeepLink 桥接** + **标准 Android 车机蓝牙离车查锁提醒**。
 
 ---
@@ -8,10 +8,10 @@
 ## 一、快速接入与全局初始化
 
 ### 1.1 引入依赖（任选一种）
-- **方式 A（推荐，直接拖 `.aar`）**：将 `dist/chery-android-sdk-1.5.0.aar` 放入 `app/libs/`，在 `app/build.gradle.kts` 添加：
+- **方式 A（推荐，直接拖 `.aar`）**：将 `dist/chery-android-sdk-1.5.1.aar` 放入 `app/libs/`，在 `app/build.gradle.kts` 添加：
   ```kotlin
   dependencies {
-      implementation(files("libs/chery-android-sdk-1.5.0.aar"))
+      implementation(files("libs/chery-android-sdk-1.5.1.aar"))
       implementation("com.squareup.okhttp3:okhttp:4.12.0")
       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
   }

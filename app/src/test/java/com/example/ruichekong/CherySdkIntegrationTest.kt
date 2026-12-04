@@ -72,9 +72,15 @@ class CherySdkIntegrationTest {
             assertNotNull(ControlAction.TripSwitch(enabled = true))
             assertNotNull(ControlAction.ChargeAppoint(mainSwitch = true, plans = emptyList()))
 
-            // SDK 1.5.0：能力矩阵、权限树显式禁用态与空调合并座椅直发适配
+            // SDK 1.5.0 / 1.5.1：能力矩阵、权限树显式禁用态、空调合并座椅直发适配及抗弱网默认传输参数
             assertTrue(config.autoAdaptControlToCapabilities)
             assertFalse(config.enforceCapabilityCheck)
+            assertFalse(config.bypassSystemProxy)
+            assertEquals(15_000L, config.connectTimeoutMs)
+            assertEquals(20_000L, config.readTimeoutMs)
+            assertEquals(15_000L, config.writeTimeoutMs)
+            assertEquals(1L, config.keepAliveMinutes)
+            assertEquals(30_000L, config.dnsCacheTtlMs)
             val vehicle = VehicleInfo(
                 vin = sampleVin,
                 vinKey = CheryCrypto.vinHash(sampleVin),
