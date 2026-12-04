@@ -6,6 +6,8 @@ import com.chery.sdk.MessagePage
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.VehicleState
+import com.example.ruichekong.data.CabinCapabilities
+import com.example.ruichekong.data.CabinComfortState
 import com.example.ruichekong.data.CarModelPreset
 import com.example.ruichekong.data.NotificationCategory
 import com.example.ruichekong.data.NotificationCenterState
@@ -13,6 +15,7 @@ import com.example.ruichekong.data.NotificationPageSlice
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.RuiNotificationItem
 import com.example.ruichekong.data.STEERING_HEAT_DENIED_KEY
+import com.example.ruichekong.data.SeatCapability
 import com.example.ruichekong.data.SeatLayoutOverride
 import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
@@ -33,7 +36,12 @@ import com.example.ruichekong.data.resolveVehicleControlCapabilities
 import com.example.ruichekong.data.resolveWireControlAction
 import com.example.ruichekong.data.seatChannelKey
 import com.example.ruichekong.data.syncCabinComfortFromState
+import com.example.ruichekong.ui.screens.climateTempFraction
+import com.example.ruichekong.ui.screens.climateTempFromFraction
+import com.example.ruichekong.ui.screens.climateThermalZoneLabel
 import com.example.ruichekong.ui.screens.nextSeatThermalLevel
+import com.example.ruichekong.ui.screens.resolveDefaultSelectedSeat
+import com.example.ruichekong.ui.screens.snapClimateTempC
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -680,5 +688,41 @@ class CabinAndNotificationTest {
         val mapped = mapSdkMessagePage(sdkPage, NotificationCategory.Inbox).items.single()
         assertEquals("服务提醒", mapped.title)
         assertEquals("您的爱车已预约首保", mapped.content)
+    }
+
+    @Test
+    fun climateThermalSliderMathAndDefaultSeatFocusWorkAccurately() {
+        // 1. 空调温控滑块 0.5°C 精准吸附与边界夹紧
+        assertEquals(16.0, snapClimateTempC(12.0), 0.001)
+        assertEquals(32.0, snapClimateTempC(38.0), 0.001)
+        assertEquals(24.0, snapClimateTempC(24.12), 0.001)
+        assertEquals(24.5, snapClimateTempC(24.38), 0.001)
+
+        assertEquals(0.0f, climateTempFraction(16.0), 0.001f)
+        assertEquals(0.5f, climateTempFraction(24.0), 0.001f)
+        assertEquals(1.0f, climateTempFraction(32.0), 0.001f)
+        assertEquals(16.0, climateTempFromFraction(-0.2f), 0.001)
+        assertEquals(24.0, climateTempFromFraction(0.5f), 0.001)
+        assertEquals(32.0, climateTempFromFraction(1.4f), 0.001)
+
+        assertEquals("强冷", climateThermalZoneLabel(17.5))
+        assertEquals("清凉", climateThermalZoneLabel(20.5))
+        assertEquals("舒适", climateThermalZoneLabel(24.0))
+        assertEquals("温暖", climateThermalZoneLabel(27.0))
+        assertEquals("强暖", climateThermalZoneLabel(30.5))
+
+        // 2. 座椅聚焦默认优先选择运行中的座位，其次首个具备能力的座位
+        val caps = CabinCapabilities(
+            seats = mapOf(
+                SeatPosition.Driver to SeatCapability(heat = true, vent = true),
+                SeatPosition.Passenger to SeatCapability(heat = true, vent = true),
+            ),
+        )
+        assertEquals(SeatPosition.Driver, resolveDefaultSelectedSeat(caps, CabinComfortState()))
+        val passengerActive = CabinComfortState(
+            seats = mapOf(SeatPosition.Passenger to SeatThermalState(SeatThermalMode.Vent, 2)),
+        )
+        assertEquals(SeatPosition.Passenger, resolveDefaultSelectedSeat(caps, passengerActive))
+        assertNull(resolveDefaultSelectedSeat(CabinCapabilities(), CabinComfortState()))
     }
 }

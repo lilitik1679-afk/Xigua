@@ -1,17 +1,20 @@
 package com.example.ruichekong.ui.screens
 
-import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
@@ -47,14 +50,13 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,11 +67,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -87,6 +97,7 @@ import com.example.ruichekong.R
 import com.example.ruichekong.data.CabinCapabilities
 import com.example.ruichekong.data.CabinComfortState
 import com.example.ruichekong.data.RuiUiState
+import com.example.ruichekong.data.SeatCapability
 import com.example.ruichekong.data.SeatLayoutOverride
 import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
@@ -100,6 +111,7 @@ import com.example.ruichekong.ui.components.expressive.ruiTactileBorderBrush
 import com.example.ruichekong.ui.components.expressive.ruiTactileSurfaceBrush
 import com.example.ruichekong.ui.components.icons.RuiIcons
 import com.example.ruichekong.ui.theme.LocalDarkTheme
+import com.example.ruichekong.ui.theme.LocalReducedMotion
 import com.example.ruichekong.ui.theme.RuiHaptics
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -113,54 +125,76 @@ enum class CabinComfortTab(val label: String) {
     Seats("座椅"),
 }
 
-private data class SeatAnchor(
+private const val CLIMATE_MIN_TEMP_C = 16.0
+private const val CLIMATE_MAX_TEMP_C = 32.0
+
+// 语义温控色谱（WCAG AA 对比度校核，深浅双主题自适应）
+private fun seatHeatFillColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFFD64C1F) else Color(0xFFC84519)
+
+private fun seatHeatAccentColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFFFF8A5B) else Color(0xFFC2410C)
+
+private fun seatVentFillColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFF0E7DC4) else Color(0xFF0277BD)
+
+private fun seatVentAccentColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFF56C6FF) else Color(0xFF0369A1)
+
+private fun climateCoolColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
+
+private fun climateComfortColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFF94A3B8) else Color(0xFF64748B)
+
+private fun climateWarmColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFFFF7849) else Color(0xFFEA580C)
+
+private fun interpolateClimateColor(fraction: Float, isDark: Boolean): Color {
+    val t = fraction.coerceIn(0f, 1f)
+    val cool = climateCoolColor(isDark)
+    val neutral = climateComfortColor(isDark)
+    val warm = climateWarmColor(isDark)
+    return if (t <= 0.5f) {
+        lerpColor(cool, neutral, t / 0.5f)
+    } else {
+        lerpColor(neutral, warm, (t - 0.5f) / 0.5f)
+    }
+}
+
+private data class SeatCenterAnchor(
     val x: Float,
-    val heatY: Float,
-    val ventY: Float,
-    val singleY: Float,
+    val y: Float,
 )
 
-// 基于官方 5 座 (900x1383) 与 6 座 (581x1100) 俯视座舱图精确校准的相对坐标，严格对齐奇瑞官方视觉轴线
-private val FIVE_SEAT_STEERING_ANCHOR = 0.275f to 0.160f
-private val FIVE_SEAT_ANCHORS: Map<SeatPosition, SeatAnchor> = mapOf(
-    SeatPosition.Driver to SeatAnchor(x = 0.275f, heatY = 0.300f, ventY = 0.422f, singleY = 0.355f),
-    SeatPosition.Passenger to SeatAnchor(x = 0.725f, heatY = 0.300f, ventY = 0.422f, singleY = 0.355f),
-    SeatPosition.RearLeft to SeatAnchor(x = 0.268f, heatY = 0.658f, ventY = 0.774f, singleY = 0.715f),
-    SeatPosition.RearCenter to SeatAnchor(x = 0.500f, heatY = 0.658f, ventY = 0.774f, singleY = 0.715f),
-    SeatPosition.RearRight to SeatAnchor(x = 0.732f, heatY = 0.658f, ventY = 0.774f, singleY = 0.715f),
+// 基于官方 5 座 (900x1383) 与 6 座 (581x1100) 俯视座舱图校准的座椅坐垫中心坐标（每座单节点，绝不重叠）
+private val FIVE_SEAT_STEERING_ANCHOR = SeatCenterAnchor(x = 0.275f, y = 0.148f)
+private val FIVE_SEAT_CENTERS: Map<SeatPosition, SeatCenterAnchor> = mapOf(
+    SeatPosition.Driver to SeatCenterAnchor(x = 0.275f, y = 0.345f),
+    SeatPosition.Passenger to SeatCenterAnchor(x = 0.725f, y = 0.345f),
+    SeatPosition.RearLeft to SeatCenterAnchor(x = 0.268f, y = 0.705f),
+    SeatPosition.RearCenter to SeatCenterAnchor(x = 0.500f, y = 0.705f),
+    SeatPosition.RearRight to SeatCenterAnchor(x = 0.732f, y = 0.705f),
 )
 
-private val SIX_SEAT_STEERING_ANCHOR = 0.262f to 0.112f
-private val SIX_SEAT_ANCHORS: Map<SeatPosition, SeatAnchor> = mapOf(
-    SeatPosition.Driver to SeatAnchor(x = 0.262f, heatY = 0.208f, ventY = 0.312f, singleY = 0.260f),
-    SeatPosition.Passenger to SeatAnchor(x = 0.738f, heatY = 0.208f, ventY = 0.312f, singleY = 0.260f),
-    SeatPosition.RearLeft to SeatAnchor(x = 0.262f, heatY = 0.494f, ventY = 0.598f, singleY = 0.545f),
-    SeatPosition.RearRight to SeatAnchor(x = 0.738f, heatY = 0.494f, ventY = 0.598f, singleY = 0.545f),
-    SeatPosition.ThirdLeft to SeatAnchor(x = 0.348f, heatY = 0.785f, ventY = 0.880f, singleY = 0.832f),
-    SeatPosition.ThirdRight to SeatAnchor(x = 0.652f, heatY = 0.785f, ventY = 0.880f, singleY = 0.832f),
+private val SIX_SEAT_STEERING_ANCHOR = SeatCenterAnchor(x = 0.262f, y = 0.104f)
+private val SIX_SEAT_CENTERS: Map<SeatPosition, SeatCenterAnchor> = mapOf(
+    SeatPosition.Driver to SeatCenterAnchor(x = 0.262f, y = 0.255f),
+    SeatPosition.Passenger to SeatCenterAnchor(x = 0.738f, y = 0.255f),
+    SeatPosition.RearLeft to SeatCenterAnchor(x = 0.262f, y = 0.545f),
+    SeatPosition.RearRight to SeatCenterAnchor(x = 0.738f, y = 0.545f),
+    SeatPosition.ThirdLeft to SeatCenterAnchor(x = 0.348f, y = 0.825f),
+    SeatPosition.ThirdRight to SeatCenterAnchor(x = 0.652f, y = 0.825f),
 )
 
-@DrawableRes
-private fun officialSteeringHeatIconRes(active: Boolean, isDark: Boolean): Int = when {
-    active -> R.drawable.cabin_steering_heat_on
-    isDark -> R.drawable.cabin_steering_heat_off_dark
-    else -> R.drawable.cabin_steering_heat_off_light
-}
-
-@DrawableRes
-private fun officialSeatHeatIconRes(level: Int, isDark: Boolean): Int = when (level) {
-    1 -> R.drawable.cabin_seat_heat_1
-    2 -> R.drawable.cabin_seat_heat_2
-    3 -> R.drawable.cabin_seat_heat_3
-    else -> if (isDark) R.drawable.cabin_seat_heat_off_dark else R.drawable.cabin_seat_heat_off_light
-}
-
-@DrawableRes
-private fun officialSeatVentIconRes(level: Int, isDark: Boolean): Int = when (level) {
-    1 -> R.drawable.cabin_seat_vent_1
-    2 -> R.drawable.cabin_seat_vent_2
-    3 -> R.drawable.cabin_seat_vent_3
-    else -> if (isDark) R.drawable.cabin_seat_vent_off_dark else R.drawable.cabin_seat_vent_off_light
+private fun seatNodeShortLabel(position: SeatPosition): String = when (position) {
+    SeatPosition.Driver -> "主驾"
+    SeatPosition.Passenger -> "副驾"
+    SeatPosition.RearLeft -> "二排左"
+    SeatPosition.RearCenter -> "二排中"
+    SeatPosition.RearRight -> "二排右"
+    SeatPosition.ThirdLeft -> "三排左"
+    SeatPosition.ThirdRight -> "三排右"
 }
 
 /**
@@ -178,11 +212,52 @@ internal fun nextSeatThermalLevel(
     }
 }
 
+/** 将任意温度输入吸附至 16.0°C ~ 32.0°C 的 0.5°C 步进档位。 */
+internal fun snapClimateTempC(rawTempC: Double): Double {
+    val clamped = rawTempC.coerceIn(CLIMATE_MIN_TEMP_C, CLIMATE_MAX_TEMP_C)
+    return ((clamped * 2.0).roundToInt() / 2.0).coerceIn(CLIMATE_MIN_TEMP_C, CLIMATE_MAX_TEMP_C)
+}
+
+/** 将温度（16.0..32.0°C）归一化为滑块比例（0f..1f）。 */
+internal fun climateTempFraction(tempC: Double): Float {
+    val span = CLIMATE_MAX_TEMP_C - CLIMATE_MIN_TEMP_C
+    return ((tempC.coerceIn(CLIMATE_MIN_TEMP_C, CLIMATE_MAX_TEMP_C) - CLIMATE_MIN_TEMP_C) / span).toFloat()
+}
+
+/** 将滑块比例（0f..1f）换算并吸附为 0.5°C 步进温度。 */
+internal fun climateTempFromFraction(fraction: Float): Double {
+    val t = fraction.coerceIn(0f, 1f).toDouble()
+    return snapClimateTempC(CLIMATE_MIN_TEMP_C + t * (CLIMATE_MAX_TEMP_C - CLIMATE_MIN_TEMP_C))
+}
+
+/** 按目标温度返回简洁温感分区标签。 */
+internal fun climateThermalZoneLabel(tempC: Double): String = when {
+    tempC <= 18.5 -> "强冷"
+    tempC <= 21.5 -> "清凉"
+    tempC <= 25.5 -> "舒适"
+    tempC <= 28.5 -> "温暖"
+    else -> "强暖"
+}
+
+/** 默认聚焦座位：优先选当前正在运行温控的座位，其次按顺序选首个具备温控能力的座位。 */
+internal fun resolveDefaultSelectedSeat(
+    capabilities: CabinCapabilities,
+    comfortState: CabinComfortState,
+): SeatPosition? {
+    for (pos in SeatPosition.entries) {
+        val st = comfortState.seat(pos)
+        if (st.isActive && capabilities.seat(pos).any) return pos
+    }
+    for (pos in SeatPosition.entries) {
+        if (capabilities.seat(pos).any) return pos
+    }
+    return null
+}
+
 /**
  * 底部可拖拽「空调 | 座椅」座舱抽屉：
- * - 从底部拉出，操作完毕直接下滑或点击上方遮罩收起，无需返回键；
- * - 顶栏仅保留拖动手柄与居中「空调 | 座椅」切换，零多余装饰图标；
- * - 座椅俯视图直接使用奇瑞官方原版圆形状态图标（无底部圆点、无点击背景涟漪）。
+ * - 座椅页采用「座位聚焦 + 底部双模直控台」：每座一枚矢量冷暖胶囊与热感微光，告别双贴纸重叠与反直觉二次点击；
+ * - 空调页采用自研冷暖精密温控滑块与 5 点刻度标尺，彻底取代密集 31 点原版滑块。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -235,9 +310,8 @@ fun CabinComfortBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.84f),
+                .fillMaxHeight(0.86f),
         ) {
-            // 极简居中双 Tab 栏（无返回键、无右上角多余按钮，下拉即可关闭）
             CabinSheetTabHeader(
                 selectedTab = selectedTab,
                 onSelectTab = { tab ->
@@ -249,7 +323,6 @@ fun CabinComfortBottomSheet(
                 },
             )
 
-            // 座椅/空调内容区：操作回执统一由首页顶部浮层展示，抽屉内不再叠加执行弹窗，避免遮挡座舱图
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -302,7 +375,6 @@ fun CabinComfortBottomSheet(
                                                 airPurify = airPurify,
                                             )
                                         } else {
-                                            // 二代空调仅支持开关，严禁传自定义温度/时长/除霜/净化扩展项
                                             ControlAction.Climate(
                                                 turnOn = turnOn,
                                                 temperatureC = 24.0,
@@ -435,24 +507,11 @@ private fun CabinSheetTabHeader(
     }
 }
 
-private fun resolveDefaultSeatChannel(
-    capabilities: CabinCapabilities,
-    comfortState: CabinComfortState,
-): Pair<SeatPosition, SeatThermalMode>? {
-    for (pos in SeatPosition.entries) {
-        val st = comfortState.seat(pos)
-        val cap = capabilities.seat(pos)
-        if (st.isActive && st.mode == SeatThermalMode.Heat && cap.heat) return pos to SeatThermalMode.Heat
-        if (st.isActive && st.mode == SeatThermalMode.Vent && cap.vent) return pos to SeatThermalMode.Vent
-    }
-    for (pos in SeatPosition.entries) {
-        val cap = capabilities.seat(pos)
-        if (cap.heat) return pos to SeatThermalMode.Heat
-        if (cap.vent) return pos to SeatThermalMode.Vent
-    }
-    return null
-}
-
+/**
+ * 重构后的座椅页（Seat-First 聚焦交互）：
+ * - 上半区：官方 3D 座舱俯视图，每个具备温控能力的座位仅置 1 枚纯净矢量胶囊节点（加热暖橙 / 通风冰蓝 + 3 格档位指示 + 坐垫热感微光），彻底消除双贴纸重叠；
+ * - 点击任意座位仅柔和聚焦该座位（绝不误发 3 档物理车控），并在底部专属控制台直接点选加热/通风与精确档位（关 / 1档 / 2档 / 3档）。
+ */
 @Composable
 private fun CabinSeatMapPane(
     capabilities: CabinCapabilities,
@@ -478,17 +537,28 @@ private fun CabinSeatMapPane(
     }
     val imageAspectRatio = if (useSixSeatCanvas) 581f / 1100f else 900f / 1383f
     val steeringAnchor = if (useSixSeatCanvas) SIX_SEAT_STEERING_ANCHOR else FIVE_SEAT_STEERING_ANCHOR
-    val seatAnchors = if (useSixSeatCanvas) SIX_SEAT_ANCHORS else FIVE_SEAT_ANCHORS
+    val seatCenters = if (useSixSeatCanvas) SIX_SEAT_CENTERS else FIVE_SEAT_CENTERS
 
-    var selectedChannel by remember { mutableStateOf<Pair<SeatPosition, SeatThermalMode>?>(null) }
-    val effectiveChannel = remember(selectedChannel, capabilities, comfortState) {
-        val picked = selectedChannel
-        val pickedValid = picked != null && when (picked.second) {
-            SeatThermalMode.Heat -> capabilities.seat(picked.first).heat
-            SeatThermalMode.Vent -> capabilities.seat(picked.first).vent
-            SeatThermalMode.Off -> false
+    var pickedSeat by remember { mutableStateOf<SeatPosition?>(null) }
+    val selectedSeat = remember(pickedSeat, capabilities, comfortState) {
+        val current = pickedSeat
+        if (current != null && capabilities.seat(current).any && current in seatCenters) {
+            current
+        } else {
+            resolveDefaultSelectedSeat(capabilities, comfortState)?.takeIf { it in seatCenters }
+                ?: seatCenters.keys.firstOrNull { capabilities.seat(it).any }
         }
-        if (pickedValid) picked else resolveDefaultSeatChannel(capabilities, comfortState)
+    }
+    val anySeatDualMode = remember(capabilities) {
+        SeatPosition.entries.any { pos ->
+            val cap = capabilities.seat(pos)
+            cap.heat && cap.vent
+        }
+    }
+    val dockHeight = when {
+        selectedSeat == null -> 96.dp
+        anySeatDualMode -> 168.dp
+        else -> 118.dp
     }
 
     Column(
@@ -496,12 +566,11 @@ private fun CabinSeatMapPane(
             .fillMaxSize()
             .navigationBarsPadding(),
     ) {
-        // 中央官方俯视座舱图 + 精准锚点悬浮圆形控键（全程零缩放跳动、零涟漪）
         BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 14.dp, vertical = 2.dp),
             contentAlignment = Alignment.Center,
         ) {
             val containerW = maxWidth
@@ -515,7 +584,13 @@ private fun CabinSeatMapPane(
                 fittedW = containerW
                 fittedH = containerW / imageAspectRatio
             }
-            val buttonSize = 50.dp
+
+            val compactNode = useSixSeatCanvas || capabilities.seat(SeatPosition.RearCenter).any
+            val seatNodeW = if (compactNode) 56.dp else 68.dp
+            val seatNodeH = 50.dp
+            val auraSize = if (compactNode) 78.dp else 94.dp
+            val steerTouchW = 78.dp
+            val steerTouchH = 48.dp
 
             Box(
                 modifier = Modifier
@@ -529,142 +604,144 @@ private fun CabinSeatMapPane(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                // 方向盘加热官方圆形图标浮钮（开关态直控）
+                // 运行中座位的静态径向冷暖微光（零阴影、零后台循环动画）
+                seatCenters.forEach { (position, anchor) ->
+                    if (!capabilities.seat(position).any) return@forEach
+                    val st = comfortState.seat(position)
+                    if (!st.isActive) return@forEach
+                    val glowTint = if (st.mode == SeatThermalMode.Heat) {
+                        seatHeatAccentColor(isDark)
+                    } else {
+                        seatVentAccentColor(isDark)
+                    }
+                    val glowStrength = (0.14f + 0.06f * st.level.coerceIn(1, 3)).coerceAtMost(0.34f)
+                    Canvas(
+                        modifier = Modifier
+                            .size(auraSize)
+                            .offset(
+                                x = fittedW * anchor.x - auraSize / 2,
+                                y = fittedH * anchor.y - auraSize / 2,
+                            ),
+                    ) {
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    glowTint.copy(alpha = glowStrength),
+                                    glowTint.copy(alpha = glowStrength * 0.35f),
+                                    Color.Transparent,
+                                ),
+                                center = center,
+                                radius = size.minDimension / 2f,
+                            ),
+                        )
+                    }
+                }
+
+                // 方向盘加热直控胶囊（单点直控）
                 if (capabilities.steeringHeat) {
                     val steerBusy = busy && activeActionLabel.contains("方向盘")
-                    val steerOn = comfortState.steeringHeatOn
-                    OfficialCabinIconButton(
-                        iconRes = officialSteeringHeatIconRes(active = steerOn, isDark = isDark),
-                        contentDescription = if (steerOn) "方向盘加热已开启，点击关闭" else "方向盘加热已关闭，点击开启",
-                        active = steerOn,
-                        selected = false,
+                    CabinSteeringHeatPill(
+                        active = comfortState.steeringHeatOn,
                         busy = steerBusy,
                         enabled = canRemoteControl && !busy,
                         onClick = onToggleSteeringHeat,
                         modifier = Modifier
-                            .size(buttonSize)
+                            .size(width = steerTouchW, height = steerTouchH)
                             .offset(
-                                x = fittedW * steeringAnchor.first - buttonSize / 2,
-                                y = fittedH * steeringAnchor.second - buttonSize / 2,
+                                x = fittedW * steeringAnchor.x - steerTouchW / 2,
+                                y = fittedH * steeringAnchor.y - steerTouchH / 2,
                             ),
                     )
                 }
 
-                // 各座位加热 / 通风官方圆形图标浮钮（轻点选中并在底部直选 关闭/1档/2档/3档；再次点已选图标快捷循环档位）
-                seatAnchors.forEach { (position, anchor) ->
+                // 每座单一矢量聚焦胶囊（加热暖橙 / 通风冰蓝 / 关闭中性 + 3 格档位条）
+                seatCenters.forEach { (position, anchor) ->
                     val seatCap = capabilities.seat(position)
                     if (!seatCap.any) return@forEach
                     val seatState = comfortState.seat(position)
-                    val heatLevel = if (seatState.mode == SeatThermalMode.Heat) seatState.level else 0
-                    val ventLevel = if (seatState.mode == SeatThermalMode.Vent) seatState.level else 0
-                    val bothEquipped = seatCap.heat && seatCap.vent
+                    val isSeatBusy = busy && activeActionLabel.contains(position.label)
+                    val isSelected = selectedSeat == position
 
-                    if (seatCap.heat) {
-                        val yFrac = if (bothEquipped) anchor.heatY else anchor.singleY
-                        val isSeatBusy = busy && activeActionLabel.contains(position.label) && activeActionLabel.contains("加热")
-                        val isSelected = effectiveChannel == (position to SeatThermalMode.Heat)
-                        OfficialCabinIconButton(
-                            iconRes = officialSeatHeatIconRes(level = heatLevel, isDark = isDark),
-                            contentDescription = "${position.label}座椅加热，当前${if (heatLevel > 0) "${heatLevel}档" else "关闭"}",
-                            active = heatLevel > 0,
-                            selected = isSelected,
-                            busy = isSeatBusy,
-                            enabled = canRemoteControl || !isSelected,
-                            onClick = {
-                                if (!isSelected) {
-                                    RuiHaptics.tick(view)
-                                    selectedChannel = position to SeatThermalMode.Heat
-                                } else if (canRemoteControl && !busy) {
-                                    val nextLv = nextSeatThermalLevel(seatState, SeatThermalMode.Heat)
-                                    onSetSeatThermalLevel(position, SeatThermalMode.Heat, nextLv)
-                                }
-                            },
-                            modifier = Modifier
-                                .size(buttonSize)
-                                .offset(
-                                    x = fittedW * anchor.x - buttonSize / 2,
-                                    y = fittedH * yFrac - buttonSize / 2,
-                                ),
-                        )
-                    }
-                    if (seatCap.vent) {
-                        val yFrac = if (bothEquipped) anchor.ventY else anchor.singleY
-                        val isSeatBusy = busy && activeActionLabel.contains(position.label) && activeActionLabel.contains("通风")
-                        val isSelected = effectiveChannel == (position to SeatThermalMode.Vent)
-                        OfficialCabinIconButton(
-                            iconRes = officialSeatVentIconRes(level = ventLevel, isDark = isDark),
-                            contentDescription = "${position.label}座椅通风，当前${if (ventLevel > 0) "${ventLevel}档" else "关闭"}",
-                            active = ventLevel > 0,
-                            selected = isSelected,
-                            busy = isSeatBusy,
-                            enabled = canRemoteControl || !isSelected,
-                            onClick = {
-                                if (!isSelected) {
-                                    RuiHaptics.tick(view)
-                                    selectedChannel = position to SeatThermalMode.Vent
-                                } else if (canRemoteControl && !busy) {
-                                    val nextLv = nextSeatThermalLevel(seatState, SeatThermalMode.Vent)
-                                    onSetSeatThermalLevel(position, SeatThermalMode.Vent, nextLv)
-                                }
-                            },
-                            modifier = Modifier
-                                .size(buttonSize)
-                                .offset(
-                                    x = fittedW * anchor.x - buttonSize / 2,
-                                    y = fittedH * yFrac - buttonSize / 2,
-                                ),
-                        )
-                    }
+                    CabinSeatFocusNode(
+                        shortLabel = seatNodeShortLabel(position),
+                        fullLabel = position.label,
+                        capabilities = seatCap,
+                        state = seatState,
+                        selected = isSelected,
+                        busy = isSeatBusy,
+                        onClick = {
+                            RuiHaptics.tick(view)
+                            pickedSeat = position
+                        },
+                        modifier = Modifier
+                            .size(width = seatNodeW, height = seatNodeH)
+                            .offset(
+                                x = fittedW * anchor.x - seatNodeW / 2,
+                                y = fittedH * anchor.y - seatNodeH / 2,
+                            ),
+                    )
                 }
             }
         }
 
-        // 固定高度底部档位调节栏（关闭 / 1档 / 2档 / 3档），切换座椅绝不改变上方俯视图高度
-        SeatMapBottomBar(
+        // 底部固定高度专属控制台：切换座位绝不跳动上方座舱图，加热与通风一屏直选
+        SeatControlDock(
             capabilities = capabilities,
             comfortState = comfortState,
-            selectedChannel = effectiveChannel,
+            selectedSeat = selectedSeat,
             canRemoteControl = canRemoteControl,
             busy = busy,
+            activeActionLabel = activeActionLabel,
             onSelectLevel = onSetSeatThermalLevel,
             onTurnOffAllSeats = onTurnOffAllSeats,
             onOpenCalibration = onOpenCalibration,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp, vertical = 10.dp)
-                .height(112.dp),
+                .height(dockHeight),
         )
     }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun OfficialCabinIconButton(
-    @DrawableRes iconRes: Int,
-    contentDescription: String,
+private fun CabinSteeringHeatPill(
     active: Boolean,
-    selected: Boolean,
     busy: Boolean,
     enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
     val interaction = remember { MutableInteractionSource() }
-    val ringColor by animateColorAsState(
-        targetValue = if (selected) scheme.primary else Color.Transparent,
-        animationSpec = tween(150),
-        label = "cabinIconSelectionRing",
+    val fill by animateColorAsState(
+        targetValue = if (active) {
+            seatHeatFillColor(isDark)
+        } else if (isDark) {
+            scheme.surfaceContainerHigh.copy(alpha = 0.92f)
+        } else {
+            scheme.surfaceContainerLowest.copy(alpha = 0.96f)
+        },
+        animationSpec = tween(180),
+        label = "steerPillBg",
     )
+    val contentColor by animateColorAsState(
+        targetValue = if (active) Color.White else scheme.onSurface,
+        animationSpec = tween(180),
+        label = "steerPillFg",
+    )
+    val borderColor = if (active) {
+        Color.White.copy(alpha = 0.22f)
+    } else {
+        scheme.outlineVariant.copy(alpha = if (isDark) 0.55f else 0.72f)
+    }
 
     Box(
         modifier = modifier
-            .alpha(if (enabled || busy) 1f else 0.54f)
-            .clip(CircleShape)
-            .border(width = 2.dp, color = ringColor, shape = CircleShape)
             .semantics {
-                this.contentDescription = contentDescription
-                this.role = Role.Button
+                contentDescription = if (active) "方向盘加热已开启，点击关闭" else "方向盘加热已关闭，点击开启"
+                role = Role.Button
             }
             .clickable(
                 interactionSource = interaction,
@@ -674,36 +751,217 @@ private fun OfficialCabinIconButton(
             ),
         contentAlignment = Alignment.Center,
     ) {
-        Image(
-            painter = painterResource(id = iconRes),
-            contentDescription = null,
-            contentScale = ContentScale.Fit,
-            modifier = Modifier.fillMaxSize(),
-        )
-        if (busy) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(CircleShape)
-                    .background(if (active) Color.Black.copy(alpha = 0.24f) else scheme.surface.copy(alpha = 0.72f)),
-                contentAlignment = Alignment.Center,
-            ) {
+        Row(
+            modifier = Modifier
+                .height(34.dp)
+                .alpha(if (enabled || busy) 1f else 0.52f)
+                .ruiPressScale(interaction, pressedScale = 0.92f, enabled = enabled)
+                .clip(RoundedCornerShape(14.dp))
+                .background(fill)
+                .border(0.85.dp, borderColor, RoundedCornerShape(14.dp))
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (busy) {
                 LoadingIndicator(
-                    modifier = Modifier.size(20.dp),
-                    color = if (active) Color.White else scheme.onSurface,
+                    modifier = Modifier.size(14.dp),
+                    color = contentColor,
                 )
+            } else {
+                Icon(
+                    imageVector = RuiIcons.SteeringWheel,
+                    contentDescription = null,
+                    tint = contentColor,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            Text(
+                text = if (active) "热" else "方向盘",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = contentColor,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun CabinSeatFocusNode(
+    shortLabel: String,
+    fullLabel: String,
+    capabilities: SeatCapability,
+    state: SeatThermalState,
+    selected: Boolean,
+    busy: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
+    val reducedMotion = LocalReducedMotion.current
+    val interaction = remember { MutableInteractionSource() }
+
+    val isHeat = state.isActive && state.mode == SeatThermalMode.Heat
+    val isVent = state.isActive && state.mode == SeatThermalMode.Vent
+    val level = if (state.isActive) state.level.coerceIn(1, 3) else 0
+
+    val focusScale by animateFloatAsState(
+        targetValue = if (selected && !reducedMotion) 1.05f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 560f),
+        label = "seatNodeFocusScale",
+    )
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            isHeat -> seatHeatFillColor(isDark)
+            isVent -> seatVentFillColor(isDark)
+            selected && isDark -> scheme.surfaceContainerHighest.copy(alpha = 0.96f)
+            selected -> scheme.surfaceContainerLowest
+            isDark -> scheme.surfaceContainerHigh.copy(alpha = 0.88f)
+            else -> scheme.surfaceContainerLowest.copy(alpha = 0.94f)
+        },
+        animationSpec = tween(180),
+        label = "seatNodeBg",
+    )
+    val fgColor by animateColorAsState(
+        targetValue = if (state.isActive) Color.White else scheme.onSurface,
+        animationSpec = tween(180),
+        label = "seatNodeFg",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = when {
+            selected && state.isActive -> Color.White.copy(alpha = 0.90f)
+            selected -> scheme.primary
+            state.isActive -> Color.White.copy(alpha = 0.24f)
+            else -> scheme.outlineVariant.copy(alpha = if (isDark) 0.50f else 0.72f)
+        },
+        animationSpec = tween(160),
+        label = "seatNodeBorder",
+    )
+    val borderWidth = if (selected) 2.dp else 0.85.dp
+    val nodeShape = RoundedCornerShape(16.dp)
+    val stateDesc = when {
+        isHeat -> "${fullLabel}座椅加热${level}档"
+        isVent -> "${fullLabel}座椅通风${level}档"
+        else -> "${fullLabel}座椅未开启"
+    }
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = focusScale
+                scaleY = focusScale
+            }
+            .ruiPressScale(interaction, pressedScale = 0.92f)
+            .clip(nodeShape)
+            .background(bgColor)
+            .border(width = borderWidth, color = borderColor, shape = nodeShape)
+            .semantics {
+                contentDescription = if (selected) "$stateDesc，当前已选中" else "$stateDesc，点击调节"
+                role = Role.RadioButton
+            }
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (busy) {
+            LoadingIndicator(
+                modifier = Modifier.size(20.dp),
+                color = fgColor,
+            )
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(horizontal = 4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                ) {
+                    if (isHeat || isVent) {
+                        Icon(
+                            imageVector = if (isHeat) RuiIcons.SeatHeat else RuiIcons.SeatVent,
+                            contentDescription = null,
+                            tint = fgColor,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+                    Text(
+                        text = shortLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = if (selected || state.isActive) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = fgColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+
+                if (state.isActive) {
+                    // 3 格精密档位微柱，档位一目了然
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        for (bar in 1..3) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 9.dp, height = 3.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (bar <= level) Color.White else Color.White.copy(alpha = 0.30f),
+                                    ),
+                            )
+                        }
+                    }
+                } else {
+                    // 未开启时以微缩线性图标清晰标明该座支持的温控能力
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (capabilities.heat) {
+                            Icon(
+                                imageVector = RuiIcons.SeatHeat,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant.copy(alpha = if (selected) 0.90f else 0.64f),
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                        if (capabilities.vent) {
+                            Icon(
+                                imageVector = RuiIcons.SeatVent,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant.copy(alpha = if (selected) 0.90f else 0.64f),
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun SeatMapBottomBar(
+private fun SeatControlDock(
     capabilities: CabinCapabilities,
     comfortState: CabinComfortState,
-    selectedChannel: Pair<SeatPosition, SeatThermalMode>?,
+    selectedSeat: SeatPosition?,
     canRemoteControl: Boolean,
     busy: Boolean,
+    activeActionLabel: String,
     onSelectLevel: (SeatPosition, SeatThermalMode, Int) -> Unit,
     onTurnOffAllSeats: () -> Unit,
     onOpenCalibration: () -> Unit,
@@ -711,11 +969,11 @@ private fun SeatMapBottomBar(
 ) {
     val scheme = MaterialTheme.colorScheme
     val isDark = LocalDarkTheme.current
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = RoundedCornerShape(24.dp)
     val surfaceBrush = remember(scheme, isDark) { ruiTactileSurfaceBrush(scheme, isDark, elevated = true) }
     val borderBrush = remember(scheme, isDark) { ruiTactileBorderBrush(scheme, isDark) }
 
-    if (selectedChannel == null) {
+    if (selectedSeat == null) {
         Row(
             modifier = modifier
                 .clip(cardShape)
@@ -748,6 +1006,7 @@ private fun SeatMapBottomBar(
             Box(
                 modifier = Modifier
                     .height(40.dp)
+                    .ruiPressScale(calInteraction, pressedScale = 0.94f)
                     .clip(RoundedCornerShape(14.dp))
                     .background(scheme.secondaryContainer)
                     .clickable(
@@ -771,45 +1030,84 @@ private fun SeatMapBottomBar(
         return
     }
 
-    val (position, mode) = selectedChannel
-    val seatState = comfortState.seat(position)
-    val currentLevel = if (seatState.mode == mode && seatState.isActive) seatState.level.coerceIn(1, 3) else 0
-    val statusText = if (currentLevel > 0) "当前 ${currentLevel} 档" else "已关闭"
+    val seatState = comfortState.seat(selectedSeat)
+    val isHeat = seatState.isActive && seatState.mode == SeatThermalMode.Heat
+    val isVent = seatState.isActive && seatState.mode == SeatThermalMode.Vent
+    val isSelectedSeatBusy = busy && activeActionLabel.contains(selectedSeat.label)
+
+    val statusText = when {
+        isHeat -> "加热 ${seatState.level} 档"
+        isVent -> "通风 ${seatState.level} 档"
+        else -> "已关闭"
+    }
+    val statusBg = when {
+        isHeat -> seatHeatAccentColor(isDark).copy(alpha = if (isDark) 0.18f else 0.11f)
+        isVent -> seatVentAccentColor(isDark).copy(alpha = if (isDark) 0.18f else 0.11f)
+        else -> scheme.surfaceContainerHigh
+    }
+    val statusFg = when {
+        isHeat -> seatHeatAccentColor(isDark)
+        isVent -> seatVentAccentColor(isDark)
+        else -> scheme.onSurfaceVariant
+    }
 
     Column(
         modifier = modifier
             .clip(cardShape)
             .background(surfaceBrush)
             .border(0.75.dp, borderBrush, cardShape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.SpaceBetween,
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // 顶栏：当前聚焦座位名称 + 冷暖状态胶囊 + 全关 / 校准
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "${position.label} · 座椅${mode.label}",
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                text = "${selectedSeat.label}座椅",
+                style = MaterialTheme.typography.titleSmall.copy(
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                ),
                 color = scheme.onSurface,
                 maxLines = 1,
                 softWrap = false,
-                overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = statusText,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (currentLevel > 0) scheme.primary else scheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-                modifier = Modifier.weight(1f),
-            )
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(statusBg)
+                    .padding(horizontal = 8.dp, vertical = 2.5.dp),
+            ) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = statusFg,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            if (isSelectedSeatBusy) {
+                LoadingIndicator(
+                    modifier = Modifier.size(15.dp),
+                    color = statusFg,
+                )
+            }
+            Spacer(modifier = Modifier.weight(1f))
+
             if (comfortState.hasAnySeatActive && canRemoteControl) {
                 val offAllInteraction = remember { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
                         .heightIn(min = 32.dp)
+                        .ruiPressScale(offAllInteraction, pressedScale = 0.94f, enabled = !busy)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(scheme.surfaceContainerHigh)
                         .clickable(
                             interactionSource = offAllInteraction,
                             indication = null,
@@ -817,22 +1115,24 @@ private fun SeatMapBottomBar(
                             role = Role.Button,
                             onClick = onTurnOffAllSeats,
                         )
-                        .padding(horizontal = 6.dp),
+                        .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = "全部关闭",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (busy) scheme.onSurfaceVariant.copy(alpha = 0.45f) else scheme.primary,
+                        text = "全关",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                        color = if (busy) scheme.onSurfaceVariant.copy(alpha = 0.45f) else scheme.onSurface,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
             }
+
             val calInteraction = remember { MutableInteractionSource() }
             Box(
                 modifier = Modifier
                     .heightIn(min = 32.dp)
+                    .ruiPressScale(calInteraction, pressedScale = 0.94f)
                     .clickable(
                         interactionSource = calInteraction,
                         indication = null,
@@ -852,75 +1152,166 @@ private fun SeatMapBottomBar(
             }
         }
 
-        SeatGearSelectorRow(
-            currentLevel = currentLevel,
-            enabled = canRemoteControl && !busy,
-            onSelectLevel = { targetLevel ->
-                if (targetLevel != currentLevel) {
-                    onSelectLevel(position, mode, targetLevel)
+        // 直控区：同屏直接调节当前座位的「加热」与「通风」档位（单点直达，零来回切换）
+        AnimatedContent(
+            targetState = selectedSeat,
+            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(100)) },
+            label = "seatDockTargetSwitch",
+        ) { targetPos ->
+            val targetCap = capabilities.seat(targetPos)
+            val targetState = comfortState.seat(targetPos)
+            val heatLevel = if (targetState.isActive && targetState.mode == SeatThermalMode.Heat) {
+                targetState.level.coerceIn(1, 3)
+            } else {
+                0
+            }
+            val ventLevel = if (targetState.isActive && targetState.mode == SeatThermalMode.Vent) {
+                targetState.level.coerceIn(1, 3)
+            } else {
+                0
+            }
+            val rowControlsEnabled = canRemoteControl && !busy
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (targetCap.heat) {
+                    SeatThermalControlRow(
+                        mode = SeatThermalMode.Heat,
+                        icon = RuiIcons.SeatHeat,
+                        activeLevel = heatLevel,
+                        otherModeActive = ventLevel > 0,
+                        enabled = rowControlsEnabled,
+                        onSelectLevel = { lv ->
+                            if (lv != heatLevel) {
+                                onSelectLevel(targetPos, SeatThermalMode.Heat, lv)
+                            }
+                        },
+                    )
                 }
-            },
-        )
+                if (targetCap.vent) {
+                    SeatThermalControlRow(
+                        mode = SeatThermalMode.Vent,
+                        icon = RuiIcons.SeatVent,
+                        activeLevel = ventLevel,
+                        otherModeActive = heatLevel > 0,
+                        enabled = rowControlsEnabled,
+                        onSelectLevel = { lv ->
+                            if (lv != ventLevel) {
+                                onSelectLevel(targetPos, SeatThermalMode.Vent, lv)
+                            }
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun SeatGearSelectorRow(
-    currentLevel: Int,
+private fun SeatThermalControlRow(
+    mode: SeatThermalMode,
+    icon: ImageVector,
+    activeLevel: Int,
+    otherModeActive: Boolean,
     enabled: Boolean,
     onSelectLevel: (Int) -> Unit,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val levels = remember { listOf(0 to "关闭", 1 to "1档", 2 to "2档", 3 to "3档") }
+    val isDark = LocalDarkTheme.current
+    val isHeat = mode == SeatThermalMode.Heat
+    val activeFill = if (isHeat) seatHeatFillColor(isDark) else seatVentFillColor(isDark)
+    val accentTint = if (isHeat) seatHeatAccentColor(isDark) else seatVentAccentColor(isDark)
+    val levels = remember { listOf(0 to "关", 1 to "1档", 2 to "2档", 3 to "3档") }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+            .height(42.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        levels.forEachIndexed { idx, (lv, label) ->
-            val selected = currentLevel == lv
-            val shape = when (idx) {
-                0 -> RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp, topEnd = 6.dp, bottomEnd = 6.dp)
-                levels.lastIndex -> RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 14.dp, bottomEnd = 14.dp)
-                else -> RoundedCornerShape(6.dp)
-            }
-            val bg by animateColorAsState(
-                targetValue = if (selected) scheme.primary else scheme.surfaceContainerHigh,
-                animationSpec = tween(150),
-                label = "seatGearBg",
+        Row(
+            modifier = Modifier.width(56.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (activeLevel > 0) accentTint else scheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
             )
-            val fg by animateColorAsState(
-                targetValue = if (selected) scheme.onPrimary else scheme.onSurfaceVariant,
-                animationSpec = tween(150),
-                label = "seatGearFg",
+            Text(
+                text = mode.label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = if (activeLevel > 0) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = if (activeLevel > 0) accentTint else scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
             )
-            val interaction = remember { MutableInteractionSource() }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .alpha(if (enabled || selected) 1f else 0.52f)
-                    .clip(shape)
-                    .background(bg)
-                    .semantics { role = Role.RadioButton }
-                    .clickable(
-                        interactionSource = interaction,
-                        indication = null,
-                        enabled = enabled,
-                        onClick = { onSelectLevel(lv) },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = fg,
-                    maxLines = 1,
-                    softWrap = false,
+        }
+
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight(),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            levels.forEachIndexed { idx, (lv, label) ->
+                val isActiveGear = lv > 0 && activeLevel == lv
+                val isOffSelected = lv == 0 && activeLevel == 0 && !otherModeActive
+                val shape = when (idx) {
+                    0 -> RoundedCornerShape(topStart = 13.dp, bottomStart = 13.dp, topEnd = 6.dp, bottomEnd = 6.dp)
+                    levels.lastIndex -> RoundedCornerShape(topStart = 6.dp, bottomStart = 6.dp, topEnd = 13.dp, bottomEnd = 13.dp)
+                    else -> RoundedCornerShape(6.dp)
+                }
+                val bg by animateColorAsState(
+                    targetValue = when {
+                        isActiveGear -> activeFill
+                        isOffSelected -> scheme.surfaceContainerHighest
+                        else -> scheme.surfaceContainer
+                    },
+                    animationSpec = tween(150),
+                    label = "seatRowGearBg",
                 )
+                val fg by animateColorAsState(
+                    targetValue = when {
+                        isActiveGear -> Color.White
+                        isOffSelected -> scheme.onSurface
+                        else -> scheme.onSurfaceVariant
+                    },
+                    animationSpec = tween(150),
+                    label = "seatRowGearFg",
+                )
+                val interaction = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .alpha(if (enabled || isActiveGear) 1f else 0.50f)
+                        .ruiPressScale(interaction, pressedScale = 0.94f, enabled = enabled)
+                        .clip(shape)
+                        .background(bg)
+                        .semantics { role = Role.RadioButton }
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            enabled = enabled,
+                            onClick = { onSelectLevel(lv) },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (isActiveGear || isOffSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = fg,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }
@@ -950,7 +1341,7 @@ private fun CabinClimatePane(
     val scheme = MaterialTheme.colorScheme
     val isDark = LocalDarkTheme.current
 
-    val syncedTemp = (targetTempC ?: 24.0).coerceIn(16.0, 32.0)
+    val syncedTemp = snapClimateTempC(targetTempC ?: 24.0)
     val syncedFrontDefrost = capabilities.frontDefrost && frontDefrostOn
     val syncedAirPurify = capabilities.airPurify && airPurifyOn
 
@@ -983,14 +1374,19 @@ private fun CabinClimatePane(
         ) {
             Spacer(modifier = Modifier.height(2.dp))
 
-            // 顶部官方座舱中控视觉 + 大字温度读数
+            // 1. 顶部座舱状态与官方中控视觉
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(scheme.surfaceContainerHigh)
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     Box(
                         modifier = Modifier
@@ -1003,96 +1399,10 @@ private fun CabinClimatePane(
                             cabinTempC?.let { append("车内 ${String.format(Locale.US, "%.1f", it)}°C · ") }
                             append(if (isAcOn) "空调运行中" else "空调已关闭")
                         },
-                        style = MaterialTheme.typography.bodySmall,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
                         softWrap = false,
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                if (capabilities.supportsCustomClimateTemp) {
-                    // 温度步进主读数（轻点 0.5° / 按住连调）
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(22.dp, Alignment.CenterHorizontally),
-                    ) {
-                        CabinTempStepButton(
-                            icon = RuiIcons.Minus,
-                            contentDescription = "降低温度",
-                            enabled = targetTemp > 16.0,
-                            onStep = {
-                                val next = (targetTemp - 0.5).coerceIn(16.0, 32.0)
-                                if (next != targetTemp) {
-                                    RuiHaptics.tick(view)
-                                    targetTemp = next
-                                }
-                            },
-                        )
-                        Text(
-                            text = "${String.format(Locale.US, "%.1f", targetTemp)}°C",
-                            style = MaterialTheme.typography.displaySmall.copy(
-                                fontSize = 42.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = scheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                        CabinTempStepButton(
-                            icon = RuiIcons.Plus,
-                            contentDescription = "升高温度",
-                            enabled = targetTemp < 32.0,
-                            onStep = {
-                                val next = (targetTemp + 0.5).coerceIn(16.0, 32.0)
-                                if (next != targetTemp) {
-                                    RuiHaptics.tick(view)
-                                    targetTemp = next
-                                }
-                            },
-                        )
-                    }
-
-                    Slider(
-                        value = targetTemp.toFloat(),
-                        onValueChange = { raw ->
-                            val snapped = (raw * 2f).roundToInt() / 2.0
-                            if (abs(snapped - targetTemp) >= 0.25) {
-                                RuiHaptics.tick(view)
-                                targetTemp = snapped.coerceIn(16.0, 32.0)
-                            }
-                        },
-                        valueRange = 16f..32f,
-                        steps = 31,
-                        colors = SliderDefaults.colors(
-                            thumbColor = scheme.primary,
-                            activeTrackColor = scheme.primary,
-                            inactiveTrackColor = scheme.surfaceContainerHighest,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp),
-                    )
-                } else {
-                    Text(
-                        text = if (isAcOn) "空调已开启" else "空调已关闭",
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium),
-                        color = scheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = if (isLegacyV2) {
-                            "二代平台空调协议参数待适配，建议优先用首页「远程启动」"
-                        } else {
-                            "当前平台支持远程一键开关空调"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 2,
                     )
                 }
 
@@ -1106,8 +1416,53 @@ private fun CabinClimatePane(
                 )
             }
 
+            // 2. 温控主卡（自研冷暖精密滑块 + 5 点刻度标尺 + 步进旋钮，零 31 麻点噪声）
             if (capabilities.supportsCustomClimateTemp) {
-                // 运行时长选择
+                CabinTemperatureControlCard(
+                    targetTemp = targetTemp,
+                    onTempChange = { next ->
+                        val snapped = snapClimateTempC(next)
+                        if (abs(snapped - targetTemp) >= 0.25) {
+                            RuiHaptics.tick(view)
+                            targetTemp = snapped
+                        }
+                    },
+                )
+            } else {
+                val cardShape = RoundedCornerShape(22.dp)
+                val surfaceBrush = remember(scheme, isDark) { ruiTactileSurfaceBrush(scheme, isDark, elevated = true) }
+                val borderBrush = remember(scheme, isDark) { ruiTactileBorderBrush(scheme, isDark) }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(surfaceBrush)
+                        .border(0.75.dp, borderBrush, cardShape)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (isAcOn) "空调已开启" else "空调已关闭",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = if (isLegacyV2) {
+                            "二代平台空调协议参数待适配，建议优先用首页「远程启动」"
+                        } else {
+                            "当前平台支持远程一键开关空调"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 2,
+                    )
+                }
+            }
+
+            if (capabilities.supportsCustomClimateTemp) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         text = "运行时长",
@@ -1124,7 +1479,7 @@ private fun CabinClimatePane(
                 }
             }
 
-            // 极速温控与除霜净化芯片（严格按本车能力显示）
+            // 3. 极速温控与除霜净化芯片（严格按本车能力显示）
             val chipItems = buildList {
                 if (capabilities.quickCool) {
                     add(
@@ -1293,6 +1648,301 @@ private fun CabinClimatePane(
                     )
                 }
             }
+        }
+    }
+}
+
+/**
+ * 汽车级精密温度控制主卡：
+ * - 上段：左右 0.5°C 步进按钮 + 等宽大字温度读数 + 语义冷暖分区标签；
+ * - 中段：无麻点冷暖连续滑轨（冰蓝 → 舒适中性 → 暖橙渐变，双环旋钮跟手零断层，零阴影）；
+ * - 下段：5 点可点击快捷刻度标尺（16° / 20° / 24° / 28° / 32°）。
+ */
+@Composable
+private fun CabinTemperatureControlCard(
+    targetTemp: Double,
+    onTempChange: (Double) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
+    val cardShape = RoundedCornerShape(24.dp)
+    val surfaceBrush = remember(scheme, isDark) { ruiTactileSurfaceBrush(scheme, isDark, elevated = true) }
+    val borderBrush = remember(scheme, isDark) { ruiTactileBorderBrush(scheme, isDark) }
+    val tempFraction = climateTempFraction(targetTemp)
+    val thermalTint = interpolateClimateColor(tempFraction, isDark)
+    val zoneLabel = climateThermalZoneLabel(targetTemp)
+    val presetMarks = remember { listOf(16.0, 20.0, 24.0, 28.0, 32.0) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(surfaceBrush)
+            .border(0.75.dp, borderBrush, cardShape)
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // 1. 步进旋钮 + 大字温度 + 冷暖语义胶囊
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            CabinTempStepButton(
+                icon = RuiIcons.Minus,
+                contentDescription = "降低温度",
+                enabled = targetTemp > CLIMATE_MIN_TEMP_C,
+                onStep = { onTempChange(targetTemp - 0.5) },
+            )
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = String.format(Locale.US, "%.1f", targetTemp),
+                        style = MaterialTheme.typography.displaySmall.copy(
+                            fontSize = 40.sp,
+                            lineHeight = 44.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-1.0).sp,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = "°C",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(bottom = 5.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(thermalTint.copy(alpha = if (isDark) 0.18f else 0.12f))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = zoneLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = thermalTint,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+
+            CabinTempStepButton(
+                icon = RuiIcons.Plus,
+                contentDescription = "升高温度",
+                enabled = targetTemp < CLIMATE_MAX_TEMP_C,
+                onStep = { onTempChange(targetTemp + 0.5) },
+            )
+        }
+
+        // 2. 自研平滑冷暖温控轨道（零 31 颗密集刻度麻点、零阴影、水平跟手不抢垂直滚动）
+        CabinThermalSlider(
+            value = targetTemp,
+            onValueChange = onTempChange,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        // 3. 5 点精密刻度标尺（点击任意刻度直接跳至对应温度）
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            presetMarks.forEach { mark ->
+                val isClosest = abs(targetTemp - mark) <= 0.75
+                val markInteraction = remember(mark) { MutableInteractionSource() }
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(
+                            interactionSource = markInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = { onTempChange(mark) },
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = if (isClosest) 2.dp else 1.dp, height = 4.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isClosest) thermalTint else scheme.outlineVariant.copy(alpha = 0.65f),
+                            ),
+                    )
+                    Text(
+                        text = "${mark.roundToInt()}°",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.sp,
+                            fontWeight = if (isClosest) FontWeight.SemiBold else FontWeight.Normal,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = if (isClosest) scheme.onSurface else scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CabinThermalSlider(
+    value: Double,
+    onValueChange: (Double) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
+    val latestOnChange by rememberUpdatedState(onValueChange)
+
+    var widthPx by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(climateTempFraction(value)) }
+
+    val committedFraction = climateTempFraction(value)
+    val displayFraction = if (isDragging) dragFraction else committedFraction
+    val thumbDiameter by animateDpAsState(
+        targetValue = if (isDragging) 28.dp else 24.dp,
+        animationSpec = spring(dampingRatio = 0.74f, stiffness = 620f),
+        label = "climateThumbSize",
+    )
+
+    val coolColor = climateCoolColor(isDark)
+    val midColor = climateComfortColor(isDark)
+    val warmColor = climateWarmColor(isDark)
+    val activeTint = interpolateClimateColor(displayFraction, isDark)
+    val grooveColor = scheme.surfaceContainerHighest
+    val grooveOutline = scheme.outlineVariant.copy(alpha = if (isDark) 0.35f else 0.55f)
+    val thumbCenterColor = if (isDark) Color(0xFFF8FAFC) else Color.White
+
+    Box(
+        modifier = modifier
+            .height(44.dp)
+            .onSizeChanged { widthPx = it.width }
+            .semantics {
+                contentDescription = "目标温度 ${String.format(Locale.US, "%.1f", value)} 度，可左右拖动调节"
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { offset ->
+                        if (widthPx <= 0) return@detectTapGestures
+                        val padPx = 16.dp.toPx()
+                        val usable = (widthPx - padPx * 2f).coerceAtLeast(1f)
+                        val f = ((offset.x - padPx) / usable).coerceIn(0f, 1f)
+                        latestOnChange(climateTempFromFraction(f))
+                    },
+                )
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        if (widthPx <= 0) return@detectHorizontalDragGestures
+                        val padPx = 16.dp.toPx()
+                        val usable = (widthPx - padPx * 2f).coerceAtLeast(1f)
+                        val f = ((offset.x - padPx) / usable).coerceIn(0f, 1f)
+                        isDragging = true
+                        dragFraction = f
+                        latestOnChange(climateTempFromFraction(f))
+                    },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        if (widthPx <= 0) return@detectHorizontalDragGestures
+                        val padPx = 16.dp.toPx()
+                        val usable = (widthPx - padPx * 2f).coerceAtLeast(1f)
+                        val f = ((change.position.x - padPx) / usable).coerceIn(0f, 1f)
+                        dragFraction = f
+                        latestOnChange(climateTempFromFraction(f))
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val padX = 16.dp.toPx()
+            val trackLeft = padX
+            val trackRight = (size.width - padX).coerceAtLeast(trackLeft + 1f)
+            val trackW = trackRight - trackLeft
+            val trackH = 12.dp.toPx()
+            val trackTop = (size.height - trackH) / 2f
+            val cornerR = CornerRadius(trackH / 2f, trackH / 2f)
+
+            // 1. 柔和中性底轨 + 极细凹槽描边
+            drawRoundRect(
+                color = grooveColor,
+                topLeft = Offset(trackLeft, trackTop),
+                size = Size(trackW, trackH),
+                cornerRadius = cornerR,
+            )
+            drawRoundRect(
+                color = grooveOutline,
+                topLeft = Offset(trackLeft, trackTop),
+                size = Size(trackW, trackH),
+                cornerRadius = cornerR,
+                style = Stroke(width = 0.75.dp.toPx()),
+            )
+
+            // 2. 全轨冷暖物理光谱渐变，仅渲染至当前旋钮中心，绝不割裂断层
+            val thumbCenterX = trackLeft + trackW * displayFraction
+            val fillWidth = (thumbCenterX - trackLeft).coerceAtLeast(trackH)
+            val spectrumBrush = Brush.horizontalGradient(
+                colorStops = arrayOf(
+                    0.0f to coolColor,
+                    0.48f to midColor,
+                    1.0f to warmColor,
+                ),
+                startX = trackLeft,
+                endX = trackRight,
+            )
+            drawRoundRect(
+                brush = spectrumBrush,
+                topLeft = Offset(trackLeft, trackTop),
+                size = Size(fillWidth.coerceAtMost(trackW), trackH),
+                cornerRadius = cornerR,
+            )
+
+            // 3. 汽车级精密双环旋钮（零投影，外环颜色实时跟随当前温度色相）
+            val thumbRadius = thumbDiameter.toPx() / 2f
+            val thumbCenter = Offset(thumbCenterX, size.height / 2f)
+            drawCircle(
+                color = thumbCenterColor,
+                radius = thumbRadius,
+                center = thumbCenter,
+            )
+            drawCircle(
+                color = activeTint,
+                radius = thumbRadius - 1.5.dp.toPx(),
+                center = thumbCenter,
+                style = Stroke(width = 3.dp.toPx()),
+            )
+            drawCircle(
+                color = activeTint,
+                radius = 3.dp.toPx(),
+                center = thumbCenter,
+            )
         }
     }
 }
