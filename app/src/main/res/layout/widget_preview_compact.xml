@@ -28,30 +28,37 @@
         android:scaleType="fitCenter"
         android:src="@drawable/car_a9l_obsidian_black_widget" />
 
-    <TextView
-        android:layout_width="wrap_content"
+    <LinearLayout
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:maxLines="1"
-        android:text="1182 km"
-        android:textColor="@color/widget_preview_text"
-        android:textSize="24sp"
-        android:textStyle="bold" />
+        android:gravity="bottom"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:maxLines="1"
+            android:text="1182 km"
+            android:textColor="@color/widget_preview_text"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:maxLines="1"
+            android:text="已锁车"
+            android:textColor="@color/widget_preview_muted"
+            android:textSize="10sp" />
+    </LinearLayout>
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="1dp"
+        android:layout_marginTop="3dp"
         android:maxLines="1"
-        android:text="电 84% · 油 62%"
+        android:text="电 84%  ·  油 62%"
         android:textColor="@color/widget_preview_muted"
-        android:textSize="11sp" />
-
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="1dp"
-        android:maxLines="1"
-        android:text="已锁车"
-        android:textColor="@color/widget_preview_muted"
-        android:textSize="11sp" />
+        android:textSize="10sp" />
 </LinearLayout>

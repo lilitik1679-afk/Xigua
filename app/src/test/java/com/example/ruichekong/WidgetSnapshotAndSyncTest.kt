@@ -372,8 +372,8 @@ class WidgetSnapshotAndSyncTest {
                     if (h < 140f && scale > 1.15f) continue
                     val m = resolveDashboardMetrics(w, h, scale)
                     val fixedChrome = m.topDp + m.bottomWithDockDp + m.dockGapDp + m.dockHeightDp
-                    val leftColumn = (m.nameSp + m.rangeSp + m.parkSp) * scale * lineHeightFactor +
-                        m.nameRangeGapDp + m.rangeParkGapDp
+                    val leftColumn = (m.nameSp + m.rangeSp + m.energySp + m.parkSp) * scale * lineHeightFactor +
+                        m.nameRangeGapDp + m.rangeEnergyGapDp + m.energyParkGapDp
                     assertTrue(
                         "4x2 overflow at ${w}x${h}dp fontScale=$scale: needed=${fixedChrome + leftColumn}dp > ${h}dp",
                         fixedChrome + leftColumn <= h,
@@ -525,8 +525,23 @@ class WidgetSnapshotAndSyncTest {
         assertEquals("", formatWidgetEnergyLabel(phev.copy(socPercent = null, fuelPercent = null), compact = true))
         assertEquals("", formatWidgetEnergyLabel(phev.copy(socPercent = 105, fuelPercent = -1), compact = false))
 
-        // 4×2 顶栏能源字号与车名协调且不突破垂直预算
+        // 4×2 展厅微仪表油电行字号与车名协调且不突破垂直预算
         val metrics = resolveDashboardMetrics(340f, 168f, 1.0f)
-        assertTrue(metrics.energySp in 10..metrics.nameSp)
+        assertTrue(metrics.energySp in 9..metrics.nameSp)
+
+        // 按真实宽高比量化输出高清表面尺寸，严控单图 Binder 像素预算并保持精确圆角比例
+        val dashSpec = RuiWidgetVisualMath.resolveSurfacePixelSize(360f, 168f, 26f)
+        assertTrue(dashSpec.widthPx >= 380 && dashSpec.heightPx >= 170)
+        assertTrue(dashSpec.widthPx * dashSpec.heightPx <= 82_000)
+        assertTrue(kotlin.math.abs((dashSpec.widthPx.toFloat() / dashSpec.heightPx) - (360f / 168f)) < 0.06f)
+        assertTrue(dashSpec.cornerRadiusPx > 26f)
+
+        val stripSpec = RuiWidgetVisualMath.resolveSurfacePixelSize(360f, 64f, 24f)
+        assertTrue(stripSpec.widthPx <= 448 && stripSpec.heightPx >= 72)
+        assertTrue(stripSpec.widthPx * stripSpec.heightPx <= 82_000)
+
+        val compactSpec = RuiWidgetVisualMath.resolveSurfacePixelSize(160f, 160f, 26f)
+        assertEquals(compactSpec.widthPx, compactSpec.heightPx)
+        assertTrue(compactSpec.widthPx >= 260)
     }
 }

@@ -136,7 +136,7 @@ internal fun WidgetPreview(
     }
     val composer = remember(themed) { GlanceRemoteViews() }
     val notice = currentWidgetNotice(state.snapshot)
-    val shape = RoundedCornerShape(if (format == WidgetFormat.Strip) 22.dp else 24.dp)
+    val shape = RoundedCornerShape(if (format == WidgetFormat.Strip) 24.dp else 26.dp)
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         val stageWidth = maxWidth

@@ -73,7 +73,6 @@ import com.example.ruichekong.data.WidgetContentState
 import com.example.ruichekong.data.WidgetSurfaceStyle
 import com.example.ruichekong.data.WidgetTextTone
 import com.example.ruichekong.data.effectiveWidgetSlots
-import com.example.ruichekong.data.formatWidgetEnergyLabel
 import com.example.ruichekong.data.resolveDashboardMetrics
 import com.example.ruichekong.data.resolveStripSlotLimit
 import com.example.ruichekong.data.resolveWidgetActiveThermalTag
@@ -158,6 +157,9 @@ private data class WidgetVisualPalette(
     val error: ColorProvider,
     val activeTileBg: ColorProvider,
     val activeTileFg: ColorProvider,
+    val barFill: Color,
+    val barTrack: Color,
+    val barCharging: Color,
 )
 
 @Composable
@@ -168,6 +170,7 @@ private fun resolveWidgetVisualPalette(
     night: Boolean,
     oled: Boolean,
 ): WidgetVisualPalette {
+    val context = LocalContext.current
     val colors = GlanceTheme.colors
     val safeOpacity = RuiWidgetVisualMath.clampOpacityPercent(opacityPercent)
     val darkInk = RuiWidgetVisualMath.useDarkInkText(textTone, night)
@@ -175,6 +178,8 @@ private fun resolveWidgetVisualPalette(
     val useThemeNative = textTone == WidgetTextTone.Auto && !usesCustomSurface
 
     if (useThemeNative) {
+        val baseInk = colors.onSurface.getColor(context)
+        val chargingColor = colors.tertiary.getColor(context)
         return WidgetVisualPalette(
             surfaceStyle = surfaceStyle,
             opacityPercent = safeOpacity,
@@ -186,6 +191,9 @@ private fun resolveWidgetVisualPalette(
             error = colors.error,
             activeTileBg = colors.primary,
             activeTileFg = colors.onPrimary,
+            barFill = baseInk.copy(alpha = 0.86f),
+            barTrack = baseInk.copy(alpha = if (darkInk) 0.13f else 0.18f),
+            barCharging = chargingColor,
         )
     }
 
@@ -217,6 +225,9 @@ private fun resolveWidgetVisualPalette(
         error = ColorProvider(alertInk),
         activeTileBg = activeBg,
         activeTileFg = activeFg,
+        barFill = primaryInk.copy(alpha = 0.86f),
+        barTrack = primaryInk.copy(alpha = if (darkInk) 0.16f else 0.22f),
+        barCharging = greenInk,
     )
 }
 
@@ -245,18 +256,16 @@ internal fun WidgetCard(
             night = night,
             oled = oled,
         )
+        val cardCornerDp = if (strip) 24f else 26f
         val base = GlanceModifier.fillMaxSize().appWidgetBackground()
         val usesCustomSurface = RuiWidgetVisualMath.usesCustomSurfaceBitmap(surfaceStyle, opacityPercent)
-        val shapeBucket = when {
-            strip -> WidgetSurfaceShapeBucket.Strip
-            size.width < 220.dp -> WidgetSurfaceShapeBucket.Compact
-            else -> WidgetSurfaceShapeBucket.Dashboard
-        }
         val root = when {
             usesCustomSurface -> {
                 val dynamicBase = if (dynamic) GlanceTheme.colors.widgetBackground.getColor(context) else null
                 val surfaceBitmap = RuiWidgetSurfaceRenderer.renderCardSurface(
-                    bucket = shapeBucket,
+                    widthDp = size.width.value,
+                    heightDp = size.height.value,
+                    cornerDp = cardCornerDp,
                     style = surfaceStyle,
                     opacityPercent = opacityPercent,
                     night = night,
@@ -275,11 +284,11 @@ internal fun WidgetCard(
             )
             oled -> base.background(ImageProvider(R.drawable.rui_widget_oled_bg))
             dynamic -> base.background(
-                ImageProvider(R.drawable.rui_widget_tile_bg),
+                ImageProvider(R.drawable.rui_widget_dynamic_bg),
                 colorFilter = ColorFilter.tint(GlanceTheme.colors.widgetBackground),
             )
             else -> base.background(ImageProvider(R.drawable.rui_widget_showroom_bg))
-        }.cornerRadius(if (strip) 22.dp else 24.dp)
+        }.cornerRadius(cardCornerDp.dp)
         val card = if (interactive) {
             root.clickable(actionStartActivity(MainActivity.openControlIntent(context)), R.drawable.rui_widget_press)
         } else root
@@ -291,20 +300,17 @@ internal fun WidgetCard(
         val largeText = context.resources.configuration.fontScale >= 1.3f
         when {
             size.width < 220.dp && size.height < 96.dp -> {
-                val energyText = formatWidgetEnergyLabel(snapshot, compact = true)
-                val energyColor = if (snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging) {
-                    palette.tertiary
-                } else {
-                    palette.onSurfaceVariant
-                }
+                val hasEnergy = hasWidgetEnergyValues(snapshot)
                 Column(
                     card.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Range(snapshot, 17, palette)
-                    if (energyText.isNotEmpty() && notice.isEmpty()) {
-                        Label(energyText, 10, weight = FontWeight.Medium, color = energyColor)
+                    if (hasEnergy && notice.isEmpty()) {
+                        Spacer(GlanceModifier.height(2.dp))
+                        MiniEnergyStrip(snapshot, palette)
                     }
+                    Spacer(GlanceModifier.height(1.dp))
                     Label(notice.ifEmpty { snapshot.shortStatus }, 10, color = palette.onSurfaceVariant)
                 }
             }
@@ -334,7 +340,7 @@ internal fun WidgetCard(
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×1 快捷条（最多 3 键，左续航状态、中间整车全高居中、右侧控车键，支持展厅/液态玻璃/自定义透明材质）
+// 4×1 快捷条（最多 3 键，左续航状态、中间整车全高居中、右侧圆润控车键，支持展厅/液态玻璃/自定义透明材质）
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -424,7 +430,7 @@ private fun Strip(
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2×2 实车卡：留白、整车、续航与按动力类型区分的油/电量、停车状态
+// 2×2 实车卡：留白、整车、续航与停车状态同基线、底部融合主 App 同源胶囊油/电量刻度条
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -440,12 +446,7 @@ private fun Compact(
     val park = parkState(snapshot)
     val windows = summarizeWindowsState(snapshot.windowsState)
     val activeTag = resolveWidgetActiveThermalTag(snapshot)
-    val energyText = formatWidgetEnergyLabel(snapshot, compact = true)
-    val energyColor = if (snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging) {
-        palette.tertiary
-    } else {
-        palette.onSurfaceVariant
-    }
+    val hasEnergy = hasWidgetEnergyValues(snapshot)
     val statusText: String
     val statusColor: ColorProvider
     val statusWeight: FontWeight
@@ -453,9 +454,9 @@ private fun Compact(
         notice.isNotEmpty() -> { statusText = notice; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
         park.lockAlert -> { statusText = park.lock; statusColor = palette.error; statusWeight = FontWeight.Medium }
         park.windowAlert -> { statusText = park.window; statusColor = palette.error; statusWeight = FontWeight.Medium }
-        windows.isVentOnly -> { statusText = "车窗通风中"; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
+        windows.isVentOnly -> { statusText = "车窗通风"; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
         activeTag != null -> {
-            statusText = "${park.lock} · ${activeTag.first}"
+            statusText = activeTag.first
             statusColor = if (activeTag.second) palette.tertiary else palette.onSurface
             statusWeight = FontWeight.Medium
         }
@@ -480,34 +481,43 @@ private fun Compact(
             GlanceModifier
                 .fillMaxWidth()
                 .defaultWeight()
-                .padding(horizontal = 2.dp, vertical = if (narrow) 3.dp else 4.dp),
+                .padding(horizontal = 2.dp, vertical = if (narrow) 3.dp else 5.dp),
             contentAlignment = Alignment.Center,
         ) {
             Car(snapshot, GlanceModifier.fillMaxSize())
         }
-        Range(snapshot, if (narrow) 21 else 24, palette)
-        if (energyText.isNotEmpty()) {
-            Spacer(GlanceModifier.height(1.dp))
+        if (notice.isNotEmpty()) {
+            Range(snapshot, if (narrow) 21 else 23, palette)
+            Spacer(GlanceModifier.height(2.dp))
             Label(
-                text = energyText,
+                text = statusText,
                 size = if (narrow) 10 else 11,
-                weight = FontWeight.Medium,
-                color = energyColor,
+                weight = statusWeight,
+                color = statusColor,
+                maxLines = 2,
             )
+        } else {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom) {
+                Range(snapshot, if (narrow) 20 else 23, palette)
+                Spacer(GlanceModifier.defaultWeight())
+                Label(
+                    text = statusText,
+                    size = if (narrow) 10 else 11,
+                    modifier = GlanceModifier.padding(bottom = 2.dp),
+                    weight = statusWeight,
+                    color = statusColor,
+                )
+            }
+            if (hasEnergy) {
+                Spacer(GlanceModifier.height(if (narrow) 3.dp else 4.dp))
+                CompactEnergyGaugeRow(snapshot, narrow, palette)
+            }
         }
-        Spacer(GlanceModifier.height(1.dp))
-        Label(
-            text = statusText,
-            size = if (narrow) 10 else 11,
-            weight = statusWeight,
-            color = statusColor,
-            maxLines = if (notice.isEmpty()) 1 else 2,
-        )
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×2 主控卡：顶栏车名与油电量（无右上角时间），中区左续航状态、右整车全高陈列，底栏圆角控车坞
+// 4×2 主控卡：右上彻底留白、左车名/续航/展厅微仪表油电条/停车状态、右整车全高陈列、底栏圆润控车坞
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -524,41 +534,32 @@ private fun Dashboard(
     val size = LocalSize.current
     val m = resolveDashboardMetrics(size.width.value, size.height.value, fontScale)
     val park = parkState(snapshot)
-    val compactEnergy = size.width < 312.dp || fontScale >= 1.15f
-    val energyText = formatWidgetEnergyLabel(snapshot, compact = compactEnergy)
-    val showEnergy = energyText.isNotEmpty() && (notice.isEmpty() || notice.length <= 8)
-    val energyColor = if (snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging) {
-        palette.tertiary
-    } else {
-        palette.onSurfaceVariant
-    }
+    val hasEnergy = hasWidgetEnergyValues(snapshot)
+    val compactGauge = size.width < 300.dp || fontScale >= 1.2f
+    val tileCornerDp = (m.dockHeightDp / 2).coerceAtMost(20)
     val bottom = if (slots.isNotEmpty()) m.bottomWithDockDp.dp else m.bottomNoDockDp.dp
     Column(card.padding(start = m.insetDp.dp, end = m.insetDp.dp, top = m.topDp.dp, bottom = bottom)) {
-        Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Label(
-                text = notice.ifEmpty { snapshot.vehicleName },
-                size = m.nameSp,
-                modifier = GlanceModifier.defaultWeight(),
-                weight = FontWeight.Medium,
-                color = palette.onSurface,
-                maxLines = 1,
-            )
-            if (showEnergy) {
-                Spacer(GlanceModifier.width(8.dp))
-                Label(
-                    text = energyText,
-                    size = m.energySp,
-                    weight = FontWeight.Medium,
-                    color = energyColor,
-                    maxLines = 1,
-                )
-            }
-        }
-        if (m.nameRangeGapDp > 0) Spacer(GlanceModifier.height(m.nameRangeGapDp.dp))
         Row(GlanceModifier.fillMaxWidth().defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
             Column(verticalAlignment = Alignment.CenterVertically) {
+                Label(
+                    text = notice.ifEmpty { snapshot.vehicleName },
+                    size = m.nameSp,
+                    weight = FontWeight.Medium,
+                    color = palette.onSurface,
+                    maxLines = 1,
+                )
+                if (m.nameRangeGapDp > 0) Spacer(GlanceModifier.height(m.nameRangeGapDp.dp))
                 Range(snapshot, m.rangeSp, palette)
-                if (m.rangeParkGapDp > 0) Spacer(GlanceModifier.height(m.rangeParkGapDp.dp))
+                if (hasEnergy) {
+                    if (m.rangeEnergyGapDp > 0) Spacer(GlanceModifier.height(m.rangeEnergyGapDp.dp))
+                    DashboardEnergyGaugeRow(
+                        snapshot = snapshot,
+                        textSize = m.energySp,
+                        compact = compactGauge,
+                        palette = palette,
+                    )
+                }
+                if (m.energyParkGapDp > 0) Spacer(GlanceModifier.height(m.energyParkGapDp.dp))
                 ParkLine(snapshot, park, m.parkSp, palette)
             }
             Spacer(GlanceModifier.width(8.dp))
@@ -578,12 +579,205 @@ private fun Dashboard(
                         snapshot = snapshot,
                         slot = slot,
                         modifier = GlanceModifier.defaultWeight().height(m.dockHeightDp.dp),
+                        cornerDp = tileCornerDp,
                         interactive = interactive,
                         palette = palette,
                         showLabel = false,
                         busy = busySlotId == slot.id,
                     )
                 }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 展厅同源油量/电量微仪表构件（与主 App EnergyLevelBar 保持一致的胶囊刻度视觉语言）
+// ---------------------------------------------------------------------------------------------
+
+private fun hasWidgetEnergyValues(snapshot: CachedWidgetSnapshot): Boolean {
+    val soc = snapshot.socPercent?.takeIf { it in 0..100 }
+    val fuel = snapshot.fuelPercent?.takeIf { it in 0..100 }
+    return when (snapshot.powertrain) {
+        PowertrainType.ICE -> fuel != null
+        PowertrainType.BEV -> soc != null
+        PowertrainType.PHEV -> soc != null || fuel != null
+    }
+}
+
+@Composable
+private fun EnergyCapsuleBar(
+    percent: Int,
+    charging: Boolean,
+    palette: WidgetVisualPalette,
+    modifier: GlanceModifier,
+    widthPx: Int = 128,
+) {
+    val barHeightPx = if (charging) 14 else 10
+    val bitmap = RuiWidgetSurfaceRenderer.renderEnergyBar(
+        percent = percent,
+        fillColor = if (charging) palette.barCharging else palette.barFill,
+        trackColor = palette.barTrack,
+        charging = charging,
+        widthPx = widthPx,
+        heightPx = barHeightPx,
+    )
+    Image(
+        provider = ImageProvider(bitmap),
+        contentDescription = null,
+        modifier = modifier.height(if (charging) 5.5.dp else 4.dp),
+        contentScale = ContentScale.FillBounds,
+    )
+}
+
+@Composable
+private fun DashboardEnergyGaugeRow(
+    snapshot: CachedWidgetSnapshot,
+    textSize: Int,
+    compact: Boolean,
+    palette: WidgetVisualPalette,
+) {
+    val soc = snapshot.socPercent?.takeIf { it in 0..100 }
+    val fuel = snapshot.fuelPercent?.takeIf { it in 0..100 }
+    val isCharging = snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging
+    val evTextColor = if (isCharging) palette.tertiary else palette.onSurfaceVariant
+
+    when {
+        snapshot.powertrain == PowertrainType.PHEV && soc != null && fuel != null -> {
+            val barWidth = if (compact) 20.dp else 28.dp
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("电 $soc%", textSize, weight = FontWeight.Medium, color = evTextColor)
+                Spacer(GlanceModifier.width(4.dp))
+                EnergyCapsuleBar(
+                    percent = soc,
+                    charging = isCharging,
+                    palette = palette,
+                    modifier = GlanceModifier.width(barWidth),
+                    widthPx = 96,
+                )
+                Spacer(GlanceModifier.width(if (compact) 6.dp else 8.dp))
+                Label("油 $fuel%", textSize, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
+                Spacer(GlanceModifier.width(4.dp))
+                EnergyCapsuleBar(
+                    percent = fuel,
+                    charging = false,
+                    palette = palette,
+                    modifier = GlanceModifier.width(barWidth),
+                    widthPx = 96,
+                )
+            }
+        }
+        snapshot.powertrain != PowertrainType.ICE && soc != null -> {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("电量 $soc%", textSize, weight = FontWeight.Medium, color = evTextColor)
+                Spacer(GlanceModifier.width(6.dp))
+                EnergyCapsuleBar(
+                    percent = soc,
+                    charging = isCharging,
+                    palette = palette,
+                    modifier = GlanceModifier.width(if (compact) 44.dp else 58.dp),
+                    widthPx = 144,
+                )
+            }
+        }
+        fuel != null -> {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Label("油量 $fuel%", textSize, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
+                Spacer(GlanceModifier.width(6.dp))
+                EnergyCapsuleBar(
+                    percent = fuel,
+                    charging = false,
+                    palette = palette,
+                    modifier = GlanceModifier.width(if (compact) 44.dp else 58.dp),
+                    widthPx = 144,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactEnergyGaugeRow(
+    snapshot: CachedWidgetSnapshot,
+    narrow: Boolean,
+    palette: WidgetVisualPalette,
+) {
+    val soc = snapshot.socPercent?.takeIf { it in 0..100 }
+    val fuel = snapshot.fuelPercent?.takeIf { it in 0..100 }
+    val isCharging = snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging
+    val evTextColor = if (isCharging) palette.tertiary else palette.onSurfaceVariant
+    val fontSize = if (narrow) 10 else 10
+
+    when {
+        snapshot.powertrain == PowertrainType.PHEV && soc != null && fuel != null -> {
+            if (narrow) {
+                Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Label("电 $soc%", fontSize, weight = FontWeight.Medium, color = evTextColor)
+                    Spacer(GlanceModifier.width(4.dp))
+                    EnergyCapsuleBar(soc, isCharging, palette, GlanceModifier.defaultWeight(), widthPx = 72)
+                    Spacer(GlanceModifier.width(6.dp))
+                    Label("油 $fuel%", fontSize, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
+                    Spacer(GlanceModifier.width(4.dp))
+                    EnergyCapsuleBar(fuel, false, palette, GlanceModifier.defaultWeight(), widthPx = 72)
+                }
+            } else {
+                Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(GlanceModifier.defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
+                        Label("电 $soc%", fontSize, weight = FontWeight.Medium, color = evTextColor)
+                        Spacer(GlanceModifier.width(4.dp))
+                        EnergyCapsuleBar(soc, isCharging, palette, GlanceModifier.defaultWeight(), widthPx = 88)
+                    }
+                    Spacer(GlanceModifier.width(8.dp))
+                    Row(GlanceModifier.defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
+                        Label("油 $fuel%", fontSize, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
+                        Spacer(GlanceModifier.width(4.dp))
+                        EnergyCapsuleBar(fuel, false, palette, GlanceModifier.defaultWeight(), widthPx = 88)
+                    }
+                }
+            }
+        }
+        snapshot.powertrain != PowertrainType.ICE && soc != null -> {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                EnergyCapsuleBar(soc, isCharging, palette, GlanceModifier.defaultWeight(), widthPx = 144)
+                Spacer(GlanceModifier.width(7.dp))
+                Label("电量 $soc%", fontSize, weight = FontWeight.Medium, color = evTextColor)
+            }
+        }
+        fuel != null -> {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                EnergyCapsuleBar(fuel, false, palette, GlanceModifier.defaultWeight(), widthPx = 144)
+                Spacer(GlanceModifier.width(7.dp))
+                Label("油量 $fuel%", fontSize, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniEnergyStrip(
+    snapshot: CachedWidgetSnapshot,
+    palette: WidgetVisualPalette,
+) {
+    val soc = snapshot.socPercent?.takeIf { it in 0..100 }
+    val fuel = snapshot.fuelPercent?.takeIf { it in 0..100 }
+    val isCharging = snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging
+    val evTextColor = if (isCharging) palette.tertiary else palette.onSurfaceVariant
+    when {
+        snapshot.powertrain == PowertrainType.PHEV && soc != null && fuel != null -> {
+            Label("电 $soc% · 油 $fuel%", 10, weight = FontWeight.Medium, color = evTextColor)
+        }
+        snapshot.powertrain != PowertrainType.ICE && soc != null -> {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                EnergyCapsuleBar(soc, isCharging, palette, GlanceModifier.defaultWeight(), widthPx = 96)
+                Spacer(GlanceModifier.width(5.dp))
+                Label("电 $soc%", 10, weight = FontWeight.Medium, color = evTextColor)
+            }
+        }
+        fuel != null -> {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                EnergyCapsuleBar(fuel, false, palette, GlanceModifier.defaultWeight(), widthPx = 96)
+                Spacer(GlanceModifier.width(5.dp))
+                Label("油 $fuel%", 10, weight = FontWeight.Medium, color = palette.onSurfaceVariant)
             }
         }
     }
@@ -685,27 +879,39 @@ private fun ParkLine(
 }
 
 @Composable
-private fun GlanceModifier.idleTileBackground(palette: WidgetVisualPalette): GlanceModifier {
+private fun GlanceModifier.idleTileBackground(
+    palette: WidgetVisualPalette,
+    shape: WidgetGlassTileShape,
+    cornerDp: Int,
+): GlanceModifier {
+    val drawableRes = if (shape == WidgetGlassTileShape.Wide) R.drawable.rui_widget_tile_bg else R.drawable.rui_widget_strip_btn_bg
     val usesCustom = RuiWidgetVisualMath.usesCustomSurfaceBitmap(palette.surfaceStyle, palette.opacityPercent)
     if (!usesCustom) {
         val baseColor = if (palette.oled) ColorProvider(R.color.widget_oled_tile) else GlanceTheme.colors.secondaryContainer
-        return background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(baseColor))
+        return background(ImageProvider(drawableRes), colorFilter = ColorFilter.tint(baseColor)).cornerRadius(cornerDp.dp)
     }
     if (palette.surfaceStyle == WidgetSurfaceStyle.LiquidGlass) {
         val glassTile = RuiWidgetSurfaceRenderer.renderGlassTile(
+            shape = shape,
             style = palette.surfaceStyle,
             opacityPercent = palette.opacityPercent,
             darkInk = palette.darkInk,
         )
-        return background(ImageProvider(glassTile), contentScale = ContentScale.FillBounds)
+        return background(ImageProvider(glassTile), contentScale = ContentScale.FillBounds).cornerRadius(cornerDp.dp)
     }
     val alpha = RuiWidgetVisualMath.tileSurfaceAlpha(palette.surfaceStyle, palette.opacityPercent, palette.darkInk)
     val tint = if (palette.darkInk) Color(0xFFFFFFFF).copy(alpha = alpha) else Color(0xFF1F242D).copy(alpha = alpha)
-    return background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(ColorProvider(tint)))
+    return background(ImageProvider(drawableRes), colorFilter = ColorFilter.tint(ColorProvider(tint))).cornerRadius(cornerDp.dp)
 }
 
-private fun GlanceModifier.activeTileBackground(color: ColorProvider): GlanceModifier =
-    background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(color))
+private fun GlanceModifier.activeTileBackground(
+    color: ColorProvider,
+    shape: WidgetGlassTileShape,
+    cornerDp: Int,
+): GlanceModifier {
+    val drawableRes = if (shape == WidgetGlassTileShape.Wide) R.drawable.rui_widget_tile_bg else R.drawable.rui_widget_strip_btn_bg
+    return background(ImageProvider(drawableRes), colorFilter = ColorFilter.tint(color)).cornerRadius(cornerDp.dp)
+}
 
 @Composable
 internal fun Label(
@@ -794,7 +1000,7 @@ private fun isSlotActive(slot: QuickControlSlot, snapshot: CachedWidgetSnapshot)
         QuickControlSlot.Windows, QuickControlSlot.FindCar -> false
     }
 
-/** 4×1 长条控车键：与 4×2 统一激活态视觉，液态玻璃下自动切换晶透玻璃按键。 */
+/** 4×1 长条控车键：圆润方圆角（18dp）+ 等比高清玻璃底板，与 4×2 统一激活态视觉。 */
 @Composable
 private fun DockButton(
     snapshot: CachedWidgetSnapshot,
@@ -808,8 +1014,13 @@ private fun DockButton(
     val active = isSlotActive(slot, snapshot)
     val label = if (busy) "正在${command.label}" else command.label
     val foreground = if (active) palette.activeTileFg else palette.onSurface
-    val tile = (if (active) modifier.activeTileBackground(palette.activeTileBg) else modifier.idleTileBackground(palette))
-        .widgetCommand(command, snapshot, interactive)
+    val tile = (
+        if (active) {
+            modifier.activeTileBackground(palette.activeTileBg, WidgetGlassTileShape.Square, cornerDp = 18)
+        } else {
+            modifier.idleTileBackground(palette, WidgetGlassTileShape.Square, cornerDp = 18)
+        }
+        ).widgetCommand(command, snapshot, interactive)
     Box(tile.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         if (busy) {
             CircularProgressIndicator(GlanceModifier.size(18.dp), color = foreground)
@@ -819,12 +1030,13 @@ private fun DockButton(
     }
 }
 
-/** 4×2 圆角瓷砖/玻璃控车键：开启态高对比实心，静置态匹配卡片材质，执行中内联转圈。 */
+/** 4×2 圆润瓷砖/玻璃控车键（20dp 柔圆角）：开启态高对比实心，静置态匹配卡片材质，执行中内联转圈。 */
 @Composable
 private fun TactileDockButton(
     snapshot: CachedWidgetSnapshot,
     slot: QuickControlSlot,
     modifier: GlanceModifier,
+    cornerDp: Int = 20,
     interactive: Boolean,
     palette: WidgetVisualPalette,
     showLabel: Boolean,
@@ -834,8 +1046,13 @@ private fun TactileDockButton(
     val active = isSlotActive(slot, snapshot)
     val foreground = if (active) palette.activeTileFg else palette.onSurface
     val caption = if (active) palette.activeTileFg else palette.onSurfaceVariant
-    val tile = (if (active) modifier.activeTileBackground(palette.activeTileBg) else modifier.idleTileBackground(palette))
-        .widgetCommand(command, snapshot, interactive)
+    val tile = (
+        if (active) {
+            modifier.activeTileBackground(palette.activeTileBg, WidgetGlassTileShape.Wide, cornerDp = cornerDp)
+        } else {
+            modifier.idleTileBackground(palette, WidgetGlassTileShape.Wide, cornerDp = cornerDp)
+        }
+        ).widgetCommand(command, snapshot, interactive)
     Column(
         tile.semantics { contentDescription = if (busy) "正在${command.label}" else command.label },
         verticalAlignment = Alignment.CenterVertically,

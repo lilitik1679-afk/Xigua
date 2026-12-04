@@ -97,10 +97,11 @@ internal data class DashboardLayoutMetrics(
     val bottomWithDockDp: Int,
     val bottomNoDockDp: Int,
     val nameSp: Int,
-    val energySp: Int,
     val nameRangeGapDp: Int,
     val rangeSp: Int,
-    val rangeParkGapDp: Int,
+    val rangeEnergyGapDp: Int,
+    val energySp: Int,
+    val energyParkGapDp: Int,
     val parkSp: Int,
     val dockGapDp: Int,
     val dockHeightDp: Int,
@@ -109,7 +110,7 @@ internal data class DashboardLayoutMetrics(
 /**
  * 结合卡片真实高度与系统字体缩放系数计算 4×2 主控卡的垂直尺寸，
  * 保证在 Flyme Aicy / HyperOS / OriginOS / ColorOS 等 126–184dp 卡片及大字体下，
- * 「顶栏车名与油电量 + 续航 + 已锁车/车窗状态 + 控车坞」始终完整显示、零裁切。
+ * 左侧「车名 + 续航 + 展厅微仪表油电条 + 停车状态」与底栏圆润控车坞始终完整显示、零裁切。
  */
 internal fun resolveDashboardMetrics(
     widthDp: Float,
@@ -120,47 +121,50 @@ internal fun resolveDashboardMetrics(
     val effectiveHeight = heightDp / safeScale
     val wide = widthDp >= 280f
     return when {
-        effectiveHeight >= 180f -> DashboardLayoutMetrics(
+        effectiveHeight >= 176f -> DashboardLayoutMetrics(
             insetDp = if (wide) 16 else 13,
-            topDp = 12,
-            bottomWithDockDp = 11,
+            topDp = 11,
+            bottomWithDockDp = 10,
             bottomNoDockDp = 13,
-            nameSp = if (wide) 13 else 12,
-            energySp = if (wide) 12 else 11,
-            nameRangeGapDp = 4,
-            rangeSp = if (wide) 29 else 26,
-            rangeParkGapDp = 3,
-            parkSp = 12,
-            dockGapDp = 8,
-            dockHeightDp = 46,
+            nameSp = 12,
+            nameRangeGapDp = 1,
+            rangeSp = if (wide) 26 else 23,
+            rangeEnergyGapDp = 3,
+            energySp = 11,
+            energyParkGapDp = 3,
+            parkSp = 11,
+            dockGapDp = 7,
+            dockHeightDp = 44,
         )
         effectiveHeight >= 146f -> DashboardLayoutMetrics(
             insetDp = if (wide) 15 else 13,
-            topDp = 10,
-            bottomWithDockDp = 9,
-            bottomNoDockDp = 12,
-            nameSp = 12,
-            energySp = 11,
-            nameRangeGapDp = 2,
-            rangeSp = if (wide) 25 else 22,
-            rangeParkGapDp = 2,
-            parkSp = 11,
+            topDp = 8,
+            bottomWithDockDp = 8,
+            bottomNoDockDp = 11,
+            nameSp = 11,
+            nameRangeGapDp = 0,
+            rangeSp = if (wide) 22 else 20,
+            rangeEnergyGapDp = 2,
+            energySp = 10,
+            energyParkGapDp = 2,
+            parkSp = 10,
             dockGapDp = 6,
-            dockHeightDp = 42,
+            dockHeightDp = 40,
         )
         else -> DashboardLayoutMetrics(
             insetDp = if (wide) 14 else 12,
-            topDp = 7,
-            bottomWithDockDp = 7,
-            bottomNoDockDp = 9,
-            nameSp = 11,
-            energySp = 10,
+            topDp = 5,
+            bottomWithDockDp = 5,
+            bottomNoDockDp = 8,
+            nameSp = 10,
             nameRangeGapDp = 0,
-            rangeSp = 20,
-            rangeParkGapDp = 1,
-            parkSp = 10,
+            rangeSp = 17,
+            rangeEnergyGapDp = 0,
+            energySp = 9,
+            energyParkGapDp = 1,
+            parkSp = 9,
             dockGapDp = 4,
-            dockHeightDp = 38,
+            dockHeightDp = 34,
         )
     }
 }
