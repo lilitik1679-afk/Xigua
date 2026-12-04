@@ -1,5 +1,8 @@
 package com.example.ruichekong.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -45,8 +48,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.example.ruichekong.data.RuiAnnouncementKind
+import com.example.ruichekong.data.RuiAnnouncements
 import com.example.ruichekong.data.RuiUiState
+import com.example.ruichekong.data.RuiUserSettings
 import com.example.ruichekong.data.VehicleRepository
+import com.example.ruichekong.ui.components.RuiMandatoryDisclaimerGate
+import com.example.ruichekong.ui.components.RuiNoticeAnnouncementDialog
 import com.example.ruichekong.ui.components.findLifecycleOwner
 import com.example.ruichekong.ui.components.glass.LocalRuiOverlayHost
 import com.example.ruichekong.ui.components.glass.RuiBottomTabItem
@@ -77,6 +85,19 @@ private enum class RuiSubPage {
     TripFootprint,
 }
 
+private data class StartupGateSnapshot(
+    val initialized: Boolean = false,
+    val acceptedDisclaimerVersion: Int = RuiAnnouncements.DISCLAIMER_VERSION,
+    val dismissedAnnouncementIds: Set<String> = emptySet(),
+    val startupPermissionPrompted: Boolean = true,
+)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 @Composable
 fun RuiAppShell(
     modifier: Modifier = Modifier,
@@ -101,20 +122,40 @@ fun RuiAppShell(
         lifecycleOwner?.lifecycle?.addObserver(observer)
         onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
     }
-    // 仅监听首次启动权限引导所需的两个轻量标记，避免高频车况刷新带动根壳层重组
-    val startupPermFlow = remember(repository) {
+    // 仅监听首次免责门禁、系统公告与启动保活引导所需的轻量状态，避免高频车况刷新带动根壳层重组
+    val startupGateFlow = remember(repository) {
         repository?.uiState
-            ?.map { s -> s.isInitialized to s.settings.startupPermissionPrompted }
+            ?.map { s ->
+                StartupGateSnapshot(
+                    initialized = s.isInitialized,
+                    acceptedDisclaimerVersion = s.settings.acceptedDisclaimerVersion,
+                    dismissedAnnouncementIds = s.settings.dismissedAnnouncementIds,
+                    startupPermissionPrompted = s.settings.startupPermissionPrompted,
+                )
+            }
             ?.distinctUntilChanged()
     }
-    val startupPermState by if (startupPermFlow != null) {
-        startupPermFlow.collectAsState(initial = false to true)
+    val startupGate by if (startupGateFlow != null) {
+        startupGateFlow.collectAsState(initial = StartupGateSnapshot())
     } else {
-        remember { mutableStateOf(false to true) }
+        remember { mutableStateOf(StartupGateSnapshot()) }
+    }
+    val pendingAnnouncement = remember(startupGate) {
+        if (!startupGate.initialized) {
+            null
+        } else {
+            RuiAnnouncements.pendingStartupAnnouncement(
+                settings = RuiUserSettings(
+                    acceptedDisclaimerVersion = startupGate.acceptedDisclaimerVersion,
+                    dismissedAnnouncementIds = startupGate.dismissedAnnouncementIds,
+                ),
+            )
+        }
     }
     val showStartupPermissionDialog = repository != null &&
-        startupPermState.first &&
-        !startupPermState.second &&
+        startupGate.initialized &&
+        pendingAnnouncement == null &&
+        !startupGate.startupPermissionPrompted &&
         !ignoringBattery
 
     // 跨 Tab 保留列表滚动状态
@@ -234,6 +275,38 @@ fun RuiAppShell(
 
             // 同窗口顶层弹窗宿主
             RuiOverlayHost(state = overlayHostState)
+
+            when (val activeAnnouncement = pendingAnnouncement) {
+                null -> Unit
+                else -> when (activeAnnouncement.kind) {
+                    RuiAnnouncementKind.MandatoryDisclaimer -> {
+                        RuiMandatoryDisclaimerGate(
+                            announcement = activeAnnouncement,
+                            onAgree = {
+                                repository?.diagnosticLogger?.info("NOTICE", "disclaimer accepted v=${activeAnnouncement.version}")
+                                repository?.updateSettings { cur ->
+                                    cur.copy(acceptedDisclaimerVersion = activeAnnouncement.version)
+                                }
+                            },
+                            onDecline = {
+                                repository?.diagnosticLogger?.info("NOTICE", "disclaimer declined -> exit")
+                                context.findActivity()?.finishAffinity()
+                            },
+                        )
+                    }
+                    RuiAnnouncementKind.Notice -> {
+                        RuiNoticeAnnouncementDialog(
+                            announcement = activeAnnouncement,
+                            onDismiss = {
+                                repository?.diagnosticLogger?.info("NOTICE", "notice dismissed id=${activeAnnouncement.id}")
+                                repository?.updateSettings { cur ->
+                                    cur.copy(dismissedAnnouncementIds = cur.dismissedAnnouncementIds + activeAnnouncement.id)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
 
             if (showStartupPermissionDialog) {
                 StartupPermissionPromptDialog(

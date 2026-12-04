@@ -1995,6 +1995,8 @@ data class RuiUserSettings(
     val deniedSeatChannels: Map<String, Set<String>> = emptyMap(),
     val carModelOverrides: Map<String, CarModelPreset> = emptyMap(),
     val startupPermissionPrompted: Boolean = false,
+    val acceptedDisclaimerVersion: Int = 0,
+    val dismissedAnnouncementIds: Set<String> = emptySet(),
 )
 
 @Immutable

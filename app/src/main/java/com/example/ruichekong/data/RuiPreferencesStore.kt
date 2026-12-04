@@ -318,6 +318,8 @@ class RuiPreferencesStore(context: Context) {
         val DeniedSeatChannelsJson = stringPreferencesKey("denied_seat_channels_json")
         val CarModelOverridesJson = stringPreferencesKey("car_model_overrides_json")
         val StartupPermissionPrompted = booleanPreferencesKey("startup_permission_prompted")
+        val AcceptedDisclaimerVersion = intPreferencesKey("accepted_disclaimer_version")
+        val DismissedAnnouncementIds = stringPreferencesKey("dismissed_announcement_ids")
     }
 
     val settingsFlow: Flow<RuiUserSettings> = dataStore.data.map { prefs ->
@@ -346,6 +348,16 @@ class RuiPreferencesStore(context: Context) {
             prefs[Keys.CarHeroDisplayModeKey] = updated.carHeroDisplayMode.name
             prefs[Keys.HomeMapStyleKey] = updated.homeMapStyle.name
             prefs[Keys.StartupPermissionPrompted] = updated.startupPermissionPrompted
+            prefs[Keys.AcceptedDisclaimerVersion] = updated.acceptedDisclaimerVersion
+            val cleanedDismissed = updated.dismissedAnnouncementIds
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            if (cleanedDismissed.isEmpty()) {
+                prefs.remove(Keys.DismissedAnnouncementIds)
+            } else {
+                prefs[Keys.DismissedAnnouncementIds] = cleanedDismissed.joinToString(",")
+            }
             if (updated.customVehicleNames.isEmpty()) {
                 prefs.remove(Keys.CustomVehicleNamesJson)
             } else {
@@ -868,6 +880,12 @@ class RuiPreferencesStore(context: Context) {
                 }
             }.getOrDefault(emptyMap())
         } ?: emptyMap()
+        val dismissedAnnouncementIds = prefs[Keys.DismissedAnnouncementIds]
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            ?: emptySet()
         return RuiUserSettings(
             confirmHighRiskActions = prefs[Keys.ConfirmHighRisk] ?: false,
             rangeStandard = rangeStd,
@@ -888,6 +906,8 @@ class RuiPreferencesStore(context: Context) {
             deniedSeatChannels = deniedSeatChannels,
             carModelOverrides = carModelOverrides,
             startupPermissionPrompted = prefs[Keys.StartupPermissionPrompted] ?: false,
+            acceptedDisclaimerVersion = prefs[Keys.AcceptedDisclaimerVersion] ?: 0,
+            dismissedAnnouncementIds = dismissedAnnouncementIds,
         )
     }
 

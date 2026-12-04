@@ -5,11 +5,15 @@ import com.chery.sdk.PlatformKind
 import com.chery.sdk.VehicleState
 import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
+import com.example.ruichekong.data.RuiAnnouncement
+import com.example.ruichekong.data.RuiAnnouncementKind
+import com.example.ruichekong.data.RuiAnnouncementSection
+import com.example.ruichekong.data.RuiAnnouncements
+import com.example.ruichekong.data.RuiUserSettings
 import com.example.ruichekong.data.TripTrackPoint
-import com.example.ruichekong.ui.components.RuiMiniMapThemeVariant
-import com.example.ruichekong.ui.components.RuiTripMapMath
 import com.example.ruichekong.data.buildSanitizedTripSchemaReport
 import com.example.ruichekong.data.buildTripWeekCalendar
+import com.example.ruichekong.data.computeTrackDistanceKm
 import com.example.ruichekong.data.demoTripFootprintState
 import com.example.ruichekong.data.estimateTripCo2SavedKg
 import com.example.ruichekong.data.estimateTripCostYuan
@@ -29,6 +33,8 @@ import com.example.ruichekong.data.parseTripTrackPoints
 import com.example.ruichekong.data.shiftChinaDateKey
 import com.example.ruichekong.data.simplifyChinesePlaceDisplay
 import com.example.ruichekong.data.summarizeTripPeriod
+import com.example.ruichekong.ui.components.RuiMiniMapThemeVariant
+import com.example.ruichekong.ui.components.RuiTripMapMath
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -318,8 +324,8 @@ class TripFootprintTest {
         assertEquals(1, parsed.size)
         val item = parsed.first()
         assertEquals("2026-12-03", item.dateKey)
-        assertEquals("弋江区 · 滨江大道", item.startLabel)
-        assertEquals("镜湖区 · 中山南路", item.endLabel)
+        assertEquals("弋江区 滨江大道", item.startLabel)
+        assertEquals("镜湖区 中山南路", item.endLabel)
         assertEquals(2, item.effectiveMapPoints.size)
         assertEquals(1, item.rapidAccelCount)
 
@@ -415,10 +421,10 @@ class TripFootprintTest {
         assertEquals(78.0, trip.maxSpeedKmh!!, 0.01)
         assertEquals(0.0, trip.avgFuelL100km!!, 0.001)
         assertTrue(trip.isZeroFuelTrip)
-        assertEquals("弋江区 · 中山南路88号", trip.startLabel)
-        assertEquals("镜湖区 · 银湖中路12号", trip.endLabel)
+        assertEquals("弋江区 中山南路88号", trip.startLabel)
+        assertEquals("镜湖区 银湖中路12号", trip.endLabel)
         assertEquals("安徽省芜湖市弋江区中山南路88号", trip.startFullAddress)
-        assertEquals("弋江区 · 滨江公园", simplifyChinesePlaceDisplay("中国安徽省芜湖市弋江区滨江公园"))
+        assertEquals("弋江区 滨江公园", simplifyChinesePlaceDisplay("中国安徽省芜湖市弋江区滨江公园"))
 
         // 4. 超长跨省行程（500+ km）及单点飞点过滤：投影点必须全部落在地图视口内，绝不溢出遮挡下方公里数
         val veryLongTrackWithOutlier = listOf(
@@ -437,5 +443,122 @@ class TripFootprintTest {
             assertTrue("长途轨迹 X 必须完全落在视口内: $nx", nx in 0.05f..0.95f)
             assertTrue("长途轨迹 Y 必须完全落在视口内: $ny", ny in 0.05f..0.95f)
         }
+    }
+
+    @Test
+    fun tripSortingMetersCalibrationAndImpossibleSpeedGuardWork() {
+        // 1. 升序返回多段日行程时，必须按时间倒序排列（最新一段排首位，不误选清晨低速挪车）
+        val ascendingDaily = mapOf(
+            "dataList" to listOf(
+                mapOf(
+                    "id" to 101L,
+                    "curDate" to "2026-12-04",
+                    "startTime" to "07:30:00",
+                    "endTime" to "07:32:00",
+                    "runningTime" to "2",
+                    "distance" to "0.2",
+                    "avgSpeed" to "6.0",
+                    "maxSpeed" to "6.0",
+                ),
+                mapOf(
+                    "id" to 102L,
+                    "curDate" to "2026-12-04",
+                    "startTime" to "14:10:00",
+                    "endTime" to "14:40:00",
+                    "runningTime" to "30",
+                    "distance" to "20.0",
+                    "avgSpeed" to "40.0",
+                    "maxSpeed" to "6.0", // 物理上不可能低于均速 40 km/h，必须被拦截丢弃
+                ),
+            ),
+        )
+        val sorted = parseTripRecords(ascendingDaily, defaultCanDelete = true, fallbackDateKey = "2026-12-04")
+        assertEquals(2, sorted.size)
+        assertEquals("102", sorted[0].rawRecordId)
+        assertEquals("101", sorted[1].rawRecordId)
+        assertEquals(40.0, sorted[0].avgSpeedKmh!!, 0.1)
+        assertNull("物理异常的 6 km/h 最高时速不得展示", sorted[0].maxSpeedKmh)
+
+        // 2. 云端返回 m/s 车速时，通过「里程 ÷ 时长」自动校验并精准换算为 km/h
+        val msSpeedTrip = parseSingleTripRecord(
+            mapOf(
+                "id" to 201L,
+                "curDate" to "2026-12-04",
+                "startTime" to "09:00:00",
+                "endTime" to "09:30:00",
+                "distance" to "18.0",
+                "avgSpeed" to "10.0", // 10 m/s = 36 km/h，与 18km / 0.5h 吻合
+                "maxSpeed" to "22.0", // 22 m/s = 79.2 km/h
+            ),
+            fallbackDateKey = "2026-12-04",
+        )
+        assertNotNull(msSpeedTrip)
+        assertEquals(36.0, msSpeedTrip!!.avgSpeedKmh!!, 0.2)
+        assertEquals(79.2, msSpeedTrip.maxSpeedKmh!!, 0.2)
+
+        // 3. GPS 轨迹测距辅助识别米制 distance（如 5800 米 vs 5.8 公里）
+        val track = listOf(
+            TripTrackPoint(31.3264, 118.3596),
+            TripTrackPoint(31.3460, 118.3800),
+            TripTrackPoint(31.3660, 118.3994),
+        )
+        val trackKm = computeTrackDistanceKm(track)
+        assertNotNull(trackKm)
+        assertTrue("轨迹测距应落在 5~7 km 合理区间: $trackKm", trackKm!! in 5.0..7.0)
+        val meterTrip = parseSingleTripRecord(
+            mapOf(
+                "id" to 301L,
+                "distance" to "5800",
+                "points" to track.map { mapOf("lat" to it.lat, "lon" to it.lon) },
+            ),
+        )
+        assertNotNull(meterTrip)
+        assertEquals(5.8, meterTrip!!.distanceKm!!, 0.05)
+    }
+
+    @Test
+    fun mandatoryDisclaimerGateAndPlaceholderNoticeFlowWorkCorrectly() {
+        // 1. 首次启动（acceptedDisclaimerVersion = 0）强制返回免责声明门禁
+        val freshSettings = RuiUserSettings()
+        val firstPopup = RuiAnnouncements.pendingStartupAnnouncement(freshSettings)
+        assertNotNull(firstPopup)
+        assertEquals(RuiAnnouncementKind.MandatoryDisclaimer, firstPopup!!.kind)
+        assertEquals("免责声明与安全提示", firstPopup.title)
+        assertEquals(5, firstPopup.sections.size)
+        assertEquals(
+            listOf(
+                "非官方声明",
+                "账号安全红线（重点提示）",
+                "技术特性说明（不构成安全保证）",
+                "远程车控与人身财产安全",
+                "合法合规与停止使用",
+            ),
+            firstPopup.sections.map { it.heading },
+        )
+        assertTrue(firstPopup.sections[1].highlighted)
+        assertTrue(firstPopup.sections[0].paragraphs.first().contains("无任何官方合作、授权、赞助或隶属关系"))
+        assertTrue(firstPopup.sections[4].paragraphs.first().contains("若不同意，请立即停止使用并卸载"))
+
+        // 2. 同意一次后，因系统公告占位默认关闭，后续启动不再弹出任何公告
+        val acceptedSettings = freshSettings.copy(acceptedDisclaimerVersion = RuiAnnouncements.DISCLAIMER_VERSION)
+        assertNull(RuiAnnouncements.pendingStartupAnnouncement(acceptedSettings))
+        assertTrue(RuiAnnouncements.activeNotices().isEmpty())
+
+        // 3. 未来启用普通系统公告时，单次弹出，关闭写入 dismissedAnnouncementIds 后不再弹出
+        val sampleNotice = RuiAnnouncement(
+            id = "notice_2026_12_test",
+            version = 1,
+            kind = RuiAnnouncementKind.Notice,
+            title = "测试公告",
+            subtitle = "版本说明",
+            sections = listOf(RuiAnnouncementSection("01", "更新内容", listOf("新增行程测速校验。"))),
+            primaryActionText = "我知道了",
+            enabled = true,
+        )
+        val pendingNotice = RuiAnnouncements.pendingStartupAnnouncement(acceptedSettings, listOf(sampleNotice))
+        assertNotNull(pendingNotice)
+        assertEquals("notice_2026_12_test", pendingNotice!!.id)
+        val afterDismiss = acceptedSettings.copy(dismissedAnnouncementIds = setOf("notice_2026_12_test"))
+        assertNull(RuiAnnouncements.pendingStartupAnnouncement(afterDismiss, listOf(sampleNotice)))
     }
 }

@@ -3305,38 +3305,43 @@ class VehicleRepository(
                         emptyMap()
                     }
 
-                    val hydratedTripsList = indexedDates
-                        .ifEmpty { hydratedByDate.keys.sortedDescending() }
-                        .flatMap { d -> hydratedByDate[d].orEmpty() }
-                        .ifEmpty { rawParsedDaily.orEmpty() }
+                    val hydratedTripsList = sortTripRecordsNewestFirst(
+                        indexedDates
+                            .ifEmpty { hydratedByDate.keys.sortedDescending() }
+                            .flatMap { d -> hydratedByDate[d].orEmpty() }
+                            .ifEmpty { rawParsedDaily.orEmpty() },
+                    )
 
                     val baseLast = mergeTripRecord(lastItem, detailItem, detailTrack)
-                    // 将最新一条完整日行程（含起终点、runningTime、maxSpeed、avgSpeed、fuelConsumption、106+ 轨迹点）
-                    // 融合进最近一次行程主角卡，避免 /last 与 /last/detail 缺起终点和极速字段导致显示残缺
-                    val latestRichTrip = hydratedTripsList.firstOrNull() ?: rawParsedRecords?.firstOrNull()
-                    val canMergeRichIntoLast = latestRichTrip != null && baseLast != null && (
-                        (baseLast.rawRecordId.isNotEmpty() && baseLast.rawRecordId == latestRichTrip.rawRecordId) ||
-                            (
-                                baseLast.rawRecordId.isEmpty() && (
-                                    baseLast.distanceKm == null ||
-                                        latestRichTrip.distanceKm == null ||
-                                        kotlin.math.abs(baseLast.distanceKm - latestRichTrip.distanceKm) <= 2.5
-                                    )
-                                )
-                        )
+                    // 从最新倒序排列的日行程里，按 ID / 轨迹终点距离 / 里程时长精准匹配 `/last` 对应的完整行程，
+                    // 避免把当天更早的一段低速挪车误匹配到首屏最近行程主角卡
+                    val richCandidates = hydratedTripsList.ifEmpty { rawParsedRecords.orEmpty() }
+                    val matchedRichTrip = when {
+                        richCandidates.isEmpty() -> null
+                        baseLast == null -> richCandidates.first()
+                        baseLast.rawRecordId.isNotEmpty() -> richCandidates.firstOrNull { it.rawRecordId == baseLast.rawRecordId }
+                        else -> {
+                            val latestDayKey = richCandidates.first().dateKey
+                            val latestDayTrips = richCandidates.filter { it.dateKey == latestDayKey }
+                            latestDayTrips.firstOrNull { cand ->
+                                val endClose = baseLast.endPoint != null && cand.endPoint != null &&
+                                    haversineKm(baseLast.endPoint, cand.endPoint) <= 0.5
+                                val distClose = baseLast.distanceKm != null && cand.distanceKm != null &&
+                                    kotlin.math.abs(baseLast.distanceKm - cand.distanceKm) <= 1.5
+                                val durClose = baseLast.durationMin == null || cand.durationMin == null ||
+                                    kotlin.math.abs(baseLast.durationMin - cand.durationMin) <= 3
+                                (endClose && (distClose || baseLast.distanceKm == null)) || (distClose && durClose)
+                            }
+                        }
+                    }
                     val mergedLast = when {
-                        canMergeRichIntoLast -> mergeTripRecord(
-                            primary = latestRichTrip,
+                        matchedRichTrip != null && baseLast != null -> mergeTripRecord(
+                            primary = matchedRichTrip,
                             detail = baseLast,
-                            track = if (detailTrack.size >= latestRichTrip!!.trackPoints.size) detailTrack else latestRichTrip.trackPoints,
+                            track = if (detailTrack.size >= matchedRichTrip.trackPoints.size) detailTrack else matchedRichTrip.trackPoints,
                         )
-                        baseLast != null && (baseLast.startLabel.isNotEmpty() || latestRichTrip == null) -> baseLast
-                        latestRichTrip != null -> mergeTripRecord(
-                            primary = latestRichTrip,
-                            detail = baseLast,
-                            track = latestRichTrip.trackPoints.ifEmpty { detailTrack },
-                        )
-                        else -> baseLast
+                        baseLast != null -> baseLast
+                        else -> richCandidates.firstOrNull()
                     }
                     val mergedTrack = mergedLast?.trackPoints.orEmpty().ifEmpty { detailTrack }
 
@@ -3354,17 +3359,17 @@ class VehicleRepository(
                             } else {
                                 emptyList()
                             }
-                            (extras + patched).distinctBy { it.rawRecordId.ifEmpty { it.id } }
+                            sortTripRecordsNewestFirst((extras + patched).distinctBy { it.rawRecordId.ifEmpty { it.id } })
                         }
                         hydratedTripsList.isNotEmpty() -> {
-                            val patched = hydratedTripsList.mapIndexed { idx, rec ->
-                                if (idx == 0 && mergedLast != null && (rec.id == mergedLast.id || (rec.rawRecordId.isNotEmpty() && rec.rawRecordId == mergedLast.rawRecordId))) {
+                            val patched = hydratedTripsList.map { rec ->
+                                if (mergedLast != null && (rec.id == mergedLast.id || (rec.rawRecordId.isNotEmpty() && rec.rawRecordId == mergedLast.rawRecordId))) {
                                     mergedLast
                                 } else {
                                     rec
                                 }
                             }
-                            patched.distinctBy { it.rawRecordId.ifEmpty { it.id } }
+                            sortTripRecordsNewestFirst(patched.distinctBy { it.rawRecordId.ifEmpty { it.id } })
                         }
                         mergedLast != null -> listOf(mergedLast)
                         bundle.records.isSuccess -> emptyList()
@@ -3608,7 +3613,7 @@ class VehicleRepository(
                             val stillHasUnloaded = cur.indexedTripDates.any { it !in nextLoaded }
                             cur.copy(
                                 isLoadingMoreRecords = false,
-                                records = (cur.records + moreTrips).distinctBy { it.rawRecordId.ifEmpty { it.id } },
+                                records = sortTripRecordsNewestFirst((cur.records + moreTrips).distinctBy { it.rawRecordId.ifEmpty { it.id } }),
                                 loadedIndexedDates = nextLoaded,
                                 activeTripDates = cur.activeTripDates + newlyLoadedDates,
                                 recordsHasNext = stillHasUnloaded,
@@ -3649,7 +3654,7 @@ class VehicleRepository(
                                 hasNextTripPage(payload, moreDates.size, pageNum = nextPage, pageSize = 10)
                             cur.copy(
                                 isLoadingMoreRecords = false,
-                                records = (cur.records + moreTrips).distinctBy { it.rawRecordId.ifEmpty { it.id } },
+                                records = sortTripRecordsNewestFirst((cur.records + moreTrips).distinctBy { it.rawRecordId.ifEmpty { it.id } }),
                                 indexedTripDates = mergedDates,
                                 loadedIndexedDates = nextLoaded,
                                 activeTripDates = cur.activeTripDates + moreDates,
@@ -3664,7 +3669,7 @@ class VehicleRepository(
                         _tripFootprint.update { cur ->
                             cur.copy(
                                 isLoadingMoreRecords = false,
-                                records = (cur.records + moreDirect).distinctBy { it.rawRecordId.ifEmpty { it.id } },
+                                records = sortTripRecordsNewestFirst((cur.records + moreDirect).distinctBy { it.rawRecordId.ifEmpty { it.id } }),
                                 activeTripDates = cur.activeTripDates + extraDates,
                                 recordsPage = nextPage,
                                 recordsHasNext = hasNext,

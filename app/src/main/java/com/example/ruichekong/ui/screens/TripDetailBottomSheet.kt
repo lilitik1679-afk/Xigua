@@ -43,7 +43,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.chery.sdk.PlatformKind
 import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.TripRecordItem
@@ -77,7 +76,6 @@ internal fun TripDetailBottomSheet(
     trip: TripRecordItem,
     fallbackCarPoint: TripTrackPoint?,
     powertrain: PowertrainType,
-    platform: PlatformKind,
     mapStyle: HomeMapStyle,
     canDelete: Boolean,
     isDeleting: Boolean,
@@ -146,19 +144,32 @@ internal fun TripDetailBottomSheet(
                         maxLines = 1,
                         softWrap = false,
                     )
-                    val subtitle = buildList {
-                        if (trip.dateKey.isNotBlank()) add(trip.dateKey)
-                        val clockSpan = buildDetailClockRange(trip)
-                        if (clockSpan.isNotBlank()) add(clockSpan)
-                    }.joinToString(" · ")
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                            color = scheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                    val dateLabel = sheetFormatShortDate(trip.dateKey)
+                    val clockSpan = buildDetailClockRange(trip)
+                    if (dateLabel.isNotBlank() || clockSpan.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (dateLabel.isNotBlank()) {
+                                Text(
+                                    text = dateLabel,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            if (clockSpan.isNotBlank()) {
+                                Text(
+                                    text = clockSpan,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -225,13 +236,12 @@ internal fun TripDetailBottomSheet(
                                 )
                                 Text(
                                     text = when {
-                                        trip.trackPoints.size >= 2 -> "全程轨迹 · ${trip.trackPoints.size} 点"
-                                        trip.effectiveMapPoints.size >= 2 -> "起终点预览"
+                                        trip.trackPoints.size >= 2 -> "全程路线"
+                                        trip.effectiveMapPoints.size >= 2 -> "起终点路线"
                                         else -> "位置预览"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = FontWeight.Medium,
-                                        fontFeatureSettings = "tnum",
                                     ),
                                     color = pillText,
                                     maxLines = 1,
@@ -291,7 +301,7 @@ internal fun TripDetailBottomSheet(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                             ) {
                                 Text(
-                                    text = trip.distanceKm?.let(::sheetFmt1) ?: "—",
+                                    text = trip.distanceKm?.let(::sheetFmt1) ?: "--",
                                     style = MaterialTheme.typography.displaySmall.copy(
                                         fontSize = 36.sp,
                                         lineHeight = 40.sp,
@@ -312,18 +322,25 @@ internal fun TripDetailBottomSheet(
                                     modifier = Modifier.padding(bottom = 5.dp),
                                 )
                             }
-                            val paceLine = buildList {
-                                trip.durationMin?.let { add("耗时 ${sheetFmtDuration(it)}") }
+                            val paceParts = buildList {
+                                trip.durationMin?.let { add(sheetFmtDuration(it)) }
                                 trip.avgSpeedKmh?.let { add("均速 ${sheetFmt1(it)} km/h") }
-                            }.joinToString(" · ")
-                            if (paceLine.isNotBlank()) {
-                                Text(
-                                    text = paceLine,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                            }
+                            if (paceParts.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    paceParts.forEach { part ->
+                                        Text(
+                                            text = part,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                            color = scheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -424,7 +441,7 @@ internal fun TripDetailBottomSheet(
                         DetailRouteNodeRow(
                             dotColor = SheetOriginDot,
                             roleTag = "出发",
-                            place = trip.startLabel.ifBlank { "出发地点（云端未上报路名）" },
+                            place = trip.startLabel.ifBlank { "起点" },
                             fullAddress = trip.startFullAddress.takeIf { it.isNotBlank() && it != trip.startLabel },
                             isPlaceholder = trip.startLabel.isBlank(),
                             timeText = startClock,
@@ -439,7 +456,7 @@ internal fun TripDetailBottomSheet(
                         DetailRouteNodeRow(
                             dotColor = SheetDestDot,
                             roleTag = "到达",
-                            place = trip.endLabel.ifBlank { "到达地点（云端未上报路名）" },
+                            place = trip.endLabel.ifBlank { "终点" },
                             fullAddress = trip.endFullAddress.takeIf { it.isNotBlank() && it != trip.endLabel },
                             isPlaceholder = trip.endLabel.isBlank(),
                             timeText = endClock,
@@ -500,10 +517,10 @@ internal fun TripDetailBottomSheet(
                         }
                     }
                     estCost?.let {
-                        add(DetailMetricCell("参考花费", "约 ¥${sheetFmt1(it)}", "按电0.8/度·油7.8/L估算"))
+                        add(DetailMetricCell("参考花费", "约 ¥${sheetFmt1(it)}", "按电 0.8 元/度、油 7.8 元/L 估算"))
                     }
                     estCo2?.let {
-                        add(DetailMetricCell("减碳估算", "约 ${sheetFmt1(it)} kg", "较同程纯油参考"))
+                        add(DetailMetricCell("减碳估算", "约 ${sheetFmt1(it)} kg", "较同程燃油车参考"))
                     }
                 }
                 if (energyCells.isNotEmpty()) {
@@ -513,63 +530,56 @@ internal fun TripDetailBottomSheet(
                     )
                 }
 
-                // 5. 驾驶行为与记录信息
-                RuiShowroomCard(cornerRadius = 22.dp) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Text(
-                            text = "记录信息",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onSurfaceVariant,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                // 5. 驾驶行为与行程时间（精简非技术性字段）
+                val hasBehavior = trip.rapidAccelCount != null || trip.rapidDecelCount != null || trip.sharpTurnCount != null
+                val timeSpan = buildDetailClockRange(trip)
+                if (hasBehavior || trip.dateKey.isNotBlank() || timeSpan.isNotBlank()) {
+                    RuiShowroomCard(cornerRadius = 22.dp) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (hasBehavior) "驾驶行为与时间" else "行程时间",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
 
-                        if (trip.rapidAccelCount != null || trip.rapidDecelCount != null || trip.sharpTurnCount != null) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                BehaviorMiniBadge(
-                                    label = "急加速",
-                                    countText = trip.rapidAccelCount?.let { "$it 次" } ?: "—",
-                                    modifier = Modifier.weight(1f),
-                                )
-                                BehaviorMiniBadge(
-                                    label = "急减速",
-                                    countText = trip.rapidDecelCount?.let { "$it 次" } ?: "—",
-                                    modifier = Modifier.weight(1f),
-                                )
-                                BehaviorMiniBadge(
-                                    label = "急转弯",
-                                    countText = trip.sharpTurnCount?.let { "$it 次" } ?: "—",
-                                    modifier = Modifier.weight(1f),
-                                )
+                            if (hasBehavior) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    BehaviorMiniBadge(
+                                        label = "急加速",
+                                        countText = trip.rapidAccelCount?.let { "${it}次" } ?: "--",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    BehaviorMiniBadge(
+                                        label = "急减速",
+                                        countText = trip.rapidDecelCount?.let { "${it}次" } ?: "--",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    BehaviorMiniBadge(
+                                        label = "急转弯",
+                                        countText = trip.sharpTurnCount?.let { "${it}次" } ?: "--",
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                RuiShowroomDivider(horizontalPadding = 0.dp)
                             }
-                            RuiShowroomDivider(horizontalPadding = 0.dp)
-                        }
 
-                        DetailInfoKeyValue("行程日期", trip.dateKey.ifBlank { "未标注" })
-                        DetailInfoKeyValue(
-                            "轨迹采样",
-                            when {
-                                trip.trackPoints.size >= 2 -> "${trip.trackPoints.size} 个路线坐标点"
-                                trip.startPoint != null || trip.endPoint != null -> "仅含起终点坐标"
-                                else -> "云端未下发轨迹点"
-                            },
-                        )
-                        DetailInfoKeyValue(
-                            "数据通道",
-                            when (platform) {
-                                PlatformKind.NTSP_V3 -> "奇瑞三代新平台"
-                                PlatformKind.LEGACY_TSP_V2 -> "奇瑞二代平台"
-                                else -> "实时车况通道"
-                            },
-                        )
+                            if (trip.dateKey.isNotBlank()) {
+                                DetailInfoKeyValue("行程日期", trip.dateKey)
+                            }
+                            if (timeSpan.isNotBlank()) {
+                                DetailInfoKeyValue("起止时间", timeSpan)
+                            }
+                        }
                     }
                 }
 
@@ -735,13 +745,25 @@ private fun SpeedSpectrumBar(
                 maxLines = 1,
                 softWrap = false,
             )
-            Text(
-                text = "均速 ${avgSpeedKmh.roundToInt()} · 峰值 ${maxSpeedKmh.roundToInt()} km/h",
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = scheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "均速 ${avgSpeedKmh.roundToInt()} km/h",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "峰值 ${maxSpeedKmh.roundToInt()} km/h",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -921,11 +943,20 @@ private fun extractClockOnly(raw: String): String {
     return if (spaceIdx in 0 until trimmed.lastIndex) trimmed.substring(spaceIdx + 1) else trimmed
 }
 
+private fun sheetFormatShortDate(dateKey: String): String {
+    if (dateKey.length >= 10 && dateKey[4] == '-' && dateKey[7] == '-') {
+        val m = dateKey.substring(5, 7).toIntOrNull()
+        val d = dateKey.substring(8, 10).toIntOrNull()
+        if (m != null && d != null) return "${m}月${d}日"
+    }
+    return dateKey
+}
+
 private fun buildDetailClockRange(trip: TripRecordItem): String {
     val s = extractClockOnly(trip.startTimeText)
     val e = extractClockOnly(trip.endTimeText)
     return when {
-        s.isNotBlank() && e.isNotBlank() -> "$s – $e"
+        s.isNotBlank() && e.isNotBlank() -> "$s - $e"
         s.isNotBlank() -> s
         else -> ""
     }
@@ -934,7 +965,8 @@ private fun buildDetailClockRange(trip: TripRecordItem): String {
 private fun sheetFmt1(v: Double): String = String.format(Locale.US, "%.1f", v)
 
 private fun sheetFmtDuration(min: Int?): String = when {
-    min == null -> "—"
+    min == null -> "--"
+    min >= 60 && min % 60 == 0 -> "${min / 60}小时"
     min >= 60 -> "${min / 60}小时${min % 60}分"
-    else -> "$min 分钟"
+    else -> "${min}分钟"
 }

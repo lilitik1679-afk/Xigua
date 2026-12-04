@@ -10,8 +10,13 @@ import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 private val TRIP_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
 private val TRIP_DATE_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
@@ -19,10 +24,14 @@ private val TRIP_SHORT_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern
 private val TRIP_CLOCK_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 private val TRIP_PARSE_FORMATS: List<DateTimeFormatter> = listOf(
     DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd H:mm:ss"),
     DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm:ss"),
+    DateTimeFormatter.ofPattern("yyyy/MM/dd H:mm:ss"),
     DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss"),
     DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"),
+    DateTimeFormatter.ofPattern("yyyy-MM-dd H:mm"),
     DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm"),
+    DateTimeFormatter.ofPattern("yyyyMMddHHmmss"),
 )
 
 enum class TripTab(val label: String) {
@@ -42,6 +51,7 @@ data class TripTrackPoint(
 data class TripRecordItem(
     val id: String,
     val rawRecordId: String = "",
+    val startEpochMs: Long = 0L,
     val startTimeText: String = "",
     val endTimeText: String = "",
     val dateKey: String = "",
@@ -328,7 +338,7 @@ private fun normalizeDateKey(raw: String): String? {
 
 /**
  * 精简冗长中文省市前缀用于卡片短显示（保留完整地址用于详情页）：
- * 如「安徽省芜湖市弋江区中山南路88号」→「弋江区 · 中山南路88号」。
+ * 如「安徽省芜湖市弋江区中山南路88号」→「弋江区 中山南路88号」。
  */
 fun simplifyChinesePlaceDisplay(raw: String): String {
     var text = sanitizeTripAddressDisplay(raw)
@@ -346,18 +356,118 @@ fun simplifyChinesePlaceDisplay(raw: String): String {
         "",
     ).trim()
     if (cityStripped.length >= 4) text = cityStripped
-    // 若以「XX区/县 + 具体路名」开头，中间插入轻量中点提升可读性
+    // 若以「XX区/县 + 具体路名」开头，中间插入单空格提升可读性（不使用生硬中点）
     val districtMatch = Regex("""^([\u4E00-\u9FFF]{2,5}[区县])([\u4E00-\u9FFF0-9].{2,})$""").matchEntire(text)
     if (districtMatch != null) {
         val dist = districtMatch.groupValues[1]
         val rest = districtMatch.groupValues[2].trimStart('·', ' ', '-')
-        if (rest.isNotEmpty()) return "$dist · $rest".take(30)
+        if (rest.isNotEmpty()) return "$dist $rest".take(30)
     }
-    return text.take(30)
+    return text.replace(" · ", " ").take(30)
 }
 
 /**
- * 从单次行程或分页行程载荷中提取列表（兼容三代 NTSP 与二代 DTSP 常见字段命名）。
+ * 球面 Haversine 距离（km），用于行程里程交叉核验与起终点匹配。
+ */
+fun haversineKm(a: TripTrackPoint, b: TripTrackPoint): Double {
+    val rad = PI / 180.0
+    val dLat = (b.lat - a.lat) * rad
+    val dLon = (b.lon - a.lon) * rad
+    val lat1 = a.lat * rad
+    val lat2 = b.lat * rad
+    val h = sin(dLat / 2.0) * sin(dLat / 2.0) +
+        cos(lat1) * cos(lat2) * sin(dLon / 2.0) * sin(dLon / 2.0)
+    return 2.0 * 6371.0088 * atan2(sqrt(h.coerceIn(0.0, 1.0)), sqrt((1.0 - h).coerceIn(0.0, 1.0)))
+}
+
+/**
+ * 沿轨迹连续点累加真实地理距离（km），自动剔除单跳 > 15 km 的 GPS 漂移飞点。
+ */
+fun computeTrackDistanceKm(points: List<TripTrackPoint>): Double? {
+    if (points.size < 2) return null
+    val clean = points.filter { it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
+    if (clean.size < 2) return null
+    var sumKm = 0.0
+    var prev = clean.first()
+    for (i in 1 until clean.size) {
+        val cur = clean[i]
+        val seg = haversineKm(prev, cur)
+        if (seg.isFinite() && seg <= 15.0) {
+            sumKm += seg
+            prev = cur
+        }
+    }
+    return sumKm.takeIf { it.isFinite() && it >= 0.02 }
+}
+
+/** 按时间倒序排列行程列表（最新行程始终排在首位，兼容无 epoch 时的日期/时刻兜底）。 */
+fun sortTripRecordsNewestFirst(trips: List<TripRecordItem>): List<TripRecordItem> =
+    trips.sortedWith(
+        compareByDescending<TripRecordItem> { it.startEpochMs }
+            .thenByDescending { it.dateKey }
+            .thenByDescending { it.startTimeText }
+            .thenByDescending { it.rawRecordId },
+    )
+
+/**
+ * 车速单位自动校准与物理一致性保护：
+ * 1. 若云端 rawAvgSpeed × 3.6 紧密吻合实跑均速（distance / duration），则判定云端返回 m/s，同步换算均速与极速；
+ * 2. 若云端 rawAvgSpeed 与实跑均速偏差极大（非 m/s 异常值），回退为真实物理均速 `distance / duration`；
+ * 3. 若极速低于平均车速（违反物理规律，如均速 35 km/h 却报极速 6 km/h），直接丢弃异常极速，绝不展示失真数据。
+ */
+internal fun normalizeTripSpeeds(
+    rawAvgSpeed: Double?,
+    rawMaxSpeed: Double?,
+    distanceKm: Double?,
+    durationMin: Int?,
+): Pair<Double?, Double?> {
+    val derivedAvg = if (distanceKm != null && durationMin != null && distanceKm >= 0.3 && durationMin >= 2) {
+        (distanceKm / (durationMin / 60.0)).takeIf { it in 1.0..200.0 }
+    } else null
+
+    var avg = rawAvgSpeed
+    var max = rawMaxSpeed
+
+    // 1. 核验是否属于 m/s 单位（仅在实跑均速充分明确时做 3.6 倍换算）
+    if (avg != null && derivedAvg != null && derivedAvg >= 10.0) {
+        val rawErr = abs(avg - derivedAvg) / derivedAvg
+        val msErr = abs(avg * 3.6 - derivedAvg) / derivedAvg
+        if (rawErr > 0.50 && msErr < 0.28) {
+            avg *= 3.6
+            if (max != null && max * 3.6 <= 260.0) {
+                max *= 3.6
+            }
+        }
+    }
+
+    // 2. 若均速缺失或与「里程 ÷ 时长」严重背离，优先采用物理均速
+    if (derivedAvg != null) {
+        if (avg == null) {
+            avg = derivedAvg
+        } else if (distanceKm != null && distanceKm >= 0.8 && durationMin != null && durationMin >= 3) {
+            val relDiff = abs(avg - derivedAvg) / derivedAvg
+            if (relDiff > 0.65 && (avg < derivedAvg * 0.40 || avg > derivedAvg * 2.2)) {
+                avg = derivedAvg
+            }
+        }
+    }
+
+    // 3. 物理边界拦截：极速不可能小于平均车速；且中长途正常行驶不可能最高仅 6~8 km/h
+    if (max != null) {
+        val refAvg = avg ?: derivedAvg
+        val impossibleBelowAvg = refAvg != null && refAvg >= 8.0 && max < refAvg * 0.95
+        val impossibleLowForRoadTrip = distanceKm != null && distanceKm >= 2.0 &&
+            refAvg != null && refAvg >= 15.0 && max <= 10.0
+        if (impossibleBelowAvg || impossibleLowForRoadTrip) {
+            max = null
+        }
+    }
+
+    return avg?.takeIf { it in 0.5..240.0 } to max?.takeIf { it in 0.5..300.0 }
+}
+
+/**
+ * 从单次行程或分页行程载荷中提取列表（兼容三代 NTSP 与二代 DTSP 常见字段命名），并按最新时间倒序排列。
  */
 fun parseTripRecords(
     payload: Any?,
@@ -379,7 +489,7 @@ fun parseTripRecords(
         if (single != null && looksLikeTripRecord(single)) listOf(single to fallbackDateKey) else emptyList()
     }
 
-    return nodesWithDate.mapIndexedNotNull { idx, (map, groupDate) ->
+    val parsed = nodesWithDate.mapIndexedNotNull { idx, (map, groupDate) ->
         parseSingleTripRecord(
             map = map,
             index = idx,
@@ -387,6 +497,7 @@ fun parseTripRecords(
             fallbackDateKey = groupDate.ifBlank { fallbackDateKey },
         )
     }
+    return sortTripRecordsNewestFirst(parsed)
 }
 
 /** 兼容按日期分组嵌套列表：如 `[{date:"2026-12-03", recordList:[...]}]` 自动展平并透传日期。 */
@@ -462,10 +573,15 @@ private fun parseSingleTripRecord(
         map,
         "startTime", "beginTime", "driveStartTime", "tripStartTime", "startDate", "departureTime", "createTime",
     ) ?: combineDateAndClockEpoch(effectiveFallbackDate, rawStartStr)
-    val endEpoch = readEpochMs(
+    val rawEndEpoch = readEpochMs(
         map,
         "endTime", "finishTime", "driveFinishTime", "driveEndTime", "tripEndTime", "endDate", "arrivalTime",
     ) ?: combineDateAndClockEpoch(effectiveFallbackDate, rawEndStr)
+    val endEpoch = if (startEpoch != null && rawEndEpoch != null && rawEndEpoch < startEpoch && (startEpoch - rawEndEpoch) > 12 * 3_600_000L) {
+        rawEndEpoch + 86_400_000L
+    } else {
+        rawEndEpoch
+    }
 
     val dateKey = when {
         rawCurDate.isNotEmpty() -> rawCurDate
@@ -486,20 +602,24 @@ private fun parseSingleTripRecord(
         else -> ""
     }
 
+    val trackPoints = parseTripTrackPoints(map)
+    val trackDistanceKm = computeTrackDistanceKm(trackPoints)
     val durationMin = readDurationMinutes(map, startEpoch, endEpoch)
     val rawAvgSpeed = readPositiveDouble(map, 0.1..260.0, "avgSpeed", "averageSpeed", "meanSpeed", "avgVelocity", "speedAvg")
     val (distanceKm, odometerAtEndKm) = readSmartDistanceAndOdometer(
         map = map,
         avgSpeedKmh = rawAvgSpeed,
         durationMin = durationMin,
+        trackDistanceKm = trackDistanceKm,
+        trackPointCount = trackPoints.size,
     )
-    val avgSpeed = rawAvgSpeed
-        ?: if (distanceKm != null && durationMin != null && durationMin > 0) {
-            (distanceKm / (durationMin / 60.0)).takeIf { it in 0.5..240.0 }
-        } else {
-            null
-        }
-    val maxSpeed = readPositiveDouble(map, 0.1..300.0, "maxSpeed", "topSpeed", "peakSpeed", "speedMax")
+    val rawMaxSpeed = readPositiveDouble(map, 0.1..300.0, "maxSpeed", "topSpeed", "peakSpeed", "speedMax")
+    val (avgSpeed, maxSpeed) = normalizeTripSpeeds(
+        rawAvgSpeed = rawAvgSpeed,
+        rawMaxSpeed = rawMaxSpeed,
+        distanceKm = distanceKm,
+        durationMin = durationMin,
+    )
 
     val avgElec = readPositiveDouble(
         map,
@@ -557,7 +677,6 @@ private fun parseSingleTripRecord(
     val startLabel = simplifyChinesePlaceDisplay(startFullAddress)
     val endLabel = simplifyChinesePlaceDisplay(endFullAddress)
 
-    val trackPoints = parseTripTrackPoints(map)
     val startPoint = readEndpointCoord(
         map = map,
         nestedKeys = arrayOf("startPoint", "beginPoint", "startLocation", "origin"),
@@ -596,6 +715,7 @@ private fun parseSingleTripRecord(
     return TripRecordItem(
         id = stableId,
         rawRecordId = rawId,
+        startEpochMs = startEpoch ?: endEpoch ?: 0L,
         startTimeText = startText,
         endTimeText = endText,
         dateKey = dateKey,
@@ -859,15 +979,24 @@ fun mergeTripRecord(
         detail.trackPoints.size >= 2 -> detail.trackPoints
         else -> primary.trackPoints
     }
+    val mergedDistance = primary.distanceKm ?: detail.distanceKm
+    val mergedDuration = primary.durationMin ?: detail.durationMin
+    val (mergedAvgSpeed, mergedMaxSpeed) = normalizeTripSpeeds(
+        rawAvgSpeed = primary.avgSpeedKmh ?: detail.avgSpeedKmh,
+        rawMaxSpeed = primary.maxSpeedKmh ?: detail.maxSpeedKmh,
+        distanceKm = mergedDistance,
+        durationMin = mergedDuration,
+    )
     return primary.copy(
         rawRecordId = primary.rawRecordId.ifEmpty { detail.rawRecordId },
+        startEpochMs = if (primary.startEpochMs > 0L) primary.startEpochMs else detail.startEpochMs,
         startTimeText = primary.startTimeText.ifEmpty { detail.startTimeText },
         endTimeText = primary.endTimeText.ifEmpty { detail.endTimeText },
         dateKey = primary.dateKey.ifEmpty { detail.dateKey },
-        distanceKm = primary.distanceKm ?: detail.distanceKm,
-        durationMin = primary.durationMin ?: detail.durationMin,
-        avgSpeedKmh = primary.avgSpeedKmh ?: detail.avgSpeedKmh,
-        maxSpeedKmh = primary.maxSpeedKmh ?: detail.maxSpeedKmh,
+        distanceKm = mergedDistance,
+        durationMin = mergedDuration,
+        avgSpeedKmh = mergedAvgSpeed,
+        maxSpeedKmh = mergedMaxSpeed,
         avgElecKwh100km = primary.avgElecKwh100km ?: detail.avgElecKwh100km,
         avgFuelL100km = primary.avgFuelL100km ?: detail.avgFuelL100km,
         energyUsedKwh = primary.energyUsedKwh ?: detail.energyUsedKwh,
@@ -946,7 +1075,64 @@ fun buildSanitizedTripSchemaReport(
             sb.appendLine("[$name] ERR | $errDesc")
         }
     }
+    // 附加脱敏纯数值核对行（仅输出里程/时长/车速/能耗等纯数字指标，绝不含地址、坐标或时间戳）
+    val telemetryLines = buildSanitizedTelemetryCheckLines(sections)
+    if (telemetryLines.isNotEmpty()) {
+        sb.appendLine("数值核对(仅遥测数字，不含地址/坐标/车架号):")
+        telemetryLines.forEach { sb.appendLine("  $it") }
+    }
     return sb.toString().trimEnd()
+}
+
+private fun buildSanitizedTelemetryCheckLines(sections: Map<String, Result<Any?>>): List<String> = buildList {
+    fun safeNumStr(map: Map<*, *>, key: String): String? {
+        val raw = map[key] ?: return null
+        val s = raw.toString().trim()
+        if (s.isEmpty() || s.length > 20) return null
+        // 仅允许纯数字、小数点、冒号与常见物理单位字符，杜绝泄漏任何文字/地址/ID
+        if (!Regex("""^[0-9.\-:/\s%a-zA-Z小时分钟秒度升]+$""").matches(s)) return null
+        return s
+    }
+
+    sections["last"]?.getOrNull()?.let { unwrapSingleRecordMap(it) }?.let { m ->
+        val parts = listOfNotNull(
+            safeNumStr(m, "distance")?.let { "dist=$it" },
+            safeNumStr(m, "consumeTime")?.let { "consumeTime=$it" },
+            safeNumStr(m, "distanceSum")?.let { "distSum=$it" },
+            safeNumStr(m, "consumeTimeSum")?.let { "timeSum=$it" },
+        )
+        if (parts.isNotEmpty()) add("[last] ${parts.joinToString(" ")}")
+    }
+    sections["detail"]?.getOrNull()?.let { unwrapSingleRecordMap(it) }?.let { m ->
+        val pts = parseTripTrackPoints(m)
+        val tKm = computeTrackDistanceKm(pts)?.let { String.format(Locale.US, "%.2f", it) }
+        val parts = listOfNotNull(
+            safeNumStr(m, "distance")?.let { "dist=$it" },
+            safeNumStr(m, "mileage")?.let { "mileage=$it" },
+            tKm?.let { "trackKm=$it" },
+            if (pts.isNotEmpty()) "pts=${pts.size}" else null,
+        )
+        if (parts.isNotEmpty()) add("[detail] ${parts.joinToString(" ")}")
+    }
+    sections["daily"]?.getOrNull()?.let { payload ->
+        val rawList = extractListPayload(payload, listOf("dataList", "records", "list", "rows", "items"))
+        val maps = rawList?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        maps.take(2).forEachIndexed { idx, m ->
+            val pts = parseTripTrackPoints(m)
+            val tKm = computeTrackDistanceKm(pts)?.let { String.format(Locale.US, "%.2f", it) }
+            val parts = listOfNotNull(
+                safeNumStr(m, "distance")?.let { "dist=$it" },
+                safeNumStr(m, "mileage")?.let { "mileage=$it" },
+                safeNumStr(m, "runningTime")?.let { "runTime=$it" },
+                safeNumStr(m, "avgSpeed")?.let { "avgSpd=$it" },
+                safeNumStr(m, "maxSpeed")?.let { "maxSpd=$it" },
+                safeNumStr(m, "fuelConsumption")?.let { "fuel=$it" },
+                tKm?.let { "trackKm=$it" },
+                if (pts.isNotEmpty()) "pts=${pts.size}" else null,
+            )
+            if (parts.isNotEmpty()) add("[daily#$idx] ${parts.joinToString(" ")}")
+        }
+    }
 }
 
 private fun describeSchemaNode(node: Any?, depth: Int): String {
@@ -1033,6 +1219,7 @@ fun demoTripFootprintState(
         TripRecordItem(
             id = "demo_trip_1",
             rawRecordId = "demo_trip_1",
+            startEpochMs = combineDateAndClockEpoch(today, "08:22") ?: 3L,
             startTimeText = "${today.substring(5)} 08:22",
             endTimeText = "08:54",
             dateKey = today,
@@ -1048,8 +1235,8 @@ fun demoTripFootprintState(
             rapidAccelCount = 0,
             rapidDecelCount = 1,
             sharpTurnCount = 0,
-            startLabel = "弋江区 · 滨江公园附近",
-            endLabel = "镜湖区 · 科创园东区",
+            startLabel = "弋江区 滨江公园附近",
+            endLabel = "镜湖区 科创园东区",
             startPoint = sampleTrack.first(),
             endPoint = sampleTrack.last(),
             trackPoints = sampleTrack,
@@ -1058,6 +1245,7 @@ fun demoTripFootprintState(
         TripRecordItem(
             id = "demo_trip_2",
             rawRecordId = "demo_trip_2",
+            startEpochMs = combineDateAndClockEpoch(yesterday, "18:15") ?: 2L,
             startTimeText = "${yesterday.substring(5)} 18:15",
             endTimeText = "18:52",
             dateKey = yesterday,
@@ -1073,8 +1261,8 @@ fun demoTripFootprintState(
             rapidAccelCount = 1,
             rapidDecelCount = 0,
             sharpTurnCount = 0,
-            startLabel = "镜湖区 · 科创园东区",
-            endLabel = "弋江区 · 滨江公园附近",
+            startLabel = "镜湖区 科创园东区",
+            endLabel = "弋江区 滨江公园附近",
             startPoint = returnTrack.first(),
             endPoint = returnTrack.last(),
             trackPoints = returnTrack,
@@ -1083,6 +1271,7 @@ fun demoTripFootprintState(
         TripRecordItem(
             id = "demo_trip_3",
             rawRecordId = "demo_trip_3",
+            startEpochMs = combineDateAndClockEpoch(twoDaysAgo, "10:05") ?: 1L,
             startTimeText = "${twoDaysAgo.substring(5)} 10:05",
             endTimeText = "11:18",
             dateKey = twoDaysAgo,
@@ -1098,8 +1287,8 @@ fun demoTripFootprintState(
             rapidAccelCount = 2,
             rapidDecelCount = 1,
             sharpTurnCount = 1,
-            startLabel = "鸠江区 · 市区主干道",
-            endLabel = "芜湖东 · 环湖风景区",
+            startLabel = "鸠江区 市区主干道",
+            endLabel = "芜湖东 环湖风景区",
             startPoint = lakeTrack.first(),
             endPoint = lakeTrack.last(),
             trackPoints = lakeTrack,
@@ -1269,13 +1458,16 @@ private fun readRawCoordinate(map: Map<*, *>, vararg keys: String): Double? {
 
 /**
  * 智能区分单程里程 `distance` 与表显总里程 `mileage`（实测三代 A9L 的 `/day` 与 `/last/detail` 同时返回两者）：
- * - 若有均速与时长，交叉校验最贴近 `avgSpeed * durationMin / 60` 的数值，避免把总表显里程误当成本程距离；
- * - 若无均速，则当某值明显属于表显大数（≥500）而另一值为正常单程（0.1..499）时自动分流。
+ * - 优先使用 `avgSpeed * durationMin / 60` 与高密 GPS 轨迹测距（≥8 点）作为物理锚点，精准分流单程距离与表显总里程；
+ * - 仅单个超大数值且与轨迹测距相差千倍时自动识别米制并折算公里；
+ * - 严禁把表显大数 `mileage` 误除以 1000 当作米制单程距离。
  */
 private fun readSmartDistanceAndOdometer(
     map: Map<*, *>,
     avgSpeedKmh: Double?,
     durationMin: Int?,
+    trackDistanceKm: Double? = null,
+    trackPointCount: Int = 0,
 ): Pair<Double?, Double?> {
     val unit = readString(map, "mileageUnit", "distanceUnit", "unit")?.lowercase(Locale.ROOT).orEmpty()
     val meterVal = readPositiveDouble(map, 10.0..5_000_000.0, "distanceM", "mileageM", "travelDistanceM")
@@ -1295,12 +1487,14 @@ private fun readSmartDistanceAndOdometer(
         }
     }
 
-    if (rawDist != null && rawMileage != null && abs(rawDist - rawMileage) > 0.01) {
-        val expectedKm = if (avgSpeedKmh != null && durationMin != null && durationMin > 0) {
-            avgSpeedKmh * durationMin / 60.0
-        } else null
+    val expectedKm = if (avgSpeedKmh != null && durationMin != null && durationMin > 0) {
+        (avgSpeedKmh * durationMin / 60.0).takeIf { it in 0.05..2000.0 }
+    } else null
+    val denseTrackKm = trackDistanceKm?.takeIf { trackPointCount >= 8 && it in 0.1..2000.0 }
+    val disambigAnchorKm = expectedKm ?: denseTrackKm
 
-        if (expectedKm != null && expectedKm in 0.05..2000.0) {
+    if (rawDist != null && rawMileage != null && abs(rawDist - rawMileage) > 0.01) {
+        if (disambigAnchorKm != null) {
             val candidates = buildList {
                 normalizeKm(rawDist)?.let { add(it to rawMileage.takeIf { m -> m > it * 3.0 }) }
                 if (rawDist > 100.0) {
@@ -1309,11 +1503,11 @@ private fun readSmartDistanceAndOdometer(
                 }
                 normalizeKm(rawMileage)?.let { add(it to null) }
             }
-            val best = candidates.minByOrNull { (km, _) -> abs(km - expectedKm) }
+            val best = candidates.minByOrNull { (km, _) -> abs(km - disambigAnchorKm) }
             if (best != null) return best
         }
 
-        // 无均速交叉验证时：若 mileage 是 4 位以上大表显数而 distance 是小单程数，明确分离
+        // 无物理锚点交叉验证时：若 mileage 是 4 位以上大表显数而 distance 是小单程数，明确分离
         if (rawMileage >= 500.0 && rawDist < 500.0) {
             return normalizeKm(rawDist) to rawMileage
         }
@@ -1330,10 +1524,20 @@ private fun readSmartDistanceAndOdometer(
     }
 
     val only = rawDist ?: rawMileage ?: return null to null
+    val meterCheckAnchor = disambigAnchorKm ?: trackDistanceKm?.takeIf { it in 0.3..2000.0 }
+    if (unit.isEmpty() && meterCheckAnchor != null && only > 100.0) {
+        val mToKm = only / 1000.0
+        if (mToKm in 0.05..2000.0 &&
+            abs(mToKm - meterCheckAnchor) / meterCheckAnchor < 0.35 &&
+            abs(only - meterCheckAnchor) / meterCheckAnchor > 5.0
+        ) {
+            return mToKm to null
+        }
+    }
     return normalizeKm(only) to null
 }
 
-private fun readDistanceKm(map: Map<*, *>): Double? = readSmartDistanceAndOdometer(map, null, null).first
+private fun readDistanceKm(map: Map<*, *>): Double? = readSmartDistanceAndOdometer(map, null, null, null, 0).first
 
 private fun combineDateAndClockEpoch(dateKey: String, rawTime: String): Long? {
     val cleanDate = normalizeDateKey(dateKey) ?: return null

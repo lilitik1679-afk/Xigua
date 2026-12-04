@@ -448,13 +448,10 @@ fun TripFootprintScreen(
                             }
                             if (tripState.records.isNotEmpty()) {
                                 item(key = "recordsSummary") {
-                                    val totalTag = tripState.cloudTotalDistanceKm?.let {
-                                        " · 云端累计 ${formatOneDecimal(it)} km"
-                                    }.orEmpty()
                                     TripSummaryStrip(
-                                        prefix = "已加载 ${recordsSummary.tripCount} 段$totalTag",
+                                        prefix = "共 ${recordsSummary.tripCount} 段行程",
                                         summary = recordsSummary,
-                                        powertrain = uiState.powertrain,
+                                        cloudTotalDistanceKm = tripState.cloudTotalDistanceKm,
                                     )
                                 }
                                 val groupedByDate = tripState.records.groupBy { it.dateKey.ifBlank { "最近" } }
@@ -473,6 +470,7 @@ fun TripFootprintScreen(
                                         TripRecordRouteCard(
                                             item = item,
                                             powertrain = uiState.powertrain,
+                                            showDatePrefix = false,
                                             onClick = { inspectingTrip = item },
                                         )
                                     }
@@ -544,7 +542,7 @@ fun TripFootprintScreen(
                                     TripSummaryStrip(
                                         prefix = "当日 ${dailySummary.tripCount} 段行程",
                                         summary = dailySummary,
-                                        powertrain = uiState.powertrain,
+                                        cloudTotalDistanceKm = null,
                                     )
                                 }
                                 itemsIndexed(
@@ -554,6 +552,7 @@ fun TripFootprintScreen(
                                     TripRecordRouteCard(
                                         item = item,
                                         powertrain = uiState.powertrain,
+                                        showDatePrefix = false,
                                         onClick = { inspectingTrip = item },
                                     )
                                 }
@@ -658,7 +657,6 @@ fun TripFootprintScreen(
             trip = trip,
             fallbackCarPoint = currentCarPoint,
             powertrain = uiState.powertrain,
-            platform = tripState.platform,
             mapStyle = localMapStyle,
             canDelete = trip.canDelete && !isLegacyV2,
             isDeleting = tripState.deletingTripId == trip.id,
@@ -800,14 +798,9 @@ private fun LatestTripHeroCard(
                             .background(if (hasTrack) TripOriginDotColor else TripDestDotColor),
                     )
                     Text(
-                        text = when {
-                            trip != null && hasTrack -> "最近行程 · ${mapPoints.size} 点"
-                            trip != null -> "最近行程"
-                            else -> "当前车辆位置"
-                        },
+                        text = if (trip != null) "最近行程" else "当前位置",
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
                         ),
                         color = pillText,
                         maxLines = 1,
@@ -859,29 +852,29 @@ private fun LatestTripHeroCard(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                // 第一行：大字里程 + 纯电/评分微标 + 右侧「详情」高对比胶囊
+                // 第一行：大字里程 + 轻量纯电状态 + 右侧「详情」入口
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(
                             verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.Bottom,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 Text(
-                                    text = trip.distanceKm?.let(::formatOneDecimal) ?: "—",
+                                    text = trip.distanceKm?.let(::formatOneDecimal) ?: "--",
                                     style = MaterialTheme.typography.displaySmall.copy(
-                                        fontSize = 35.sp,
-                                        lineHeight = 39.sp,
+                                        fontSize = 36.sp,
+                                        lineHeight = 40.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         letterSpacing = (-1.0).sp,
                                         fontFeatureSettings = "tnum",
@@ -903,12 +896,12 @@ private fun LatestTripHeroCard(
                                 Box(
                                     modifier = Modifier
                                         .padding(bottom = 5.dp)
-                                        .clip(RoundedCornerShape(9.dp))
-                                        .background(pureEvAccent.copy(alpha = if (isDark) 0.16f else 0.11f))
-                                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(pureEvAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
+                                        .padding(horizontal = 7.dp, vertical = 2.5.dp),
                                 ) {
                                     Text(
-                                        text = "纯电零油耗",
+                                        text = "纯电",
                                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                                         color = pureEvAccent,
                                         maxLines = 1,
@@ -917,19 +910,32 @@ private fun LatestTripHeroCard(
                                 }
                             }
                         }
-                        val timeMeta = buildList {
-                            val r = buildTripTimeRange(trip)
-                            if (r.isNotBlank()) add(r)
-                            trip.durationMin?.let { add(formatDurationMin(it)) }
-                        }.joinToString(" · ")
-                        if (timeMeta.isNotBlank()) {
-                            Text(
-                                text = timeMeta,
-                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                color = scheme.onSurfaceVariant,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                        val dateClock = buildTripDateClockRange(trip)
+                        val durText = trip.durationMin?.let(::formatDurationMin).orEmpty()
+                        if (dateClock.isNotBlank() || durText.isNotBlank()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (dateClock.isNotBlank()) {
+                                    Text(
+                                        text = dateClock,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                                if (durText.isNotBlank()) {
+                                    Text(
+                                        text = durText,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -960,63 +966,72 @@ private fun LatestTripHeroCard(
                     }
                 }
 
-                // 第二行：柔和内嵌式起终点车票条（右对齐起止时刻，一目了然）
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(scheme.surfaceContainerLow)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    VerticalOriginDestBlock(
-                        startLabel = trip.startLabel,
-                        endLabel = trip.endLabel,
-                        startTime = extractClockLabel(trip.startTimeText),
-                        endTime = extractClockLabel(trip.endTimeText),
-                        showInlineTimes = true,
-                    )
-                }
+                // 第二行：干净无冗余嵌套盒的起终点路线（右对齐起止时刻）
+                RuiShowroomDivider(horizontalPadding = 0.dp)
+                VerticalOriginDestBlock(
+                    startLabel = trip.startLabel,
+                    endLabel = trip.endLabel,
+                    startTime = extractClockLabel(trip.startTimeText),
+                    endTime = extractClockLabel(trip.endTimeText),
+                    showInlineTimes = true,
+                )
 
-                // 第三行：精简动态行驶指标（仅展示真实有值维度）
+                // 第三行：等宽仪器排布的行驶与能耗指标（数字与单位层次清晰）
                 val footerStats = buildHeroFooterStats(trip, powertrain)
                 if (footerStats.isNotEmpty()) {
+                    RuiShowroomDivider(horizontalPadding = 0.dp)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        footerStats.forEachIndexed { idx, (label, value) ->
+                        footerStats.forEachIndexed { idx, stat ->
                             if (idx > 0) {
                                 Box(
                                     modifier = Modifier
                                         .width(0.75.dp)
-                                        .height(24.dp)
+                                        .height(26.dp)
                                         .background(scheme.outlineVariant.copy(alpha = 0.36f)),
                                 )
                             }
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .padding(horizontal = if (idx == 0) 2.dp else 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    .padding(horizontal = if (idx == 0) 0.dp else 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
                                 Text(
-                                    text = label,
+                                    text = stat.label,
                                     style = MaterialTheme.typography.labelSmall,
                                     color = scheme.onSurfaceVariant,
                                     maxLines = 1,
                                     softWrap = false,
                                 )
-                                Text(
-                                    text = value,
-                                    style = MaterialTheme.typography.titleSmall.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    color = scheme.onSurface,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.Bottom,
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = stat.number,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = scheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    if (stat.unit.isNotEmpty()) {
+                                        Text(
+                                            text = stat.unit,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            modifier = Modifier.padding(bottom = 1.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1027,7 +1042,7 @@ private fun LatestTripHeroCard(
 }
 
 /**
- * 垂直两行起终点路线区块（绿点出发 + 竖向引导线 + 蓝点到达），彻底取代看不清起终点的裸数字卡片。
+ * 垂直两行起终点路线区块（绿点出发 + 竖向引导线 + 蓝点到达）。
  */
 @Composable
 private fun VerticalOriginDestBlock(
@@ -1040,19 +1055,19 @@ private fun VerticalOriginDestBlock(
 ) {
     val scheme = MaterialTheme.colorScheme
     val startDisplay = startLabel.ifBlank {
-        if (startTime.isNotBlank() && !showInlineTimes) "出发点（$startTime）" else "出发点（未上报路名）"
+        if (startTime.isNotBlank() && !showInlineTimes) "起点 $startTime" else "起点"
     }
     val endDisplay = endLabel.ifBlank {
-        if (endTime.isNotBlank() && !showInlineTimes) "到达点（$endTime）" else "到达点（未上报路名）"
+        if (endTime.isNotBlank() && !showInlineTimes) "终点 $endTime" else "终点"
     }
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(1.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -1073,7 +1088,7 @@ private fun VerticalOriginDestBlock(
             if (showInlineTimes && startTime.isNotBlank()) {
                 Text(
                     text = startTime,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
@@ -1084,12 +1099,12 @@ private fun VerticalOriginDestBlock(
             modifier = Modifier
                 .padding(start = 3.dp, top = 1.dp, bottom = 1.dp)
                 .width(1.2.dp)
-                .height(10.dp)
+                .height(11.dp)
                 .background(scheme.outlineVariant.copy(alpha = 0.55f)),
         )
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Box(
                 modifier = Modifier
@@ -1110,7 +1125,7 @@ private fun VerticalOriginDestBlock(
             if (showInlineTimes && endTime.isNotBlank()) {
                 Text(
                     text = endTime,
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
@@ -1120,7 +1135,7 @@ private fun VerticalOriginDestBlock(
     }
 }
 
-/** 行程记录日期分组头（如「今天 · 4 段 · 52.3 km」）。 */
+/** 行程记录日期分组头（零中点清爽排布，如左「今天  12月4日」，右「4段  52.3 km」）。 */
 @Composable
 private fun TripDateGroupHeader(
     dateKey: String,
@@ -1129,36 +1144,69 @@ private fun TripDateGroupHeader(
 ) {
     val scheme = MaterialTheme.colorScheme
     val yesterdayKey = remember(todayKey) { shiftChinaDateKey(todayKey, -1L, maxDateKey = todayKey) }
-    val dayTitle = when (dateKey) {
-        todayKey -> "今天 · ${dateKey.substring(5)}"
-        yesterdayKey -> "昨天 · ${dateKey.substring(5)}"
-        else -> if (dateKey.length == 10) dateKey.substring(5) else dateKey
+    val shortDate = remember(dateKey) { formatShortMonthDay(dateKey) }
+    val primaryTitle = when (dateKey) {
+        todayKey -> "今天"
+        yesterdayKey -> "昨天"
+        else -> shortDate
     }
+    val secondaryDate = if (dateKey == todayKey || dateKey == yesterdayKey) shortDate else ""
     val totalKm = trips.mapNotNull { it.distanceKm }.sum()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, end = 4.dp, top = 4.dp),
+            .padding(start = 4.dp, end = 4.dp, top = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            text = dayTitle,
-            style = MaterialTheme.typography.labelLarge.copy(
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            color = scheme.onSurface,
-            maxLines = 1,
-            softWrap = false,
-        )
-        Text(
-            text = if (totalKm > 0.0) "${trips.size} 段 · ${formatOneDecimal(totalKm)} km" else "${trips.size} 段",
-            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-            color = scheme.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = primaryTitle,
+                style = MaterialTheme.typography.labelLarge.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = scheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (secondaryDate.isNotEmpty()) {
+                Text(
+                    text = secondaryDate,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "${trips.size}段",
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (totalKm > 0.0) {
+                Text(
+                    text = "${formatOneDecimal(totalKm)} km",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
     }
 }
 
@@ -1413,18 +1461,18 @@ private fun EnergyDashboardCard(
 
             val columns = buildList {
                 if (powertrain != PowertrainType.ICE) {
-                    val sub = buildList {
+                    val subs = buildList {
                         breakdown.avgElecKwh100km?.let { add("电耗 ${formatOneDecimal(it)} kWh") }
                         breakdown.afterChargeAvgSpeedKmh?.let { add("均速 ${it.roundToInt()} km/h") }
-                    }.joinToString(" · ")
-                    add(Triple("充后里程", formatKm(breakdown.afterChargeKm), sub))
+                    }
+                    add(Triple("充后里程", formatKm(breakdown.afterChargeKm), subs))
                 }
                 if (powertrain != PowertrainType.BEV) {
-                    val sub = buildList {
+                    val subs = buildList {
                         breakdown.avgFuelL100km?.let { add("油耗 ${formatOneDecimal(it)} L") }
                         breakdown.afterOilAvgSpeedKmh?.let { add("均速 ${it.roundToInt()} km/h") }
-                    }.joinToString(" · ")
-                    add(Triple("油后里程", formatKm(breakdown.afterOilKm), sub))
+                    }
+                    add(Triple("油后里程", formatKm(breakdown.afterOilKm), subs))
                 }
             }
             if (columns.isNotEmpty()) {
@@ -1432,7 +1480,7 @@ private fun EnergyDashboardCard(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    columns.forEachIndexed { idx, (label, value, sub) ->
+                    columns.forEachIndexed { idx, (label, value, subs) ->
                         if (idx > 0) {
                             Box(
                                 modifier = Modifier
@@ -1444,7 +1492,7 @@ private fun EnergyDashboardCard(
                         }
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
                             Text(
                                 text = label,
@@ -1464,14 +1512,22 @@ private fun EnergyDashboardCard(
                                 maxLines = 1,
                                 softWrap = false,
                             )
-                            if (sub.isNotBlank()) {
-                                Text(
-                                    text = sub,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                    color = scheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            if (subs.isNotEmpty()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    subs.forEach { s ->
+                                        Text(
+                                            text = s,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = scheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1610,8 +1666,8 @@ private fun TripRecordingStatusCard(
                 val stateErr = tripState.sectionErrors["state"]
                 val summary = when {
                     tripState.isTogglingSwitch -> "正在同步开关状态…"
-                    tripState.recordSwitchOn == true -> "已开启 · 每次熄火后自动同步新行程"
-                    tripState.recordSwitchOn == false -> "已关闭 · 开启后记录后续行程（历史不补录）"
+                    tripState.recordSwitchOn == true -> "已开启，每次熄火后自动同步新行程"
+                    tripState.recordSwitchOn == false -> "已关闭，开启后记录后续行程（历史不补录）"
                     !stateErr.isNullOrBlank() -> "状态读取受限（$stateErr）"
                     else -> "开启后自动记录后续熄火行程与轨迹"
                 }
@@ -1631,43 +1687,75 @@ private fun TripRecordingStatusCard(
 private fun TripSummaryStrip(
     prefix: String,
     summary: TripPeriodSummary,
-    powertrain: PowertrainType,
+    cloudTotalDistanceKm: Double?,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val parts = buildList {
-        add(prefix)
-        if (summary.totalDistanceKm > 0.0) add("共 ${formatOneDecimal(summary.totalDistanceKm)} km")
-        if (summary.totalDurationMin > 0) add(formatDurationMin(summary.totalDurationMin))
-        if (powertrain != PowertrainType.ICE && summary.avgElecKwh100km != null) {
-            add("均电耗 ${formatOneDecimal(summary.avgElecKwh100km)}")
-        } else if (powertrain != PowertrainType.BEV && summary.avgFuelL100km != null) {
-            add("均油耗 ${formatOneDecimal(summary.avgFuelL100km)}")
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = prefix,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            if (summary.totalDistanceKm > 0.0) {
+                Text(
+                    text = "${formatOneDecimal(summary.totalDistanceKm)} km",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+        val rightText = when {
+            cloudTotalDistanceKm != null && cloudTotalDistanceKm > summary.totalDistanceKm ->
+                "累计 ${formatOneDecimal(cloudTotalDistanceKm)} km"
+            summary.totalDurationMin > 0 ->
+                "用时 ${formatDurationMin(summary.totalDurationMin)}"
+            else -> ""
+        }
+        if (rightText.isNotEmpty()) {
+            Text(
+                text = rightText,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
-    Text(
-        text = parts.joinToString(" · "),
-        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-        color = scheme.onSurfaceVariant,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(horizontal = 4.dp),
-    )
 }
 
 /**
- * 重设计后的路线优先行程卡片：
- * - 左侧核心突出「从哪出发 → 到哪结束」垂直路线时间轴，一眼分辨每段行程去向；
- * - 右侧醒目展示里程与时长；底栏汇总车速与能耗；整卡点击从底部上滑展开完整地图详情抽屉。
+ * 路线优先行程卡片：
+ * - 顶部只显示干净的起止时刻与至多 1 个轻状态标（零堆砌标签）；
+ * - 中段以「起点 → 终点」垂直路线与大字里程/时长形成左右清晰呼应；
+ * - 底栏以均衡间距列示车速与能耗，整卡点击从底部上滑展开完整详情抽屉。
  */
 @Composable
 private fun TripRecordRouteCard(
     item: TripRecordItem,
     powertrain: PowertrainType,
+    showDatePrefix: Boolean = true,
     onClick: () -> Unit,
 ) {
     val view = LocalView.current
     val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
     val interaction = remember { MutableInteractionSource() }
 
     RuiShowroomCard(
@@ -1688,74 +1776,67 @@ private fun TripRecordRouteCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(11.dp),
         ) {
-            // 顶部：行程时间 + 地图/评分轻标签
+            // 顶部：纯净时刻区间 + 至多 1 个轻量标签
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
+                val timeHeading = if (showDatePrefix) {
+                    buildTripDateClockRange(item).ifBlank { formatShortMonthDay(item.dateKey).ifBlank { "行程记录" } }
+                } else {
+                    buildTripClockRange(item).ifBlank { formatShortMonthDay(item.dateKey).ifBlank { "行程记录" } }
+                }
                 Text(
-                    text = buildTripTimeRange(item).ifBlank { item.dateKey.ifBlank { "历史行程" } },
-                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    text = timeHeading,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
                     softWrap = false,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (item.isZeroFuelTrip && powertrain != PowertrainType.ICE) {
-                    val isDark = LocalDarkTheme.current
-                    val pureEvAccent = if (isDark) Color(0xFF4ADE80) else Color(0xFF16A34A)
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(pureEvAccent.copy(alpha = if (isDark) 0.16f else 0.11f))
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = "纯电",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = pureEvAccent,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                when {
+                    item.score != null -> {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(scheme.surfaceContainerHigh)
+                                .padding(horizontal = 8.dp, vertical = 2.5.dp),
+                        ) {
+                            Text(
+                                text = "${item.score}分",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
-                }
-                if (item.effectiveMapPoints.size >= 2) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(scheme.primaryContainer.copy(alpha = 0.72f))
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = "地图",
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                            color = scheme.onPrimaryContainer,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                }
-                item.score?.let { score ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(scheme.surfaceContainerHigh)
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = "$score 分",
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = scheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
+                    item.isZeroFuelTrip && powertrain != PowertrainType.ICE -> {
+                        val pureEvAccent = if (isDark) Color(0xFF4ADE80) else Color(0xFF16A34A)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(pureEvAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
+                                .padding(horizontal = 7.dp, vertical = 2.5.dp),
+                        ) {
+                            Text(
+                                text = "纯电",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                color = pureEvAccent,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
                     }
                 }
             }
@@ -1783,7 +1864,7 @@ private fun TripRecordRouteCard(
                         horizontalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = item.distanceKm?.let(::formatOneDecimal) ?: "—",
+                            text = item.distanceKm?.let(::formatOneDecimal) ?: "--",
                             style = MaterialTheme.typography.headlineSmall.copy(
                                 fontSize = 23.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -1815,13 +1896,11 @@ private fun TripRecordRouteCard(
                 }
             }
 
-            // 底栏：车速与能耗摘要 + 右侧轻箭头
-            val footerTags = buildList {
+            // 底栏：均衡间距的车速与能耗摘要 + 右侧轻箭头（零中点拼接）
+            val footerItems = buildList {
                 item.avgSpeedKmh?.let { add("均速 ${it.roundToInt()} km/h") }
                 item.maxSpeedKmh?.let { add("极速 ${it.roundToInt()} km/h") }
-                if (item.isZeroFuelTrip && powertrain != PowertrainType.ICE) {
-                    add("纯电零油耗")
-                } else {
+                if (!item.isZeroFuelTrip || powertrain == PowertrainType.ICE) {
                     if (powertrain != PowertrainType.ICE) {
                         item.avgElecKwh100km?.let { add("电耗 ${formatOneDecimal(it)} kWh") }
                     }
@@ -1829,22 +1908,30 @@ private fun TripRecordRouteCard(
                         item.avgFuelL100km?.takeIf { it > 0.0 }?.let { add("油耗 ${formatOneDecimal(it)} L") }
                     }
                 }
-            }
-            if (footerTags.isNotEmpty()) {
+            }.take(3)
+            if (footerItems.isNotEmpty()) {
                 RuiShowroomDivider(horizontalPadding = 0.dp)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = footerTags.joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
                         modifier = Modifier.weight(1f),
-                    )
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        footerItems.forEach { metric ->
+                            Text(
+                                text = metric,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                     Icon(
                         imageVector = RuiIcons.ChevronRight,
                         contentDescription = null,
@@ -1883,13 +1970,10 @@ private fun TripAnalysisCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                val badge = buildString {
-                    item.score?.let { append("$it 分") }
-                    if (!item.grade.isNullOrBlank()) {
-                        if (isNotEmpty()) append(" · ")
-                        append(item.grade)
-                    }
-                }
+                val badge = buildList {
+                    item.score?.let { add("${it}分") }
+                    item.grade?.takeIf { it.isNotBlank() }?.let { add(it) }
+                }.joinToString(" ")
                 if (badge.isNotBlank()) {
                     Box(
                         modifier = Modifier
@@ -1913,7 +1997,7 @@ private fun TripAnalysisCard(
 
             val stats = buildList {
                 item.distanceKm?.let { add("里程 ${formatOneDecimal(it)} km") }
-                item.durationMin?.let { add("时长 ${formatDurationMin(it)}") }
+                item.durationMin?.let { add("用时 ${formatDurationMin(it)}") }
                 if (powertrain != PowertrainType.ICE) {
                     item.avgElecKwh100km?.let { add("电耗 ${formatOneDecimal(it)} kWh") }
                 }
@@ -1922,21 +2006,41 @@ private fun TripAnalysisCard(
                 }
             }
             if (stats.isNotEmpty()) {
-                Text(
-                    text = stats.joinToString(" · "),
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    color = scheme.onSurfaceVariant,
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    stats.take(3).forEach { stat ->
+                        Text(
+                            text = stat,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
 
             if (item.highlights.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     item.highlights.forEach { line ->
-                        Text(
-                            text = "· $line",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = scheme.onSurface,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(4.dp)
+                                    .clip(CircleShape)
+                                    .background(scheme.onSurfaceVariant.copy(alpha = 0.6f)),
+                            )
+                            Text(
+                                text = line,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurface,
+                            )
+                        }
                     }
                 }
             }
@@ -2129,32 +2233,55 @@ private fun TripSectionEmptyCard(
     }
 }
 
+private data class HeroFooterStat(
+    val label: String,
+    val number: String,
+    val unit: String,
+)
+
 private fun buildHeroFooterStats(
     trip: TripRecordItem,
     powertrain: PowertrainType,
-): List<Pair<String, String>> = buildList {
-    trip.avgSpeedKmh?.let { add("平均车速" to "${formatOneDecimal(it)} km/h") }
-    trip.maxSpeedKmh?.let { add("最高车速" to "${it.roundToInt()} km/h") }
+): List<HeroFooterStat> = buildList {
+    trip.avgSpeedKmh?.let { add(HeroFooterStat("平均车速", formatOneDecimal(it), "km/h")) }
+    trip.maxSpeedKmh?.let { add(HeroFooterStat("最高车速", "${it.roundToInt()}", "km/h")) }
     if (powertrain != PowertrainType.ICE) {
-        trip.avgElecKwh100km?.let { add("百公里电耗" to "${formatOneDecimal(it)} kWh") }
+        trip.avgElecKwh100km?.let { add(HeroFooterStat("百公里电耗", formatOneDecimal(it), "kWh")) }
     }
     if (powertrain != PowertrainType.BEV && size < 3) {
         trip.avgFuelL100km?.let {
             val label = if (it == 0.0) "燃油消耗" else "本程油耗"
-            val value = if (it == 0.0) "0.0 L" else "${formatOneDecimal(it)} L"
-            add(label to value)
+            add(HeroFooterStat(label, formatOneDecimal(it), "L"))
         }
     }
     if (size < 3) {
-        trip.score?.let { add("驾驶评分" to "$it 分") }
+        trip.score?.let { add(HeroFooterStat("驾驶评分", "$it", "分")) }
     }
 }.take(3)
 
-private fun buildTripTimeRange(trip: TripRecordItem): String = when {
-    trip.startTimeText.isNotBlank() && trip.endTimeText.isNotBlank() ->
-        "${trip.startTimeText} – ${trip.endTimeText}"
-    trip.startTimeText.isNotBlank() -> trip.startTimeText
-    else -> trip.dateKey
+private fun formatShortMonthDay(dateKey: String): String {
+    if (dateKey.length >= 10 && dateKey[4] == '-' && dateKey[7] == '-') {
+        val m = dateKey.substring(5, 7).toIntOrNull()
+        val d = dateKey.substring(8, 10).toIntOrNull()
+        if (m != null && d != null) return "${m}月${d}日"
+    }
+    return dateKey
+}
+
+private fun buildTripClockRange(trip: TripRecordItem): String {
+    val startClock = extractClockLabel(trip.startTimeText)
+    val endClock = extractClockLabel(trip.endTimeText)
+    return when {
+        startClock.isNotBlank() && endClock.isNotBlank() -> "$startClock - $endClock"
+        startClock.isNotBlank() -> startClock
+        else -> ""
+    }
+}
+
+private fun buildTripDateClockRange(trip: TripRecordItem): String {
+    val datePart = formatShortMonthDay(trip.dateKey)
+    val clockPart = buildTripClockRange(trip)
+    return listOf(datePart, clockPart).filter { it.isNotBlank() }.joinToString(" ")
 }
 
 private fun extractClockLabel(raw: String): String {
@@ -2166,10 +2293,11 @@ private fun extractClockLabel(raw: String): String {
 
 private fun formatOneDecimal(v: Double): String = String.format(Locale.US, "%.1f", v)
 
-private fun formatKm(km: Double?): String = if (km != null) "${formatOneDecimal(km)} km" else "—"
+private fun formatKm(km: Double?): String = if (km != null) "${formatOneDecimal(km)} km" else "--"
 
 private fun formatDurationMin(min: Int?): String = when {
-    min == null -> "—"
-    min >= 60 -> "${min / 60}h ${min % 60}m"
-    else -> "$min 分钟"
+    min == null -> "--"
+    min >= 60 && min % 60 == 0 -> "${min / 60}小时"
+    min >= 60 -> "${min / 60}小时${min % 60}分"
+    else -> "${min}分钟"
 }

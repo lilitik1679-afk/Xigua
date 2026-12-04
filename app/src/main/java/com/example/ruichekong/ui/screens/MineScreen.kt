@@ -88,6 +88,7 @@ import com.example.ruichekong.data.extractVehicleModelName
 import com.example.ruichekong.data.resolveCarModelPreset
 import com.example.ruichekong.data.resolveVehicleDisplayName
 import com.example.ruichekong.ui.components.CarAppearancePickerDialog
+import com.example.ruichekong.ui.components.RuiAnnouncementCenterDialog
 import com.example.ruichekong.ui.components.RuiMapStylePreviewBanner
 import com.example.ruichekong.ui.components.findLifecycleOwner
 import com.example.ruichekong.ui.components.formatCarAppearanceTrailing
@@ -138,6 +139,7 @@ fun MineScreen(
     var showMapStyleDialog by remember { mutableStateOf(false) }
     var showDiagnosticDialog by remember { mutableStateOf(false) }
     var showEagleEyeDialog by remember { mutableStateOf(false) }
+    var showAnnouncementDialog by remember { mutableStateOf(false) }
     var ignoringBattery by remember(context) { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
     DisposableEffect(lifecycleOwner) {
@@ -521,6 +523,14 @@ fun MineScreen(
                     showChevron = true,
                     onClick = { showEagleEyeDialog = true },
                 )
+                RuiShowroomDivider()
+                RuiShowroomRow(
+                    title = "免责声明与公告",
+                    summary = "查看非官方声明、安全红线与系统公告",
+                    trailingText = "查看",
+                    showChevron = true,
+                    onClick = { showAnnouncementDialog = true },
+                )
             }
         }
     }
@@ -684,6 +694,12 @@ fun MineScreen(
             uiState = uiState,
             repository = repository,
             onDismiss = { showEagleEyeDialog = false },
+        )
+    }
+
+    if (showAnnouncementDialog) {
+        RuiAnnouncementCenterDialog(
+            onDismiss = { showAnnouncementDialog = false },
         )
     }
 }
