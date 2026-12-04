@@ -112,6 +112,7 @@ import com.example.ruichekong.data.preferredEvRangeKm
 import com.example.ruichekong.data.primaryRangeKm
 import com.example.ruichekong.data.resolveCarModelPreset
 import com.example.ruichekong.data.resolveVehicleDisplayName
+import com.example.ruichekong.data.resolveVehicleIdentity
 import com.example.ruichekong.data.resolvedEvRangeStandard
 import com.example.ruichekong.data.summarizeWindowsState
 import com.example.ruichekong.ui.components.CarAppearancePickerDialog
@@ -199,13 +200,13 @@ fun VehicleControlScreen(
             modelOverrides = uiState.settings.carModelOverrides,
         )
     }
-    val autoMatchedModel = remember(vehicle, uiState.settings.customVehicleNames) {
-        resolveCarModelPreset(
+    val vehicleIdentity = remember(vehicle, uiState.settings.customVehicleNames) {
+        resolveVehicleIdentity(
             vehicle = vehicle,
             customNames = uiState.settings.customVehicleNames,
-            modelOverrides = emptyMap(),
         )
     }
+    val autoMatchedModel = vehicleIdentity.autoMatchedPreset
 
     // 触觉闭环 + 执行结果短暂停留于标题状态行后自动复原（零弹窗打扰）
     val progress = uiState.controlProgress
@@ -554,7 +555,11 @@ fun VehicleControlScreen(
             )
             RuiSegmentedActionRow(
                 title = formatCarAppearanceTrailing(carModel, uiState.settings.carPaint),
-                summary = "奇瑞官网 28 款官方实车图 · 同步桌面小组件",
+                summary = if (vehicleIdentity.modelYear != null) {
+                    "奇瑞集团 ${CarModelPreset.entries.size} 款官方实车图 · 识别为 ${vehicleIdentity.labelWithYear}"
+                } else {
+                    "奇瑞集团 ${CarModelPreset.entries.size} 款官方实车图 · 同步桌面小组件"
+                },
                 trailingText = "更换",
                 selected = false,
                 index = 0,
@@ -585,13 +590,12 @@ fun VehicleControlScreen(
 
     if (showCarAppearanceDialog && vehicle != null) {
         val vehicleKey = vehicle.vinKey
-        val isOverridden = uiState.settings.carModelOverrides.containsKey(vehicleKey)
         CarAppearancePickerDialog(
             selectedModel = carModel,
             autoMatchedModel = autoMatchedModel,
-            isManuallyOverridden = isOverridden,
+            autoMatchedLabel = vehicleIdentity.labelWithYear,
             selectedPaint = uiState.settings.carPaint,
-            onSelectModel = { preset ->
+            onConfirm = { preset, paint ->
                 repository?.updateSettings { cur ->
                     val next = cur.carModelOverrides.toMutableMap()
                     if (preset == autoMatchedModel) {
@@ -599,16 +603,11 @@ fun VehicleControlScreen(
                     } else {
                         next[vehicleKey] = preset
                     }
-                    cur.copy(carModelOverrides = next.toMap())
+                    cur.copy(
+                        carModelOverrides = next.toMap(),
+                        carPaint = paint,
+                    )
                 }
-            },
-            onResetToAuto = {
-                repository?.updateSettings { cur ->
-                    cur.copy(carModelOverrides = cur.carModelOverrides - vehicleKey)
-                }
-            },
-            onSelectPaint = { paint ->
-                repository?.updateSettings { cur -> cur.copy(carPaint = paint) }
             },
             onDismiss = { showCarAppearanceDialog = false },
         )

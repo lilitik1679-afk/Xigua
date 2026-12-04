@@ -87,6 +87,7 @@ import com.example.ruichekong.data.VehicleRepository
 import com.example.ruichekong.data.extractVehicleModelName
 import com.example.ruichekong.data.resolveCarModelPreset
 import com.example.ruichekong.data.resolveVehicleDisplayName
+import com.example.ruichekong.data.resolveVehicleIdentity
 import com.example.ruichekong.ui.components.CarAppearancePickerDialog
 import com.example.ruichekong.ui.components.RuiAnnouncementCenterDialog
 import com.example.ruichekong.ui.components.RuiMapStylePreviewBanner
@@ -360,6 +361,12 @@ fun MineScreen(
                             modelOverrides = settings.carModelOverrides,
                         )
                     }
+                    val currentIdentity = remember(currentVehicle, settings.customVehicleNames) {
+                        resolveVehicleIdentity(
+                            vehicle = currentVehicle,
+                            customNames = settings.customVehicleNames,
+                        )
+                    }
                     if (uiState.isLoggedIn && currentVehicle.platform == PlatformKind.ZHIYUN_V0300) {
                         RuiShowroomDivider()
                         RuiShowroomRow(
@@ -376,6 +383,7 @@ fun MineScreen(
                     RuiShowroomDivider()
                     RuiShowroomRow(
                         title = "车辆名称",
+                        summary = currentIdentity.modelYear?.let { "识别年款：${currentIdentity.labelWithYear}" },
                         trailingText = displayModelName,
                         showChevron = true,
                         onClick = { showRenameVehicleDialog = true },
@@ -597,18 +605,17 @@ fun MineScreen(
             customNames = settings.customVehicleNames,
             modelOverrides = settings.carModelOverrides,
         )
-        val autoMatchedModel = resolveCarModelPreset(
+        val identity = resolveVehicleIdentity(
             vehicle = currentVehicle,
             customNames = settings.customVehicleNames,
-            modelOverrides = emptyMap(),
         )
-        val isOverridden = settings.carModelOverrides.containsKey(vehicleKey)
+        val autoMatchedModel = identity.autoMatchedPreset
         CarAppearancePickerDialog(
             selectedModel = selectedModel,
             autoMatchedModel = autoMatchedModel,
-            isManuallyOverridden = isOverridden,
+            autoMatchedLabel = identity.labelWithYear,
             selectedPaint = settings.carPaint,
-            onSelectModel = { preset ->
+            onConfirm = { preset, paint ->
                 repository?.updateSettings { cur ->
                     val next = cur.carModelOverrides.toMutableMap()
                     if (preset == autoMatchedModel) {
@@ -616,16 +623,11 @@ fun MineScreen(
                     } else {
                         next[vehicleKey] = preset
                     }
-                    cur.copy(carModelOverrides = next.toMap())
+                    cur.copy(
+                        carModelOverrides = next.toMap(),
+                        carPaint = paint,
+                    )
                 }
-            },
-            onResetToAuto = {
-                repository?.updateSettings { cur ->
-                    cur.copy(carModelOverrides = cur.carModelOverrides - vehicleKey)
-                }
-            },
-            onSelectPaint = { paint ->
-                repository?.updateSettings { cur -> cur.copy(carPaint = paint) }
             },
             onDismiss = { showCarAppearanceDialog = false },
         )

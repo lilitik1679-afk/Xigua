@@ -27,6 +27,7 @@ import com.example.ruichekong.data.effectiveTyreBar
 import com.example.ruichekong.data.effectiveWidgetSlots
 import com.example.ruichekong.data.extractBestModelNameFromDetailPayload
 import com.example.ruichekong.data.extractVehicleModelName
+import com.example.ruichekong.data.extractVehicleModelYear
 import com.example.ruichekong.data.formatControlFailureMessage
 import com.example.ruichekong.data.formatRelativeSyncTime
 import com.example.ruichekong.data.formatVehicleSyncStatus
@@ -41,6 +42,7 @@ import com.example.ruichekong.data.resolveCabinCapabilities
 import com.example.ruichekong.data.resolveCarModelPreset
 import com.example.ruichekong.data.resolveVehicleControlCapabilities
 import com.example.ruichekong.data.resolveVehicleDisplayName
+import com.example.ruichekong.data.resolveVehicleIdentity
 import com.example.ruichekong.data.resolveWireControlAction
 import com.example.ruichekong.data.sanitizeVehicleState
 import com.example.ruichekong.data.shouldUpgradeVehicleModelName
@@ -394,7 +396,7 @@ class PowertrainDetectionTest {
 
     @Test
     fun matchesOfficialCheryCarModelsAndHonorsManualOverrides() {
-        assertEquals(28, CarModelPreset.entries.size)
+        assertEquals(45, CarModelPreset.entries.size)
         assertEquals(CarModelPreset.entries.size, CarModelPreset.entries.map { it.id }.toSet().size)
         assertEquals(CarModelSeries.entries.toSet(), CarModelPreset.entries.map { it.series }.toSet())
 
@@ -416,7 +418,10 @@ class PowertrainDetectionTest {
         }
         assertEquals("瑞虎 8 PRO", extractVehicleModelName("T18FL3_普通_2022 车型"))
         assertEquals("瑞虎 8 PRO", extractVehicleModelName("瑞虎8PRO 2023款 290T 两驱浩瀚版"))
+        assertEquals("瑞虎 8 PRO", extractVehicleModelName("2025款 瑞虎8 PRO 290T 两驱浩瀚版"))
         assertEquals("瑞虎 8 PRO", extractVehicleModelName("瑞虎8 PRO新能源 2023款 100km 冠军版"))
+        assertEquals("星途 ET5", extractVehicleModelName("星途 ET5 2026款 四驱版"))
+        assertEquals("捷途 X70 PLUS", extractVehicleModelName("捷途X70 PLUS 2025款 冠军版"))
 
         // 车名为自定义昵称时，仍能通过 vehicleTypeId 识别出瑞虎 8 PRO
         val customNamedT8Pro = VehicleInfo(
@@ -431,7 +436,7 @@ class PowertrainDetectionTest {
         )
         assertEquals(CarModelPreset.Tiggo8Pro, resolveCarModelPreset(customNamedT8Pro))
 
-        // 云端 detail-simple 载荷提取与智能升级（T18 / 未知工装串 -> 瑞虎 8 PRO；严防把已识别子型号降级）
+        // 云端 detail-simple 载荷提取与智能升级（T18 / 未知工装串 -> 瑞虎 8 PRO；分离 modelYear 字段自动合并）
         val detailPayload = mapOf(
             "data" to mapOf(
                 "vehicleName" to "T18_普通_2022 车型",
@@ -445,7 +450,19 @@ class PowertrainDetectionTest {
         assertTrue(shouldUpgradeVehicleModelName("SQR6471", extractedDetail))
         assertFalse(shouldUpgradeVehicleModelName("瑞虎8 PRO", "瑞虎8"))
 
-        // 其余 27 款官网车型与内部研发代号全覆盖核验（长后缀优先，不串型号）
+        val splitYearPayload = mapOf(
+            "data" to mapOf(
+                "seriesName" to "星途瑶光 C-DM",
+                "modelYear" to "2025",
+            ),
+        )
+        val extractedSplitYear = extractBestModelNameFromDetailPayload(splitYearPayload)
+        assertEquals("2025款 星途瑶光 C-DM", extractedSplitYear)
+        assertTrue(shouldUpgradeVehicleModelName("星途瑶光 C-DM", extractedSplitYear))
+        assertEquals(2025, extractVehicleModelYear(extractedSplitYear))
+        assertEquals(CarModelPreset.ExeedYaoguangCdm, matchCarModelPreset(extractedSplitYear))
+
+        // 全系 45 款官网车型、星途/捷途子品牌、内部研发代号与年款区分核验
         assertEquals(CarModelPreset.FulwinA9L, matchCarModelPreset("E01_普通_2023 车型"))
         assertEquals(CarModelPreset.FulwinA9L, matchCarModelPreset("风云A9L 2026款 260伯牙奢享版"))
         assertEquals(CarModelPreset.FulwinA9, matchCarModelPreset("E02_2025"))
@@ -453,8 +470,44 @@ class PowertrainDetectionTest {
         assertEquals(CarModelPreset.FulwinT11, matchCarModelPreset("奇瑞风云T11 2027款 旗舰版"))
         assertEquals(CarModelPreset.FulwinT9L, matchCarModelPreset("风云T9L 四驱智驾版"))
         assertEquals(CarModelPreset.FulwinT9, matchCarModelPreset("T28_2024"))
-        assertEquals(CarModelPreset.FulwinT9, matchCarModelPreset("风云T9 2025款 220长续航版"))
+        assertEquals(CarModelPreset.FulwinT9, matchCarModelPreset("风云T9 2024款 120标准型"))
+        assertEquals(CarModelPreset.FulwinT9LongRange, matchCarModelPreset("风云T9 2025款 220长续航版"))
+        assertEquals(CarModelPreset.FulwinT9LongRange, matchCarModelPreset("风云T9 2026款 旗舰版"))
         assertEquals(CarModelPreset.FulwinT7, matchCarModelPreset("风云T7 2026款"))
+
+        // 星途 · 星纪元 7 款官方车型
+        assertEquals(CarModelPreset.XingjiyuanES, matchCarModelPreset("E03_2025"))
+        assertEquals(CarModelPreset.XingjiyuanES, matchCarModelPreset("星途星纪元ES 2025款"))
+        assertEquals(CarModelPreset.XingjiyuanET, matchCarModelPreset("E0Y_2025"))
+        assertEquals(CarModelPreset.XingjiyuanET, matchCarModelPreset("星纪元 ET 增程四驱"))
+        assertEquals(CarModelPreset.ExeedEt5, matchCarModelPreset("E05_2026"))
+        assertEquals(CarModelPreset.ExeedEt5, matchCarModelPreset("星途 ET5 2026款"))
+        assertEquals(CarModelPreset.ExeedLanyueCdm, matchCarModelPreset("M36TPHEV_2025"))
+        assertEquals(CarModelPreset.ExeedLanyueCdm, matchCarModelPreset("星途揽月 C-DM 2025款"))
+        assertEquals(CarModelPreset.ExeedYaoguangCdm, matchCarModelPreset("M38TPHEV_2025"))
+        assertEquals(CarModelPreset.ExeedYaoguangCdm, matchCarModelPreset("星途瑶光 C-DM 电四驱"))
+        assertEquals(CarModelPreset.ExeedYaoguang, matchCarModelPreset("M38T_2024"))
+        assertEquals(CarModelPreset.ExeedYaoguang, matchCarModelPreset("星途瑶光 2025款 400T"))
+        assertEquals(CarModelPreset.ExeedLingyun, matchCarModelPreset("M31TFL2_2025"))
+        assertEquals(CarModelPreset.ExeedLingyun, matchCarModelPreset("星途凌云 2025款 400T"))
+
+        // 捷途 · 山海 9 款官方车型
+        assertEquals(CarModelPreset.JetourTraveler, matchCarModelPreset("T1J_2025"))
+        assertEquals(CarModelPreset.JetourTraveler, matchCarModelPreset("捷途旅行者 2026款 2.0TD"))
+        assertEquals(CarModelPreset.JetourTravelerCdm, matchCarModelPreset("T1P_2025"))
+        assertEquals(CarModelPreset.JetourTravelerCdm, matchCarModelPreset("捷途山海T2 2025款 C-DM"))
+        assertEquals(CarModelPreset.JetourTravelerCdm, matchCarModelPreset("捷途旅行者 C-DM"))
+        assertEquals(CarModelPreset.JetourShanhaiT1, matchCarModelPreset("T2J_2025"))
+        assertEquals(CarModelPreset.JetourShanhaiT1, matchCarModelPreset("捷途山海T1 2025款"))
+        assertEquals(CarModelPreset.JetourShanhaiL7Plus, matchCarModelPreset("捷途山海L7 PLUS 2025款"))
+        assertEquals(CarModelPreset.JetourFreedom, matchCarModelPreset("捷途自由者 2025款 2.0TD"))
+        assertEquals(CarModelPreset.JetourX70Plus, matchCarModelPreset("F01_2025"))
+        assertEquals(CarModelPreset.JetourX70Plus, matchCarModelPreset("捷途X70 PLUS 2025款"))
+        assertEquals(CarModelPreset.JetourX70L, matchCarModelPreset("捷途X70L 2026款"))
+        assertEquals(CarModelPreset.JetourX90, matchCarModelPreset("X90PRO_2025"))
+        assertEquals(CarModelPreset.JetourX90, matchCarModelPreset("全新捷途X90 2025款"))
+        assertEquals(CarModelPreset.JetourDasheng, matchCarModelPreset("T1DFL_2025"))
+        assertEquals(CarModelPreset.JetourDasheng, matchCarModelPreset("捷途大圣 2025款"))
 
         assertEquals(CarModelPreset.Tiggo9X, matchCarModelPreset("瑞虎9X 2026款 四驱旗舰"))
         assertEquals(CarModelPreset.Tiggo9, matchCarModelPreset("T26_普通_2024 车型"))
@@ -464,6 +517,7 @@ class PowertrainDetectionTest {
         assertEquals(CarModelPreset.Tiggo8Plus, matchCarModelPreset("瑞虎8L 2025款 2.0T"))
         assertEquals(CarModelPreset.Tiggo8Leopard, matchCarModelPreset("第五代瑞虎8 豹款"))
         assertEquals(CarModelPreset.Tiggo8Tiger, matchCarModelPreset("第五代瑞虎8 虎款"))
+        assertEquals(CarModelPreset.Tiggo8Tiger, matchCarModelPreset("瑞虎8 2026款 旗舰型"))
         assertEquals(CarModelPreset.Tiggo8Zhuoyue, matchCarModelPreset("T18_普通_2021 车型"))
         assertEquals(CarModelPreset.Tiggo8Zhuoyue, matchCarModelPreset("瑞虎8 卓越版"))
         assertEquals(CarModelPreset.Tiggo7L, matchCarModelPreset("瑞虎7L 2026款"))
@@ -494,7 +548,7 @@ class PowertrainDetectionTest {
         val iceDemo = DemoVehicleFactory.vehicleFor(PowertrainType.ICE)
         assertEquals(CarModelPreset.Tiggo9, resolveCarModelPreset(iceDemo))
         assertEquals(
-            CarModelPreset.FulwinA9,
+            CarModelPreset.XingjiyuanES,
             resolveCarModelPreset(DemoVehicleFactory.vehicleFor(PowertrainType.BEV)),
         )
         val overriddenSettings = RuiUserSettings(
@@ -506,6 +560,53 @@ class PowertrainDetectionTest {
         )
         val snap = widgetSnapshotOf(iceDemo, DemoVehicleFactory.stateFor(PowertrainType.ICE), overriddenSettings, isDemo = true)
         assertEquals(CarModelPreset.Arrizo8Pro, snap.carModel)
+    }
+
+    @Test
+    fun extractsPreciseVehicleModelYearFromCommercialNamesAndVinFallback() {
+        // 1. 商用显式年款、MY 代号、两位数简称年款
+        assertEquals(2026, extractVehicleModelYear("风云A9L 2026款 260伯牙奢享版"))
+        assertEquals(2025, extractVehicleModelYear("25款 瑞虎9 旗舰版"))
+        assertEquals(2026, extractVehicleModelYear("M1E26MY_16T"))
+        assertEquals(2023, extractVehicleModelYear("T18FL323MY_16T_730DHB"))
+        assertEquals(2024, extractVehicleModelYear("星途瑶光 2024年款"))
+
+        // 2. 工程立项年（E01_普通_2023 车型）遇实车 2025 年 VIN 第 10 位 'S' 时，以更新的实车生产年款为准
+        assertEquals(2025, extractVehicleModelYear("E01_普通_2023 车型", vin = "LVVDB11B0SD000001"))
+        assertEquals(2026, extractVehicleModelYear("E01_普通_2023车型年", vin = "LVVDB11B0TD000001"))
+        assertEquals(2023, extractVehicleModelYear("E01_普通_2023 车型", vin = "LVVD*********0001"))
+
+        // 3. 名称无年款时安全回退 VIN 第 10 位（跳过脱敏星号与 DEMO 占位符）
+        assertEquals(2024, extractVehicleModelYear("瑞虎8 PRO", vin = "LVVDB11B0RD000001"))
+        assertEquals(null, extractVehicleModelYear("瑞虎8 PRO", vin = "DEMO_PHEV_0000001"))
+        assertEquals(null, extractVehicleModelYear("瑞虎8 PRO", vin = "LVVD*********0001"))
+
+        // 4. 完整识别结果（结合 VIN 年款与年款敏感车型自动匹配）
+        val a9l2025 = VehicleInfo(
+            vin = "LVVDB11B0SD123456",
+            vinKey = "vk_a9l_25",
+            vinMasked = "LVVD*********3456",
+            vehicleName = "E01_普通_2023 车型",
+            platformRaw = "0",
+            platform = PlatformKind.NTSP_V3,
+            supportControl = true,
+        )
+        val identity = resolveVehicleIdentity(a9l2025)
+        assertEquals("风云 A9L", identity.modelName)
+        assertEquals(2025, identity.modelYear)
+        assertEquals("2025款 风云 A9L", identity.labelWithYear)
+        assertEquals(CarModelPreset.FulwinA9L, identity.autoMatchedPreset)
+
+        // 2026 年生产的 T28（风云 T9）结合 VIN 第 10 位 'T' 自动匹配新款长续航图
+        val t92026 = a9l2025.copy(
+            vin = "LVVDB11B0TD654321",
+            vinKey = "vk_t9_26",
+            vehicleName = "T28_普通_2024 车型",
+        )
+        val t9Identity = resolveVehicleIdentity(t92026)
+        assertEquals(2026, t9Identity.modelYear)
+        assertEquals("2026款 风云 T9", t9Identity.labelWithYear)
+        assertEquals(CarModelPreset.FulwinT9LongRange, t9Identity.autoMatchedPreset)
     }
 
     @Test

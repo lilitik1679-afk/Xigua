@@ -53,6 +53,7 @@ fun CarModelPreset.heroDrawableRes(paint: CarPaintStyle = CarPaintStyle.Obsidian
     CarModelPreset.FulwinA9 -> R.drawable.car_fulwin_a9
     CarModelPreset.FulwinT11 -> R.drawable.car_fulwin_t11
     CarModelPreset.FulwinT9L -> R.drawable.car_fulwin_t9l
+    CarModelPreset.FulwinT9LongRange -> R.drawable.car_fulwin_t9_longrange
     CarModelPreset.FulwinT9 -> R.drawable.car_fulwin_t9
     CarModelPreset.FulwinT7 -> R.drawable.car_fulwin_t7
     CarModelPreset.Tiggo9 -> R.drawable.car_tiggo9
@@ -73,6 +74,22 @@ fun CarModelPreset.heroDrawableRes(paint: CarPaintStyle = CarPaintStyle.Obsidian
     CarModelPreset.Arrizo8 -> R.drawable.car_arrizo8
     CarModelPreset.Arrizo7 -> R.drawable.car_arrizo7
     CarModelPreset.Arrizo5 -> R.drawable.car_arrizo5
+    CarModelPreset.XingjiyuanES -> R.drawable.car_xingjiyuan_es
+    CarModelPreset.XingjiyuanET -> R.drawable.car_xingjiyuan_et
+    CarModelPreset.ExeedEt5 -> R.drawable.car_exeed_et5
+    CarModelPreset.ExeedLanyueCdm -> R.drawable.car_exeed_lanyue_cdm
+    CarModelPreset.ExeedYaoguangCdm -> R.drawable.car_exeed_yaoguang_cdm
+    CarModelPreset.ExeedYaoguang -> R.drawable.car_exeed_yaoguang
+    CarModelPreset.ExeedLingyun -> R.drawable.car_exeed_lingyun
+    CarModelPreset.JetourTraveler -> R.drawable.car_jetour_traveler
+    CarModelPreset.JetourTravelerCdm -> R.drawable.car_jetour_traveler_cdm
+    CarModelPreset.JetourShanhaiT1 -> R.drawable.car_jetour_shanhai_t1
+    CarModelPreset.JetourShanhaiL7Plus -> R.drawable.car_jetour_shanhai_l7_plus
+    CarModelPreset.JetourFreedom -> R.drawable.car_jetour_freedom
+    CarModelPreset.JetourX70Plus -> R.drawable.car_jetour_x70_plus
+    CarModelPreset.JetourX70L -> R.drawable.car_jetour_x70l
+    CarModelPreset.JetourX90 -> R.drawable.car_jetour_x90
+    CarModelPreset.JetourDasheng -> R.drawable.car_jetour_dasheng
     CarModelPreset.Qq3 -> R.drawable.car_qq3
     CarModelPreset.QqXiaoMaYi -> R.drawable.car_qq_xiaomayi
     CarModelPreset.QqDuoMi -> R.drawable.car_qq_duomi
@@ -85,6 +102,7 @@ fun CarModelPreset.widgetDrawableRes(paint: CarPaintStyle = CarPaintStyle.Obsidi
     CarModelPreset.FulwinA9 -> R.drawable.car_fulwin_a9_widget
     CarModelPreset.FulwinT11 -> R.drawable.car_fulwin_t11_widget
     CarModelPreset.FulwinT9L -> R.drawable.car_fulwin_t9l_widget
+    CarModelPreset.FulwinT9LongRange -> R.drawable.car_fulwin_t9_longrange_widget
     CarModelPreset.FulwinT9 -> R.drawable.car_fulwin_t9_widget
     CarModelPreset.FulwinT7 -> R.drawable.car_fulwin_t7_widget
     CarModelPreset.Tiggo9 -> R.drawable.car_tiggo9_widget
@@ -105,6 +123,22 @@ fun CarModelPreset.widgetDrawableRes(paint: CarPaintStyle = CarPaintStyle.Obsidi
     CarModelPreset.Arrizo8 -> R.drawable.car_arrizo8_widget
     CarModelPreset.Arrizo7 -> R.drawable.car_arrizo7_widget
     CarModelPreset.Arrizo5 -> R.drawable.car_arrizo5_widget
+    CarModelPreset.XingjiyuanES -> R.drawable.car_xingjiyuan_es_widget
+    CarModelPreset.XingjiyuanET -> R.drawable.car_xingjiyuan_et_widget
+    CarModelPreset.ExeedEt5 -> R.drawable.car_exeed_et5_widget
+    CarModelPreset.ExeedLanyueCdm -> R.drawable.car_exeed_lanyue_cdm_widget
+    CarModelPreset.ExeedYaoguangCdm -> R.drawable.car_exeed_yaoguang_cdm_widget
+    CarModelPreset.ExeedYaoguang -> R.drawable.car_exeed_yaoguang_widget
+    CarModelPreset.ExeedLingyun -> R.drawable.car_exeed_lingyun_widget
+    CarModelPreset.JetourTraveler -> R.drawable.car_jetour_traveler_widget
+    CarModelPreset.JetourTravelerCdm -> R.drawable.car_jetour_traveler_cdm_widget
+    CarModelPreset.JetourShanhaiT1 -> R.drawable.car_jetour_shanhai_t1_widget
+    CarModelPreset.JetourShanhaiL7Plus -> R.drawable.car_jetour_shanhai_l7_plus_widget
+    CarModelPreset.JetourFreedom -> R.drawable.car_jetour_freedom_widget
+    CarModelPreset.JetourX70Plus -> R.drawable.car_jetour_x70_plus_widget
+    CarModelPreset.JetourX70L -> R.drawable.car_jetour_x70l_widget
+    CarModelPreset.JetourX90 -> R.drawable.car_jetour_x90_widget
+    CarModelPreset.JetourDasheng -> R.drawable.car_jetour_dasheng_widget
     CarModelPreset.Qq3 -> R.drawable.car_qq3_widget
     CarModelPreset.QqXiaoMaYi -> R.drawable.car_qq_xiaomayi_widget
     CarModelPreset.QqDuoMi -> R.drawable.car_qq_duomi_widget
@@ -120,7 +154,7 @@ private data class CarBitmapKey(
 /**
  * 实车大图、全系 8 色实时换漆图、小组件共享位图与车型原厂缩略图的有界内存 LRU 缓存：
  * - Compose 主展厅与换漆缓存上限 20 MB，命中即 0ms 返回；
- * - 车型选择器原厂缩略图独立 12 MB 缓存，浏览 28 款车型不挤出主展厅高清图；
+ * - 车型选择器原厂缩略图独立 12 MB 缓存，浏览 45 款车型不挤出主展厅高清图；
  * - 桌面小组件换漆位图独立 6 MB 缓存：Android 12+ 自动包装为 SharedMemory `asShared()` 防止多尺寸 Binder 超限，
  *   Android 8–11 单尺寸缩放至 320×160（~204 KB）安全远低于 1 MB Binder 上限。
  */

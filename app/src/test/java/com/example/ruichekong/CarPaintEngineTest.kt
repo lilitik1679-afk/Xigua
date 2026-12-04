@@ -13,8 +13,8 @@ import java.io.File
 class CarPaintEngineTest {
 
     @Test
-    fun all28ModelsSupportCustomPaintAndHavePrecomputedMaskAssets() {
-        assertEquals(28, CarModelPreset.entries.size)
+    fun all45ModelsSupportCustomPaintAndHavePrecomputedMaskAssets() {
+        assertEquals(45, CarModelPreset.entries.size)
         val maskDir = listOf(
             File("src/main/assets/car_masks"),
             File("app/src/main/assets/car_masks"),
@@ -54,11 +54,19 @@ class CarPaintEngineTest {
         assertTrue(CarModelPreset.Qq3.usesNativeDrawable(CarPaintStyle.PearlWhite))
         assertFalse(CarModelPreset.Qq3.usesNativeDrawable(CarPaintStyle.ObsidianBlack))
 
-        // 彩色原图车型（QQ 冰淇淋 / 小蚂蚁）选全部 8 色均准确换漆，不混留原彩底色
+        // 彩色原图车型（QQ 冰淇淋 / 小蚂蚁 / 捷途自由者 / 捷途 X70L）选全部 8 色均准确换漆，不混留原彩底色
         for (paint in CarPaintStyle.entries) {
             assertFalse(CarModelPreset.QqBingQiLin.usesNativeDrawable(paint))
             assertFalse(CarModelPreset.QqXiaoMaYi.usesNativeDrawable(paint))
+            assertFalse(CarModelPreset.JetourFreedom.usesNativeDrawable(paint))
+            assertFalse(CarModelPreset.JetourX70L.usesNativeDrawable(paint))
         }
+
+        // 新增星途 / 捷途原色直出校验
+        assertTrue(CarModelPreset.XingjiyuanET.usesNativeDrawable(CarPaintStyle.ObsidianBlack))
+        assertTrue(CarModelPreset.JetourTraveler.usesNativeDrawable(CarPaintStyle.BasaltGrey))
+        assertTrue(CarModelPreset.JetourShanhaiT1.usesNativeDrawable(CarPaintStyle.PearlWhite))
+        assertTrue(CarModelPreset.JetourShanhaiL7Plus.usesNativeDrawable(CarPaintStyle.SapphireBlue))
     }
 
     @Test

@@ -44,6 +44,7 @@ internal object RuiCarPaintMath {
         CarModelPreset.FulwinA9 to CarLuminanceStats(14f, 27f, 154f),
         CarModelPreset.FulwinT11 to CarLuminanceStats(4f, 18f, 75f),
         CarModelPreset.FulwinT9L to CarLuminanceStats(3f, 29f, 133f),
+        CarModelPreset.FulwinT9LongRange to CarLuminanceStats(11f, 40f, 150f),
         CarModelPreset.FulwinT9 to CarLuminanceStats(11f, 40f, 151f),
         CarModelPreset.FulwinT7 to CarLuminanceStats(13f, 52f, 137f),
         CarModelPreset.Tiggo9 to CarLuminanceStats(9f, 23f, 100f),
@@ -64,6 +65,22 @@ internal object RuiCarPaintMath {
         CarModelPreset.Arrizo8 to CarLuminanceStats(6f, 30f, 80f),
         CarModelPreset.Arrizo7 to CarLuminanceStats(13f, 26f, 98f),
         CarModelPreset.Arrizo5 to CarLuminanceStats(7f, 33f, 94f),
+        CarModelPreset.XingjiyuanES to CarLuminanceStats(10f, 28f, 114f),
+        CarModelPreset.XingjiyuanET to CarLuminanceStats(14f, 34f, 152f),
+        CarModelPreset.ExeedEt5 to CarLuminanceStats(23f, 42f, 145f),
+        CarModelPreset.ExeedLanyueCdm to CarLuminanceStats(7f, 22f, 131f),
+        CarModelPreset.ExeedYaoguangCdm to CarLuminanceStats(5f, 29f, 113f),
+        CarModelPreset.ExeedYaoguang to CarLuminanceStats(21f, 52f, 144f),
+        CarModelPreset.ExeedLingyun to CarLuminanceStats(8f, 30f, 99f),
+        CarModelPreset.JetourTraveler to CarLuminanceStats(72f, 130f, 201f),
+        CarModelPreset.JetourTravelerCdm to CarLuminanceStats(45f, 124f, 190f),
+        CarModelPreset.JetourShanhaiT1 to CarLuminanceStats(125f, 189f, 246f),
+        CarModelPreset.JetourShanhaiL7Plus to CarLuminanceStats(24f, 51f, 113f),
+        CarModelPreset.JetourFreedom to CarLuminanceStats(93f, 157f, 222f),
+        CarModelPreset.JetourX70Plus to CarLuminanceStats(47f, 104f, 170f),
+        CarModelPreset.JetourX70L to CarLuminanceStats(77f, 137f, 191f),
+        CarModelPreset.JetourX90 to CarLuminanceStats(19f, 56f, 132f),
+        CarModelPreset.JetourDasheng to CarLuminanceStats(0f, 49f, 164f),
         CarModelPreset.Qq3 to CarLuminanceStats(121f, 184f, 226f),
         CarModelPreset.QqXiaoMaYi to CarLuminanceStats(43f, 76f, 142f),
         CarModelPreset.QqDuoMi to CarLuminanceStats(134f, 179f, 249f),
@@ -288,8 +305,8 @@ internal object RuiCarPaintMath {
 }
 
 /**
- * Android 端全系 28 款车型车身漆面蒙版加载与实时换漆引擎：
- * - 蒙版资产位于 `assets/car_masks/<model_id>.png`（480×240 8-bit 灰度图，全系 28 款合计约 147 KB）；
+ * Android 端全系 45 款车型车身漆面蒙版加载与实时换漆引擎：
+ * - 蒙版资产位于 `assets/car_masks/<model_id>.png`（480×240 8-bit 灰度图，全系 45 款合计约 210 KB）；
  * - 内存按字节数组缓存已解码蒙版（上限 2 MB ≈ 17 款车型），同车切换 8 色全程毫秒级完成。
  */
 object RuiCarPaintEngine {

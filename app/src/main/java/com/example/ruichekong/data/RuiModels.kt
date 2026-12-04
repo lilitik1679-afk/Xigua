@@ -429,7 +429,7 @@ enum class ColorPaletteMode(val label: String) {
 }
 
 /**
- * 首页与小组件官方棚拍车身漆色（全系 28 款奇瑞车型通用 8 色展厅漆面）。
+ * 首页与小组件官方棚拍车身漆色（全系 45 款奇瑞集团车型通用 8 色展厅漆面）。
  */
 enum class CarPaintStyle(
     val label: String,
@@ -446,17 +446,19 @@ enum class CarPaintStyle(
 }
 
 /**
- * 奇瑞官方车型序列分组（用于外观选择器分页）。
+ * 奇瑞集团官方车型序列分组（用于外观选择器分页，覆盖奇瑞主站、风云、星途/星纪元、捷途/山海、QQ 六大序列）。
  */
 enum class CarModelSeries(val label: String) {
     Fulwin("风云"),
     Tiggo("瑞虎"),
     Arrizo("艾瑞泽"),
+    Exeed("星途"),
+    Jetour("捷途"),
     Qq("QQ"),
 }
 
 /**
- * 奇瑞官网统一前 3/4 透明底棚拍车型预设（覆盖奇瑞主站、风云、QQ 官网全系 28 款官方车型，全系支持 8 色车身换漆）。
+ * 奇瑞集团官网统一透明底棚拍车型预设（覆盖风云、瑞虎、艾瑞泽、星途/星纪元、捷途/山海、QQ 共 45 款官方车型，全系支持 8 色车身换漆）。
  */
 enum class CarModelPreset(
     val id: String,
@@ -465,11 +467,12 @@ enum class CarModelPreset(
     val nativePaint: CarPaintStyle? = CarPaintStyle.ObsidianBlack,
     val supportsCustomPaint: Boolean = true,
 ) {
-    // 风云序列（6 款）
+    // 风云序列（7 款）
     FulwinA9L("fulwin_a9l", "风云 A9L", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
     FulwinA9("fulwin_a9", "风云 A9", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
     FulwinT11("fulwin_t11", "风云 T11", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
     FulwinT9L("fulwin_t9l", "风云 T9L", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
+    FulwinT9LongRange("fulwin_t9_longrange", "风云 T9 长续航", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
     FulwinT9("fulwin_t9", "风云 T9", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
     FulwinT7("fulwin_t7", "风云 T7", CarModelSeries.Fulwin, nativePaint = CarPaintStyle.ObsidianBlack),
 
@@ -494,6 +497,26 @@ enum class CarModelPreset(
     Arrizo8("arrizo8", "艾瑞泽 8", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
     Arrizo7("arrizo7", "艾瑞泽 7", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
     Arrizo5("arrizo5", "艾瑞泽 5", CarModelSeries.Arrizo, nativePaint = CarPaintStyle.ObsidianBlack),
+
+    // 星途 · 星纪元序列（7 款）
+    XingjiyuanES("xingjiyuan_es", "星纪元 ES", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    XingjiyuanET("xingjiyuan_et", "星纪元 ET", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    ExeedEt5("exeed_et5", "星途 ET5", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    ExeedLanyueCdm("exeed_lanyue_cdm", "星途揽月 C-DM", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    ExeedYaoguangCdm("exeed_yaoguang_cdm", "星途瑶光 C-DM", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    ExeedYaoguang("exeed_yaoguang", "星途瑶光", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+    ExeedLingyun("exeed_lingyun", "星途凌云", CarModelSeries.Exeed, nativePaint = CarPaintStyle.ObsidianBlack),
+
+    // 捷途 · 山海序列（9 款）
+    JetourTraveler("jetour_traveler", "捷途旅行者", CarModelSeries.Jetour, nativePaint = CarPaintStyle.BasaltGrey),
+    JetourTravelerCdm("jetour_traveler_cdm", "旅行者 C-DM", CarModelSeries.Jetour, nativePaint = CarPaintStyle.BasaltGrey),
+    JetourShanhaiT1("jetour_shanhai_t1", "捷途山海 T1", CarModelSeries.Jetour, nativePaint = CarPaintStyle.PearlWhite),
+    JetourShanhaiL7Plus("jetour_shanhai_l7_plus", "山海 L7 PLUS", CarModelSeries.Jetour, nativePaint = CarPaintStyle.SapphireBlue),
+    JetourFreedom("jetour_freedom", "捷途自由者", CarModelSeries.Jetour, nativePaint = null),
+    JetourX70Plus("jetour_x70_plus", "捷途 X70 PLUS", CarModelSeries.Jetour, nativePaint = CarPaintStyle.BasaltGrey),
+    JetourX70L("jetour_x70l", "捷途 X70L", CarModelSeries.Jetour, nativePaint = null),
+    JetourX90("jetour_x90", "全新捷途 X90", CarModelSeries.Jetour, nativePaint = CarPaintStyle.SapphireBlue),
+    JetourDasheng("jetour_dasheng", "捷途大圣", CarModelSeries.Jetour, nativePaint = CarPaintStyle.ObsidianBlack),
 
     // QQ 新能源序列（4 款）
     Qq3("qq3", "全新 QQ3", CarModelSeries.Qq, nativePaint = CarPaintStyle.PearlWhite),
@@ -2059,13 +2082,18 @@ data class RuiUiState(
  * 例如风云 A9L 实车接口常下发 "E01_普通_2023 车型..."，瑞虎 8 PRO 常下发 "T18FL3_普通_2022 车型..."。
  */
 private val CHERY_INTERNAL_CODE_MAP: Map<String, String> = mapOf(
-    // 风云 / 高端新能源
+    // 风云 / 星纪元高端新能源
     "E01" to "风云 A9L",
     "E01PHEV" to "风云 A9L",
     "E01REEV" to "风云 A9L",
     "E02" to "风云 A9",
     "E03" to "星纪元 ES",
+    "E03REEV" to "星纪元 ES",
+    "E03BEV" to "星纪元 ES",
     "E0Y" to "星纪元 ET",
+    "E0YREEV" to "星纪元 ET",
+    "E0YBEV" to "星纪元 ET",
+    "E05" to "星途 ET5",
     "T28" to "风云 T9",
     "T28PHEV" to "风云 T9",
     "T28L" to "风云 T9L",
@@ -2078,6 +2106,34 @@ private val CHERY_INTERNAL_CODE_MAP: Map<String, String> = mapOf(
     "M1ELCDM" to "风云 A8L",
     "T1EJPHEV" to "风云 T6",
     "T1EJCDM" to "风云 T6",
+    // 星途燃油 / 混动家族
+    "M36T" to "星途揽月",
+    "M36TFL" to "星途揽月",
+    "M36TPHEV" to "星途揽月 C-DM",
+    "M36TCDM" to "星途揽月 C-DM",
+    "M38T" to "星途瑶光",
+    "M38TPHEV" to "星途瑶光 C-DM",
+    "M38TCDM" to "星途瑶光 C-DM",
+    "M31T" to "星途凌云",
+    "M31TFL" to "星途凌云",
+    "M31TFL2" to "星途凌云",
+    "T1CFL" to "星途追风",
+    // 捷途 / 山海家族
+    "T1P" to "捷途山海 T2",
+    "T1PPHEV" to "捷途山海 T2",
+    "T1PCDM" to "捷途山海 T2",
+    "T1J" to "捷途旅行者",
+    "T1JFL" to "捷途旅行者",
+    "T2J" to "捷途山海 T1",
+    "F01" to "捷途 X70 PLUS",
+    "F01FL" to "捷途 X70 PLUS",
+    "X70PLUS" to "捷途 X70 PLUS",
+    "X70L" to "捷途 X70L",
+    "X90PRO" to "全新捷途 X90",
+    "X90PLUS" to "全新捷途 X90",
+    "X90" to "全新捷途 X90",
+    "T1DFL" to "捷途大圣",
+    "X-1" to "捷途大圣",
     // 瑞虎 9 / 瑞虎 8 家族（长代号优先）
     "T26X" to "瑞虎 9X",
     "T26PHEV" to "瑞虎 9 C-DM",
@@ -2191,7 +2247,129 @@ fun resolveVehicleDisplayName(
     return extractVehicleModelName(vehicle?.vehicleName, fallback = fallback)
 }
 
-internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
+/**
+ * ISO 3779 车架号（VIN）第 10 位（0-based index 9）年款码解码（仅限内存计算，绝不落盘或打印明文 VIN）。
+ */
+private val VIN_MODEL_YEAR_CODE_MAP: Map<Char, Int> = mapOf(
+    'F' to 2015,
+    'G' to 2016,
+    'H' to 2017,
+    'J' to 2018,
+    'K' to 2019,
+    'L' to 2020,
+    'M' to 2021,
+    'N' to 2022,
+    'P' to 2023,
+    'R' to 2024,
+    'S' to 2025,
+    'T' to 2026,
+    'V' to 2027,
+    'W' to 2028,
+    'X' to 2029,
+    'Y' to 2030,
+)
+
+internal fun decodeVinModelYear(vin: String?): Int? {
+    val clean = vin?.trim()?.uppercase(Locale.ROOT).orEmpty()
+    if (clean.length != 17 || clean.contains('*') || clean.startsWith("DEMO")) return null
+    return VIN_MODEL_YEAR_CODE_MAP[clean[9]]
+}
+
+/**
+ * 精准提取车辆年款（如 `2025` / `2026`）：
+ * 1. 优先识别商用年款标注（如 `2026款`、`25款`、`M1E26MY`、`T18FL323MY`、`2025年款`）；
+ * 2. 若云端仅下发工程立项年（如 `E01_普通_2023车型年`）而实车 17 位 VIN 第 10 位给出更新的生产年款（如 `S -> 2025`），以实车 VIN 年款为准；
+ * 3. 若名称无显式年款，则回退使用 ISO 3779 VIN 第 10 位年款码。
+ */
+fun extractVehicleModelYear(
+    rawName: String?,
+    vin: String? = null,
+): Int? {
+    val text = rawName?.trim().orEmpty()
+    val vinYear = decodeVinModelYear(vin)
+    if (text.isEmpty()) return vinYear
+
+    // 1A. 显式 4 位商用年款（如「2026款」「2025年款」「2025MY」）
+    val commercial4 = Regex("(20[12][0-9])\\s*(?:款|年款|MY\\b)", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 2015..2030 }
+    if (commercial4 != null) return commercial4
+
+    // 1B. 工程代号直连 MY 年款（如「M1E26MY」「T18FL323MY_16T」「M1E24MYPHEV」「25MY」）
+    val myShort = Regex("([12][0-9])MY(?=$|[^A-Za-z]|PHEV|REEV|BEV|CDM|ICE|EV)", RegexOption.IGNORE_CASE)
+        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.let { 2000 + it }
+        ?.takeIf { it in 2015..2030 }
+    if (myShort != null) return myShort
+
+    // 1C. 简称年款（如「25款」「26款」）
+    val shortKuan = Regex("(?<!\\d)([12][0-9])\\s*款")
+        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.let { 2000 + it }
+        ?.takeIf { it in 2015..2030 }
+    if (shortKuan != null) return shortKuan
+
+    // 2. 工程立项年（如「E01_普通_2023 车型」「E01_普通_2023车型年」「T18FL3_普通_2022」）：
+    //    若实车 17 位 VIN 第 10 位给出更新的生产年款，优先以实车 VIN 年款为准，避免新上市车误显旧立项年
+    val projectYear = Regex("(?:_|\\s)(20[12][0-9])(?:\\s*车型年?|\\s*$)")
+        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 2015..2030 }
+        ?: Regex("(20[12][0-9])\\s*车型年?")
+            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { it in 2015..2030 }
+    if (projectYear != null) {
+        return if (vinYear != null && vinYear > projectYear) vinYear else projectYear
+    }
+
+    // 3. 兜底：4 位年份词或 VIN 第 10 位
+    val bareYear = Regex("(?<!\\d)(20[12][0-9])(?!\\d)")
+        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        ?.takeIf { it in 2015..2030 }
+    return if (bareYear != null) {
+        if (vinYear != null && vinYear > bareYear && isInternalCodeLikeName(text)) vinYear else bareYear
+    } else {
+        vinYear
+    }
+}
+
+/**
+ * 车辆精准识别结果（精简正式型号 + 识别年款 + 自动匹配的官网车图预设）。
+ */
+@Immutable
+data class RuiVehicleIdentity(
+    val modelName: String,
+    val modelYear: Int?,
+    val autoMatchedPreset: CarModelPreset,
+) {
+    val labelWithYear: String
+        get() = if (modelYear != null) "${modelYear}款 $modelName" else modelName
+}
+
+fun resolveVehicleIdentity(
+    vehicle: VehicleInfo?,
+    customNames: Map<String, String> = emptyMap(),
+    fallback: CarModelPreset = CarModelPreset.FulwinA9L,
+): RuiVehicleIdentity {
+    val modelName = resolveVehicleDisplayName(vehicle, customNames)
+    val year = extractVehicleModelYear(vehicle?.vehicleName, vehicle?.vin)
+        ?: extractVehicleModelYear(vehicle?.vehicleTypeId, vehicle?.vin)
+    val preset = resolveCarModelPreset(
+        vehicle = vehicle,
+        customNames = customNames,
+        modelOverrides = emptyMap(),
+        fallback = fallback,
+    )
+    return RuiVehicleIdentity(
+        modelName = modelName,
+        modelYear = year,
+        autoMatchedPreset = preset,
+    )
+}
+
+internal fun matchCarModelPresetOrNull(
+    rawName: String?,
+    modelYear: Int? = extractVehicleModelYear(rawName),
+): CarModelPreset? {
     val raw = rawName?.trim().orEmpty()
     if (raw.isEmpty()) return null
     val extracted = extractVehicleModelName(raw, fallback = "")
@@ -2205,7 +2383,11 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
         key.contains("风云A9") || key.contains("风云9") -> CarModelPreset.FulwinA9
         key.contains("风云T11") || key.contains("FULWINT11") -> CarModelPreset.FulwinT11
         key.contains("T9L") -> CarModelPreset.FulwinT9L
-        key.contains("风云T9") || key.contains("T9长续航") || key.contains("FULWINT9") -> CarModelPreset.FulwinT9
+        (key.contains("风云T9") || key.contains("FULWINT9")) &&
+            (key.contains("长续航") || key.contains("220") || key.contains("210") || (modelYear != null && modelYear >= 2026)) ->
+            CarModelPreset.FulwinT9LongRange
+        key.contains("T9长续航") -> CarModelPreset.FulwinT9LongRange
+        key.contains("风云T9") || key.contains("FULWINT9") -> CarModelPreset.FulwinT9
         key.contains("风云T7") || key.contains("FULWINT7") -> CarModelPreset.FulwinT7
         key.contains("风云A8L") -> CarModelPreset.Arrizo8Pro
         key.contains("风云A8") -> CarModelPreset.Arrizo8
@@ -2213,13 +2395,37 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
         key.contains("风云T8") -> CarModelPreset.FulwinT9
         key.contains("风云T6") -> CarModelPreset.FulwinT7
 
-        // 瑞虎序列（长后缀与细分子型号优先，严防 瑞虎8 PRO 落到普通瑞虎8）
+        // 星途 · 星纪元序列（专属官网实车图，独立于瑞虎）
+        key.contains("星纪元ES") || key.contains("STERRES") || key.contains("EXLANTIXES") -> CarModelPreset.XingjiyuanES
+        key.contains("星纪元ET") || key.contains("STERRET") || key.contains("EXLANTIXET") -> CarModelPreset.XingjiyuanET
+        key.contains("星途ET5") || key.contains("EXEEDET5") -> CarModelPreset.ExeedEt5
+        key.contains("揽月") || key.contains("LANYUE") || key.contains("EXEEDVX") -> CarModelPreset.ExeedLanyueCdm
+        key.contains("瑶光") && (key.contains("CDM") || key.contains("PHEV") || key.contains("电混") || key.contains("插混")) ->
+            CarModelPreset.ExeedYaoguangCdm
+        key.contains("瑶光") || key.contains("YAOGUANG") || key.contains("EXEEDRX") -> CarModelPreset.ExeedYaoguang
+        key.contains("凌云") || key.contains("LINGYUN") || key.contains("EXEEDTXL") -> CarModelPreset.ExeedLingyun
+
+        // 捷途 · 山海序列（专属官网实车图）
+        (key.contains("旅行者") && (key.contains("CDM") || key.contains("PHEV") || key.contains("混动"))) ||
+            key.contains("山海T2") || key.contains("SHANHAIT2") -> CarModelPreset.JetourTravelerCdm
+        key.contains("旅行者") || key.contains("TRAVELER") -> CarModelPreset.JetourTraveler
+        key.contains("山海T1") || key.contains("SHANHAIT1") -> CarModelPreset.JetourShanhaiT1
+        key.contains("山海L7") || key.contains("山海L9") || key.contains("山海L6") || key.contains("SHANHAIL") ->
+            CarModelPreset.JetourShanhaiL7Plus
+        key.contains("自由者") || key.contains("FREEDOM") -> CarModelPreset.JetourFreedom
+        key.contains("X70L") -> CarModelPreset.JetourX70L
+        key.contains("X70") -> CarModelPreset.JetourX70Plus
+        key.contains("X90") || key.contains("X95") -> CarModelPreset.JetourX90
+        key.contains("大圣") || key.contains("DASHING") -> CarModelPreset.JetourDasheng
+
+        // 瑞虎序列（结合年款与细分子型号精准匹配，严防 瑞虎8 PRO / 第五代瑞虎8 误落老款）
         key.contains("瑞虎9X") || key.contains("TIGGO9X") -> CarModelPreset.Tiggo9X
         key.contains("瑞虎9") || key.contains("TIGGO9") -> CarModelPreset.Tiggo9
         key.contains("瑞虎8PRO") || key.contains("TIGGO8PRO") -> CarModelPreset.Tiggo8Pro
         key.contains("瑞虎8PLUS") || key.contains("TIGGO8PLUS") || key.contains("瑞虎8L") || key.contains("TIGGO8L") -> CarModelPreset.Tiggo8Plus
         key.contains("瑞虎8") && key.contains("豹") -> CarModelPreset.Tiggo8Leopard
-        key.contains("瑞虎8") && (key.contains("虎款") || key.contains("第五代")) -> CarModelPreset.Tiggo8Tiger
+        key.contains("瑞虎8") && (key.contains("虎款") || key.contains("第五代") || (modelYear != null && modelYear >= 2026 && !key.contains("卓越"))) ->
+            CarModelPreset.Tiggo8Tiger
         key.contains("瑞虎8") || key.contains("TIGGO8") -> CarModelPreset.Tiggo8Zhuoyue
         key.contains("瑞虎7L") || key.contains("TIGGO7L") -> CarModelPreset.Tiggo7L
         key.contains("瑞虎7PLUS") || key.contains("TIGGO7PLUS") || key.contains("欧萌达") || key.contains("OMODA") -> CarModelPreset.Tiggo7Plus
@@ -2244,7 +2450,7 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
         key.contains("冰淇淋") || key.contains("BINGQILIN") || key.contains("ICECREAM") -> CarModelPreset.QqBingQiLin
 
         // 演示车型按动力类型自动映射代表官方车图
-        key.contains("奇瑞纯电") -> CarModelPreset.FulwinA9
+        key.contains("奇瑞纯电") -> CarModelPreset.XingjiyuanES
         key.contains("奇瑞燃油") -> CarModelPreset.Tiggo9
         else -> null
     }
@@ -2256,10 +2462,11 @@ internal fun matchCarModelPresetOrNull(rawName: String?): CarModelPreset? {
 fun matchCarModelPreset(
     rawName: String?,
     fallback: CarModelPreset = CarModelPreset.FulwinA9L,
-): CarModelPreset = matchCarModelPresetOrNull(rawName) ?: fallback
+    modelYear: Int? = extractVehicleModelYear(rawName),
+): CarModelPreset = matchCarModelPresetOrNull(rawName, modelYear) ?: fallback
 
 /**
- * 解析当前车辆应使用的官网实车图预设：优先用户单车手动指定，其次自动识别云端车型名/内部代号/车型编码，再尝试自定义车名。
+ * 解析当前车辆应使用的官网实车图预设：优先用户单车手动指定，其次结合年款与车名/内部代号/车型编码精准匹配，再尝试自定义车名。
  */
 fun resolveCarModelPreset(
     vehicle: VehicleInfo?,
@@ -2269,9 +2476,11 @@ fun resolveCarModelPreset(
 ): CarModelPreset {
     if (vehicle != null) {
         modelOverrides[vehicle.vinKey]?.let { return it }
-        matchCarModelPresetOrNull(vehicle.vehicleName)?.let { return it }
-        matchCarModelPresetOrNull(vehicle.vehicleTypeId)?.let { return it }
-        matchCarModelPresetOrNull(customNames[vehicle.vinKey])?.let { return it }
+        val year = extractVehicleModelYear(vehicle.vehicleName, vehicle.vin)
+            ?: extractVehicleModelYear(vehicle.vehicleTypeId, vehicle.vin)
+        matchCarModelPresetOrNull(vehicle.vehicleName, year)?.let { return it }
+        matchCarModelPresetOrNull(vehicle.vehicleTypeId, year)?.let { return it }
+        matchCarModelPresetOrNull(customNames[vehicle.vinKey], year)?.let { return it }
     }
     return fallback
 }
@@ -2303,10 +2512,22 @@ private val DETAIL_MODEL_NAME_KEYS: Set<String> = setOf(
     "model",
 )
 
+private val DETAIL_MODEL_YEAR_KEYS: Set<String> = setOf(
+    "modelyear",
+    "caryear",
+    "vehicleyear",
+    "vehiclemodelyear",
+    "seriesyear",
+    "yearmodel",
+    "year",
+    "carstyleyear",
+)
+
 private val SPECIFIC_CAR_PRESETS: Set<CarModelPreset> = setOf(
     CarModelPreset.FulwinA9L,
     CarModelPreset.FulwinT11,
     CarModelPreset.FulwinT9L,
+    CarModelPreset.FulwinT9LongRange,
     CarModelPreset.Tiggo9X,
     CarModelPreset.Tiggo8Pro,
     CarModelPreset.Tiggo8Plus,
@@ -2318,6 +2539,22 @@ private val SPECIFIC_CAR_PRESETS: Set<CarModelPreset> = setOf(
     CarModelPreset.Tiggo5Yundong,
     CarModelPreset.Tiggo5xZhuoyue,
     CarModelPreset.Arrizo8Pro,
+    CarModelPreset.XingjiyuanES,
+    CarModelPreset.XingjiyuanET,
+    CarModelPreset.ExeedEt5,
+    CarModelPreset.ExeedLanyueCdm,
+    CarModelPreset.ExeedYaoguangCdm,
+    CarModelPreset.ExeedYaoguang,
+    CarModelPreset.ExeedLingyun,
+    CarModelPreset.JetourTraveler,
+    CarModelPreset.JetourTravelerCdm,
+    CarModelPreset.JetourShanhaiT1,
+    CarModelPreset.JetourShanhaiL7Plus,
+    CarModelPreset.JetourFreedom,
+    CarModelPreset.JetourX70Plus,
+    CarModelPreset.JetourX70L,
+    CarModelPreset.JetourX90,
+    CarModelPreset.JetourDasheng,
 )
 
 private fun isInternalCodeLikeName(rawName: String?): Boolean {
@@ -2347,16 +2584,22 @@ private fun modelSpecificityScore(rawName: String?): Int {
 }
 
 /**
- * 从奇瑞云端 detail-simple 响应载荷中提取最具辨识度的官方车系/车型名（如「瑞虎8 PRO」）。
+ * 从奇瑞云端 detail-simple / tspVehicleInfo 响应载荷中提取最具辨识度的官方车系/车型名并保留显式年款（如「2025款 瑞虎8 PRO」）。
  */
 fun extractBestModelNameFromDetailPayload(payload: Any?): String? {
     val candidates = mutableListOf<String>()
+    var explicitYear: Int? = null
     fun walk(node: Any?, depth: Int) {
         if (node == null || depth > 4) return
         when (node) {
             is Map<*, *> -> {
                 for ((k, v) in node) {
                     val key = k?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+                    if (key in DETAIL_MODEL_YEAR_KEYS && explicitYear == null) {
+                        val y = Regex("(20[12][0-9])").find(v?.toString().orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull()
+                            ?: Regex("^([12][0-9])$").find(v?.toString()?.trim().orEmpty())?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { 2000 + it }
+                        if (y != null && y in 2015..2030) explicitYear = y
+                    }
                     if (v is String) {
                         val value = v.trim()
                         if (key in DETAIL_MODEL_NAME_KEYS && value.length in 2..64 && !value.startsWith("http")) {
@@ -2373,18 +2616,26 @@ fun extractBestModelNameFromDetailPayload(payload: Any?): String? {
         }
     }
     walk(payload, 0)
-    return candidates
+    val best = candidates
         .distinct()
         .maxByOrNull { cand ->
             val score = modelSpecificityScore(cand)
-            val humanBonus = if (!isInternalCodeLikeName(cand)) 1 else 0
-            score * 10 + humanBonus
+            val humanBonus = if (!isInternalCodeLikeName(cand)) 2 else 0
+            val yearBonus = if (extractVehicleModelYear(cand) != null) 1 else 0
+            score * 10 + humanBonus + yearBonus
         }
         ?.takeIf { modelSpecificityScore(it) > 0 }
+        ?: return null
+    val hasYearAlready = extractVehicleModelYear(best) != null
+    return if (!hasYearAlready && explicitYear != null) {
+        "${explicitYear}款 $best"
+    } else {
+        best
+    }
 }
 
 /**
- * 判断 detail-simple 返回的车系/车型名是否比列表接口原车名更准确（避免把已知子型号降级）。
+ * 判断 detail-simple 返回的车系/车型名是否比列表接口原车名更准确（避免把已知子型号降级，并允许补齐缺失年款）。
  */
 fun shouldUpgradeVehicleModelName(currentName: String?, candidateName: String?): Boolean {
     val cand = candidateName?.trim().orEmpty()
@@ -2392,8 +2643,9 @@ fun shouldUpgradeVehicleModelName(currentName: String?, candidateName: String?):
     val curScore = modelSpecificityScore(currentName)
     val candScore = modelSpecificityScore(cand)
     if (candScore > curScore) return true
-    if (candScore >= 2 && candScore == curScore && isInternalCodeLikeName(currentName) && !isInternalCodeLikeName(cand)) {
-        return true
+    if (candScore >= 2 && candScore == curScore) {
+        if (isInternalCodeLikeName(currentName) && !isInternalCodeLikeName(cand)) return true
+        if (extractVehicleModelYear(currentName) == null && extractVehicleModelYear(cand) != null) return true
     }
     return false
 }
@@ -2426,25 +2678,29 @@ fun extractVehicleModelName(rawName: String?, fallback: String = "奇瑞车辆")
         }
     }
 
-    // 1. 去除括号备注与年款尾巴（如 2025款 / 2026年 / 25款）
+    // 1. 去除括号备注、前置年款（如「2025款 瑞虎8 PRO」）与后置年款尾巴（如「瑞虎8 PRO 2025款 / 2026年 / 25款」）
     var cleaned = trimmed
         .replace('_', ' ')
         .replace(Regex("[（(][^）)]*[）)]"), " ")
+        .replace(Regex("^(?:20\\d{2}|19\\d{2}|[12]\\d)\\s*[款年]\\s*"), "")
         .replace(Regex("(?:20\\d{2}|19\\d{2})\\s*[款年]?\\s*(?:车型|版)?.*$"), "")
         .replace(Regex("\\s+\\d{2}款.*$"), "")
         .replace(Regex("\\s+"), " ")
         .trim()
 
-    // 2. 若以母品牌前缀开头且后接具体车系（排除“奇瑞纯电版/奇瑞燃油版/奇瑞汽车”等本身即短名），去掉母品牌前缀
+    // 2. 若以母品牌前缀开头且后接具体车系（排除“奇瑞纯电版/奇瑞燃油版/奇瑞汽车”以及“星途 ET5 / 捷途 X70”等纯字母数字代号），去掉母品牌前缀
     val brandPrefixes = listOf("奇瑞新能源", "奇瑞汽车", "奇瑞", "星途", "捷途")
     for (prefix in brandPrefixes) {
         if (cleaned.startsWith(prefix) && cleaned.length > prefix.length) {
             val rest = cleaned.removePrefix(prefix).trimStart(' ', '-', '·')
+            val isSubBrandAlphaNumeric = (prefix == "星途" || prefix == "捷途") &&
+                Regex("^[A-Za-z]{1,2}\\d.*").matches(rest)
             val isGenericTail = rest.startsWith("纯电") ||
                 rest.startsWith("燃油") ||
                 rest.startsWith("插混") ||
                 rest.startsWith("汽车") ||
                 rest.startsWith("车辆") ||
+                isSubBrandAlphaNumeric ||
                 rest.length < 2
             if (!isGenericTail) {
                 cleaned = rest
