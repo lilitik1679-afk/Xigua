@@ -8,6 +8,8 @@ import com.example.ruichekong.data.DemoVehicleFactory
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.QuickControlSlot
 import com.example.ruichekong.data.RuiUserSettings
+import com.example.ruichekong.data.WidgetSurfaceStyle
+import com.example.ruichekong.data.WidgetTextTone
 import com.example.ruichekong.data.summarizeDoorsState
 import com.example.ruichekong.data.summarizeTyresState
 import com.example.ruichekong.data.resolveDashboardMetrics
@@ -16,6 +18,7 @@ import com.example.ruichekong.data.resolveStripSlotLimit
 import com.example.ruichekong.data.resolveWidgetActiveThermalTag
 import com.example.ruichekong.data.resolveWidgetBusySlot
 import com.example.ruichekong.data.widgetSnapshotOf
+import com.example.ruichekong.widget.RuiWidgetVisualMath
 import com.example.ruichekong.widget.WidgetCommand
 import com.example.ruichekong.widget.WidgetSyncDecision
 import com.example.ruichekong.widget.WidgetSyncSource
@@ -447,5 +450,42 @@ class WidgetSnapshotAndSyncTest {
             val widthDp = match!!.groupValues[1].toInt()
             assertTrue("$rel widget_four_columns_width=$widthDp dp > 250dp", widthDp <= 250)
         }
+    }
+
+    @Test
+    fun widgetPersonalizationOpacityGlassAndTextToneMathWorks() {
+        // 1. 默认设置保持原展厅实底 100% 不突变
+        val defaults = RuiUserSettings()
+        assertEquals(WidgetSurfaceStyle.Showroom, defaults.widgetSurfaceStyle)
+        assertEquals(100, defaults.widgetOpacityPercent)
+        assertEquals(WidgetTextTone.Auto, defaults.widgetTextTone)
+        assertFalse(RuiWidgetVisualMath.usesCustomSurfaceBitmap(defaults.widgetSurfaceStyle, defaults.widgetOpacityPercent))
+
+        // 2. 任意低于 100% 透明度或液态玻璃/纯透浮空均启用自定义程序化表面
+        assertTrue(RuiWidgetVisualMath.usesCustomSurfaceBitmap(WidgetSurfaceStyle.Showroom, 85))
+        assertTrue(RuiWidgetVisualMath.usesCustomSurfaceBitmap(WidgetSurfaceStyle.LiquidGlass, 100))
+        assertTrue(RuiWidgetVisualMath.usesCustomSurfaceBitmap(WidgetSurfaceStyle.PureTransparent, 20))
+        assertEquals(0, RuiWidgetVisualMath.clampOpacityPercent(-15))
+        assertEquals(100, RuiWidgetVisualMath.clampOpacityPercent(130))
+
+        // 3. 切换材质时的智能推荐透明度
+        assertEquals(58, RuiWidgetVisualMath.recommendedOpacityForStyle(WidgetSurfaceStyle.LiquidGlass, 100))
+        assertEquals(45, RuiWidgetVisualMath.recommendedOpacityForStyle(WidgetSurfaceStyle.LiquidGlass, 45))
+        assertEquals(20, RuiWidgetVisualMath.recommendedOpacityForStyle(WidgetSurfaceStyle.PureTransparent, 100))
+        assertEquals(100, RuiWidgetVisualMath.recommendedOpacityForStyle(WidgetSurfaceStyle.Showroom, 20))
+
+        // 4. 文字颜色策略（跟随系统 / 强制纯白 / 强制深墨）
+        assertFalse(RuiWidgetVisualMath.useDarkInkText(WidgetTextTone.Auto, night = true))
+        assertTrue(RuiWidgetVisualMath.useDarkInkText(WidgetTextTone.Auto, night = false))
+        assertFalse(RuiWidgetVisualMath.useDarkInkText(WidgetTextTone.Light, night = false))
+        assertTrue(RuiWidgetVisualMath.useDarkInkText(WidgetTextTone.Dark, night = true))
+
+        // 5. 半透/液态玻璃下自动拉高次级文本可读性且按键底板在 0% 仍保底清晰可点
+        assertTrue(
+            RuiWidgetVisualMath.secondaryTextAlpha(WidgetSurfaceStyle.LiquidGlass, 50) >
+                RuiWidgetVisualMath.secondaryTextAlpha(WidgetSurfaceStyle.Showroom, 100),
+        )
+        assertTrue(RuiWidgetVisualMath.tileSurfaceAlpha(WidgetSurfaceStyle.PureTransparent, 0, darkInk = false) >= 0.18f)
+        assertTrue(RuiWidgetVisualMath.tileSurfaceAlpha(WidgetSurfaceStyle.LiquidGlass, 0, darkInk = true) >= 0.34f)
     }
 }

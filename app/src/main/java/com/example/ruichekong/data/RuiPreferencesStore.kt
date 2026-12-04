@@ -320,6 +320,9 @@ class RuiPreferencesStore(context: Context) {
         val StartupPermissionPrompted = booleanPreferencesKey("startup_permission_prompted")
         val AcceptedDisclaimerVersion = intPreferencesKey("accepted_disclaimer_version")
         val DismissedAnnouncementIds = stringPreferencesKey("dismissed_announcement_ids")
+        val WidgetSurfaceStyleKey = stringPreferencesKey("widget_surface_style")
+        val WidgetOpacityPercentKey = intPreferencesKey("widget_opacity_percent")
+        val WidgetTextToneKey = stringPreferencesKey("widget_text_tone")
     }
 
     val settingsFlow: Flow<RuiUserSettings> = dataStore.data.map { prefs ->
@@ -339,6 +342,9 @@ class RuiPreferencesStore(context: Context) {
             prefs[Keys.WidgetAutoSyncActive] = updated.widgetAutoSyncActive
             prefs[Keys.WidgetRefreshMinutes] = updated.widgetRefreshMinutes
             prefs[Keys.WidgetSlots] = updated.widgetSlots.joinToString(",") { it.id }
+            prefs[Keys.WidgetSurfaceStyleKey] = updated.widgetSurfaceStyle.name
+            prefs[Keys.WidgetOpacityPercentKey] = updated.widgetOpacityPercent.coerceIn(0, 100)
+            prefs[Keys.WidgetTextToneKey] = updated.widgetTextTone.name
             prefs[Keys.DemoPowertrain] = updated.demoPowertrain.name
             prefs[Keys.ThemeModeKey] = updated.themeMode.name
             prefs[Keys.ColorPaletteModeKey] = updated.colorPaletteMode.name
@@ -886,6 +892,13 @@ class RuiPreferencesStore(context: Context) {
             ?.filter { it.isNotEmpty() }
             ?.toSet()
             ?: emptySet()
+        val widgetSurfaceStyle = prefs[Keys.WidgetSurfaceStyleKey]
+            ?.let { name -> WidgetSurfaceStyle.entries.firstOrNull { it.name == name } }
+            ?: WidgetSurfaceStyle.Showroom
+        val widgetOpacityPercent = (prefs[Keys.WidgetOpacityPercentKey] ?: 100).coerceIn(0, 100)
+        val widgetTextTone = prefs[Keys.WidgetTextToneKey]
+            ?.let { name -> WidgetTextTone.entries.firstOrNull { it.name == name } }
+            ?: WidgetTextTone.Auto
         return RuiUserSettings(
             confirmHighRiskActions = prefs[Keys.ConfirmHighRisk] ?: false,
             rangeStandard = rangeStd,
@@ -893,6 +906,9 @@ class RuiPreferencesStore(context: Context) {
             widgetAutoSyncActive = prefs[Keys.WidgetAutoSyncActive] ?: true,
             widgetRefreshMinutes = (prefs[Keys.WidgetRefreshMinutes] ?: 30).coerceIn(15, 120),
             widgetSlots = slots,
+            widgetSurfaceStyle = widgetSurfaceStyle,
+            widgetOpacityPercent = widgetOpacityPercent,
+            widgetTextTone = widgetTextTone,
             demoPowertrain = demoPt,
             themeMode = themeMode,
             colorPaletteMode = paletteMode,

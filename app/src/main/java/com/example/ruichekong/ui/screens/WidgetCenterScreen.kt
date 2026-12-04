@@ -9,9 +9,12 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,24 +45,35 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.chery.sdk.CacheMode
@@ -68,11 +82,10 @@ import com.example.ruichekong.data.QuickControlSlot
 import com.example.ruichekong.data.RuiUiState
 import com.example.ruichekong.data.VehicleRepository
 import com.example.ruichekong.data.WidgetContentState
+import com.example.ruichekong.data.WidgetSurfaceStyle
+import com.example.ruichekong.data.WidgetTextTone
 import com.example.ruichekong.data.effectiveWidgetSlots
 import com.example.ruichekong.data.widgetSnapshotOf
-import com.example.ruichekong.ui.components.findLifecycleOwner
-import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
-import com.example.ruichekong.ui.components.requestIgnoreBatteryOptimizations
 import com.example.ruichekong.ui.components.expressive.RuiConnectedSelectorRow
 import com.example.ruichekong.ui.components.expressive.RuiPageTitle
 import com.example.ruichekong.ui.components.expressive.RuiShowroomCard
@@ -83,15 +96,20 @@ import com.example.ruichekong.ui.components.expressive.RuiShowroomToggleRow
 import com.example.ruichekong.ui.components.expressive.ruiPressScale
 import com.example.ruichekong.ui.components.expressive.ruiTactileBorderBrush
 import com.example.ruichekong.ui.components.expressive.ruiTactileSurfaceBrush
+import com.example.ruichekong.ui.components.findLifecycleOwner
 import com.example.ruichekong.ui.components.icons.RuiIcons
+import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
+import com.example.ruichekong.ui.components.requestIgnoreBatteryOptimizations
 import com.example.ruichekong.ui.theme.LocalDarkTheme
 import com.example.ruichekong.ui.theme.RuiHaptics
+import com.example.ruichekong.widget.RuiWidgetVisualMath
 import com.example.ruichekong.widget.WidgetFormat
 import com.example.ruichekong.widget.WidgetPreview
 import com.example.ruichekong.widget.resolveDefaultHomeLauncherPackage
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
-/** 桌面小组件预览、快捷按钮和刷新设置。 */
+/** 桌面小组件预览、液态玻璃/透明度个性化、快捷按钮和刷新设置。 */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun WidgetCenterScreen(
@@ -109,10 +127,18 @@ fun WidgetCenterScreen(
     val appDark = LocalDarkTheme.current
 
     val previewSizes = remember { WidgetFormat.entries.map { it.label } }
+    val surfaceStyleLabels = remember { WidgetSurfaceStyle.entries.map { it.label } }
+    val textToneLabels = remember { WidgetTextTone.entries.map { it.label } }
     var selectedPreviewIdx by rememberSaveable { mutableIntStateOf(0) }
     val safePreviewIdx = selectedPreviewIdx.coerceIn(0, WidgetFormat.entries.lastIndex)
     val selectedFormat = WidgetFormat.entries[safePreviewIdx]
     var feedback by remember(uiState.isLoggedIn, uiState.accountRevision) { mutableStateOf<String?>(null) }
+
+    // 拖动透明度滑条时用本地草稿实时预览，松手或点击快捷档位时落盘并刷新桌面小组件
+    var draftOpacity by remember(uiState.settings.widgetOpacityPercent) {
+        mutableIntStateOf(RuiWidgetVisualMath.clampOpacityPercent(uiState.settings.widgetOpacityPercent))
+    }
+
     val initialPreview = remember(
         uiState.selectedVehicle,
         uiState.vehicleState,
@@ -133,10 +159,15 @@ fun WidgetCenterScreen(
             uiState.settings,
         )
     }
-    val preview = if (repository != null) {
+    val basePreview = if (repository != null) {
         val stored by repository.preferencesStore.widgetContent.collectAsState(initialPreview)
         if (stored.snapshot.vehicleKey == initialPreview.snapshot.vehicleKey && stored.snapshot.isDemo == uiState.isDemoMode) stored else initialPreview
     } else initialPreview
+    val preview = remember(basePreview, uiState.settings, draftOpacity) {
+        basePreview.copy(
+            settings = uiState.settings.copy(widgetOpacityPercent = draftOpacity),
+        )
+    }
 
     val intervalMinutes = remember { listOf(15, 30, 60) }
     val intervalLabels = remember { intervalMinutes.map { "$it 分钟" } }
@@ -158,6 +189,11 @@ fun WidgetCenterScreen(
             feedback = null
         }
     }
+
+    val showWallpaperBackdrop = RuiWidgetVisualMath.usesCustomSurfaceBitmap(
+        style = uiState.settings.widgetSurfaceStyle,
+        opacityPercent = draftOpacity,
+    )
 
     LazyColumn(
         state = listState,
@@ -186,16 +222,32 @@ fun WidgetCenterScreen(
             ) {
                 RuiShowroomCard(elevated = true) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 190.dp).padding(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 196.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        WidgetPreview(
-                            state = preview,
-                            format = selectedFormat,
-                            dark = appDark,
-                            isActive = isTabActive,
-                            onOpenControl = onOpenControl,
-                        )
+                        // 半透 / 液态玻璃材质下自动展示极简展厅壁纸衬底，让透明度与玻璃棱光实时可见
+                        if (showWallpaperBackdrop) {
+                            StudioWallpaperPreviewBackdrop(
+                                dark = appDark,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            WidgetPreview(
+                                state = preview,
+                                format = selectedFormat,
+                                dark = appDark,
+                                isActive = isTabActive,
+                                onOpenControl = onOpenControl,
+                            )
+                        }
                     }
                 }
 
@@ -309,7 +361,199 @@ fun WidgetCenterScreen(
                         modifier = Modifier.padding(horizontal = 4.dp),
                     )
                 }
+            }
+        }
 
+        // 外观与材质个性化卡片（展厅实底 / 液态玻璃 / 纯透浮空 + 自定义 0%~100% 透明度 + 文字颜色）
+        item(key = "widgetAppearanceCard") {
+            val activeStyle = uiState.settings.widgetSurfaceStyle
+            val activeTone = uiState.settings.widgetTextTone
+            val opacityPresets = remember { listOf(0 to "全透", 35 to "轻透", 60 to "玻璃", 100 to "实底") }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            RuiShowroomCard(
+                modifier = Modifier.padding(horizontal = 18.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 15.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "外观与材质",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                            color = scheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        Text(
+                            text = "${activeStyle.label} · ${draftOpacity}%",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+
+                    // 1. 材质风格切换
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            text = "卡片材质",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        RuiConnectedSelectorRow(
+                            options = surfaceStyleLabels,
+                            selectedIndex = activeStyle.ordinal,
+                            onSelect = { idx ->
+                                val nextStyle = WidgetSurfaceStyle.entries[idx]
+                                if (nextStyle != activeStyle) {
+                                    RuiHaptics.tick(view)
+                                    val recommendedOp = RuiWidgetVisualMath.recommendedOpacityForStyle(
+                                        target = nextStyle,
+                                        currentOpacity = draftOpacity,
+                                    )
+                                    draftOpacity = recommendedOp
+                                    repository?.updateSettings { cur ->
+                                        cur.copy(
+                                            widgetSurfaceStyle = nextStyle,
+                                            widgetOpacityPercent = recommendedOp,
+                                        )
+                                    }
+                                }
+                            },
+                        )
+                    }
+
+                    // 2. 自定义背景不透明度（净色精密胶囊滑条 + 4 档快捷定位）
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "背景不透明度",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = when (draftOpacity) {
+                                    0 -> "全透明 · 0%"
+                                    100 -> "不透明 · 100%"
+                                    else -> "$draftOpacity%"
+                                },
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+
+                        WidgetOpacityPillSlider(
+                            opacityPercent = draftOpacity,
+                            onPreviewChange = { next ->
+                                if (next != draftOpacity) {
+                                    RuiHaptics.tick(view)
+                                    draftOpacity = next
+                                }
+                            },
+                            onCommit = { committed ->
+                                draftOpacity = committed
+                                repository?.updateSettings { cur ->
+                                    cur.copy(widgetOpacityPercent = committed)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            opacityPresets.forEach { (pct, tag) ->
+                                val matched = draftOpacity == pct
+                                val chipInteraction = remember(pct) { MutableInteractionSource() }
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(34.dp)
+                                        .ruiPressScale(chipInteraction, pressedScale = 0.94f)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(if (matched) scheme.primary else scheme.surfaceContainer)
+                                        .clickable(
+                                            interactionSource = chipInteraction,
+                                            indication = null,
+                                            role = Role.RadioButton,
+                                            onClick = {
+                                                RuiHaptics.tick(view)
+                                                draftOpacity = pct
+                                                repository?.updateSettings { cur ->
+                                                    cur.copy(widgetOpacityPercent = pct)
+                                                }
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "$tag $pct%",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = if (matched) FontWeight.SemiBold else FontWeight.Medium,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = if (matched) scheme.onPrimary else scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 文字颜色（解决壁纸明暗反差下透明/玻璃小组件看不清的问题）
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            text = "文字配色",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        RuiConnectedSelectorRow(
+                            options = textToneLabels,
+                            selectedIndex = activeTone.ordinal,
+                            onSelect = { idx ->
+                                val nextTone = WidgetTextTone.entries[idx]
+                                if (nextTone != activeTone) {
+                                    RuiHaptics.tick(view)
+                                    repository?.updateSettings { cur ->
+                                        cur.copy(widgetTextTone = nextTone)
+                                    }
+                                }
+                            },
+                        )
+                        if (showWallpaperBackdrop) {
+                            Text(
+                                text = "半透或液态玻璃下可手动固定纯白 / 深墨文字，适配深浅壁纸。",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -419,6 +663,166 @@ fun WidgetCenterScreen(
                     trailingText = if (ignoringBattery) "已开启" else "去设置",
                     showChevron = true,
                     onClick = { requestIgnoreBatteryOptimizations(context, ignoringBattery) },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 极简石板/钛银模拟桌面壁纸衬底（纯冷灰与微光，零五彩霓虹），用于实时展现液态玻璃与半透明透视效果。
+ */
+@Composable
+private fun StudioWallpaperPreviewBackdrop(
+    dark: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val baseStops = if (dark) {
+            listOf(Color(0xFF0E131B), Color(0xFF1A2230), Color(0xFF10151E))
+        } else {
+            listOf(Color(0xFFC5D0DE), Color(0xFFDCE3ED), Color(0xFFB7C3D4))
+        }
+        drawRect(
+            brush = Brush.linearGradient(
+                colors = baseStops,
+                start = Offset.Zero,
+                end = Offset(size.width, size.height),
+            ),
+        )
+        // 柔和单色光斑，呈现玻璃折射透视层次
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    if (dark) Color(0xFF526685).copy(alpha = 0.45f) else Color(0xFFFFFFFF).copy(alpha = 0.72f),
+                    Color.Transparent,
+                ),
+                center = Offset(size.width * 0.22f, size.height * 0.28f),
+                radius = size.minDimension * 0.85f,
+            ),
+            radius = size.minDimension * 0.85f,
+            center = Offset(size.width * 0.22f, size.height * 0.28f),
+        )
+        drawCircle(
+            brush = Brush.radialGradient(
+                colors = listOf(
+                    if (dark) Color(0xFF394B63).copy(alpha = 0.40f) else Color(0xFF7B8FA8).copy(alpha = 0.32f),
+                    Color.Transparent,
+                ),
+                center = Offset(size.width * 0.82f, size.height * 0.78f),
+                radius = size.minDimension * 0.90f,
+            ),
+            radius = size.minDimension * 0.90f,
+            center = Offset(size.width * 0.82f, size.height * 0.78f),
+        )
+    }
+}
+
+/**
+ * 与座舱空调同源的净色精密胶囊不透明度滑条（0% ~ 100%，5% 吸附棘轮手感，零阴影、零噪点）。
+ */
+@Composable
+private fun WidgetOpacityPillSlider(
+    opacityPercent: Int,
+    onPreviewChange: (Int) -> Unit,
+    onCommit: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val isDark = LocalDarkTheme.current
+    val latestPreview by rememberUpdatedState(onPreviewChange)
+    val latestCommit by rememberUpdatedState(onCommit)
+
+    var widthPx by remember { mutableIntStateOf(0) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(RuiWidgetVisualMath.opacityFraction(opacityPercent)) }
+
+    val committedFraction = RuiWidgetVisualMath.opacityFraction(opacityPercent)
+    val displayFraction = if (isDragging) dragFraction else committedFraction
+    val pillShape = RoundedCornerShape(15.dp)
+
+    fun snapPercent(fraction: Float): Int =
+        ((fraction.coerceIn(0f, 1f) * 20f).roundToInt() * 5).coerceIn(0, 100)
+
+    val grooveColor = scheme.surfaceContainerHigh
+    val fillColor = scheme.primary
+    val handleColor = scheme.onPrimary.copy(alpha = if (isDragging) 0.96f else 0.78f)
+    val borderColor = scheme.outlineVariant.copy(alpha = if (isDark) 0.34f else 0.52f)
+
+    Box(
+        modifier = modifier
+            .height(44.dp)
+            .onSizeChanged { widthPx = it.width }
+            .semantics {
+                contentDescription = "背景不透明度 $opacityPercent%，可左右拖动调节"
+            }
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { offset ->
+                        if (widthPx <= 0) return@detectTapGestures
+                        val pct = snapPercent(offset.x / widthPx.toFloat())
+                        latestPreview(pct)
+                        latestCommit(pct)
+                    },
+                )
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        if (widthPx <= 0) return@detectHorizontalDragGestures
+                        val f = (offset.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                        isDragging = true
+                        dragFraction = f
+                        latestPreview(snapPercent(f))
+                    },
+                    onDragEnd = {
+                        isDragging = false
+                        latestCommit(snapPercent(dragFraction))
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        latestCommit(snapPercent(dragFraction))
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        if (widthPx <= 0) return@detectHorizontalDragGestures
+                        val f = (change.position.x / widthPx.toFloat()).coerceIn(0f, 1f)
+                        dragFraction = f
+                        latestPreview(snapPercent(f))
+                    },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(30.dp)
+                .clip(pillShape)
+                .background(grooveColor)
+                .border(0.75.dp, borderColor, pillShape),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val h = size.height
+                val minCapW = h
+                val fillW = (minCapW + (size.width - minCapW) * displayFraction).coerceIn(minCapW, size.width)
+                val r = CornerRadius(h / 2f, h / 2f)
+
+                drawRoundRect(
+                    color = fillColor,
+                    topLeft = Offset.Zero,
+                    size = Size(fillW, h),
+                    cornerRadius = r,
+                )
+
+                val gripW = 3.dp.toPx()
+                val gripH = (if (isDragging) 14.dp else 11.dp).toPx()
+                val gripCenterX = (fillW - 9.5.dp.toPx()).coerceAtLeast(h / 2f)
+                drawRoundRect(
+                    color = handleColor,
+                    topLeft = Offset(gripCenterX - gripW / 2f, (h - gripH) / 2f),
+                    size = Size(gripW, gripH),
+                    cornerRadius = CornerRadius(gripW / 2f, gripW / 2f),
                 )
             }
         }

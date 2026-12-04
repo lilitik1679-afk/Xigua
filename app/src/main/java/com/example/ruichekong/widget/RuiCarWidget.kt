@@ -57,6 +57,7 @@ import androidx.glance.layout.width
 import androidx.glance.material3.ColorProviders
 import androidx.glance.semantics.contentDescription
 import androidx.glance.semantics.semantics
+import androidx.compose.ui.graphics.Color
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -69,6 +70,8 @@ import com.example.ruichekong.data.ColorPaletteMode
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.QuickControlSlot
 import com.example.ruichekong.data.WidgetContentState
+import com.example.ruichekong.data.WidgetSurfaceStyle
+import com.example.ruichekong.data.WidgetTextTone
 import com.example.ruichekong.data.effectiveWidgetSlots
 import com.example.ruichekong.data.resolveDashboardMetrics
 import com.example.ruichekong.data.resolveStripSlotLimit
@@ -143,6 +146,79 @@ internal fun currentWidgetNotice(snapshot: CachedWidgetSnapshot): String {
     return notice
 }
 
+private data class WidgetVisualPalette(
+    val surfaceStyle: WidgetSurfaceStyle,
+    val opacityPercent: Int,
+    val darkInk: Boolean,
+    val oled: Boolean,
+    val onSurface: ColorProvider,
+    val onSurfaceVariant: ColorProvider,
+    val tertiary: ColorProvider,
+    val error: ColorProvider,
+    val activeTileBg: ColorProvider,
+    val activeTileFg: ColorProvider,
+)
+
+@Composable
+private fun resolveWidgetVisualPalette(
+    surfaceStyle: WidgetSurfaceStyle,
+    opacityPercent: Int,
+    textTone: WidgetTextTone,
+    night: Boolean,
+    oled: Boolean,
+): WidgetVisualPalette {
+    val colors = GlanceTheme.colors
+    val safeOpacity = RuiWidgetVisualMath.clampOpacityPercent(opacityPercent)
+    val darkInk = RuiWidgetVisualMath.useDarkInkText(textTone, night)
+    val usesCustomSurface = RuiWidgetVisualMath.usesCustomSurfaceBitmap(surfaceStyle, safeOpacity)
+    val useThemeNative = textTone == WidgetTextTone.Auto && !usesCustomSurface
+
+    if (useThemeNative) {
+        return WidgetVisualPalette(
+            surfaceStyle = surfaceStyle,
+            opacityPercent = safeOpacity,
+            darkInk = darkInk,
+            oled = oled,
+            onSurface = colors.onSurface,
+            onSurfaceVariant = colors.onSurfaceVariant,
+            tertiary = colors.tertiary,
+            error = colors.error,
+            activeTileBg = colors.primary,
+            activeTileFg = colors.onPrimary,
+        )
+    }
+
+    val secAlpha = RuiWidgetVisualMath.secondaryTextAlpha(surfaceStyle, safeOpacity)
+    val primaryInk = if (darkInk) Color(0xFF12151A) else Color(0xFFF6F8FC)
+    val secondaryInk = if (darkInk) Color(0xFF282F39).copy(alpha = secAlpha) else Color(0xFFE2E8F2).copy(alpha = secAlpha)
+    val greenInk = if (darkInk) Color(0xFF15803D) else Color(0xFF4ADE80)
+    val alertInk = if (darkInk) Color(0xFFDC2626) else Color(0xFFFF6B6B)
+    val glassLike = surfaceStyle != WidgetSurfaceStyle.Showroom
+    val activeBg = when {
+        glassLike && darkInk -> ColorProvider(Color(0xFF15181F))
+        glassLike -> ColorProvider(Color(0xFFF3F6FA))
+        else -> colors.primary
+    }
+    val activeFg = when {
+        glassLike && darkInk -> ColorProvider(Color(0xFFFFFFFF))
+        glassLike -> ColorProvider(Color(0xFF12151A))
+        else -> colors.onPrimary
+    }
+
+    return WidgetVisualPalette(
+        surfaceStyle = surfaceStyle,
+        opacityPercent = safeOpacity,
+        darkInk = darkInk,
+        oled = oled,
+        onSurface = ColorProvider(primaryInk),
+        onSurfaceVariant = ColorProvider(secondaryInk),
+        tertiary = ColorProvider(greenInk),
+        error = ColorProvider(alertInk),
+        activeTileBg = activeBg,
+        activeTileFg = activeFg,
+    )
+}
+
 /** 桌面和应用内预览共用布局。预览的点击由设置页处理。 */
 @Composable
 internal fun WidgetCard(
@@ -159,9 +235,35 @@ internal fun WidgetCard(
         val context = LocalContext.current
         val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         val oled = state.settings.pureBlackDark && night
+        val surfaceStyle = state.settings.widgetSurfaceStyle
+        val opacityPercent = RuiWidgetVisualMath.clampOpacityPercent(state.settings.widgetOpacityPercent)
+        val palette = resolveWidgetVisualPalette(
+            surfaceStyle = surfaceStyle,
+            opacityPercent = opacityPercent,
+            textTone = state.settings.widgetTextTone,
+            night = night,
+            oled = oled,
+        )
         val base = GlanceModifier.fillMaxSize().appWidgetBackground()
-        // 4×1 长条保持原有卡片底；其余规格使用展厅底（浅色银白 / 深色石墨 / 纯黑 / 壁纸动态色）。
+        val usesCustomSurface = RuiWidgetVisualMath.usesCustomSurfaceBitmap(surfaceStyle, opacityPercent)
+        val shapeBucket = when {
+            strip -> WidgetSurfaceShapeBucket.Strip
+            size.width < 220.dp -> WidgetSurfaceShapeBucket.Compact
+            else -> WidgetSurfaceShapeBucket.Dashboard
+        }
         val root = when {
+            usesCustomSurface -> {
+                val dynamicBase = if (dynamic) GlanceTheme.colors.widgetBackground.getColor(context) else null
+                val surfaceBitmap = RuiWidgetSurfaceRenderer.renderCardSurface(
+                    bucket = shapeBucket,
+                    style = surfaceStyle,
+                    opacityPercent = opacityPercent,
+                    night = night,
+                    oled = oled,
+                    dynamicBaseColor = dynamicBase,
+                )
+                base.background(ImageProvider(surfaceBitmap), contentScale = ContentScale.FillBounds)
+            }
             strip -> base.background(
                 ImageProvider(R.drawable.rui_widget_card_bg),
                 colorFilter = when {
@@ -188,8 +290,8 @@ internal fun WidgetCard(
         val largeText = context.resources.configuration.fontScale >= 1.3f
         when {
             size.width < 220.dp && size.height < 96.dp -> Column(card.padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Range(snapshot, 18)
-                Label(notice.ifEmpty { snapshot.shortStatus }, 11)
+                Range(snapshot, 18, palette)
+                Label(notice.ifEmpty { snapshot.shortStatus }, 11, color = palette.onSurfaceVariant)
             }
             size.height < 96.dp -> Strip(
                 snapshot = snapshot,
@@ -197,17 +299,17 @@ internal fun WidgetCard(
                 card = card,
                 notice = notice,
                 interactive = interactive,
-                oled = oled,
+                palette = palette,
                 busySlotId = busySlotId,
             )
-            size.width < 220.dp -> Compact(snapshot, card, notice, largeText)
+            size.width < 220.dp -> Compact(snapshot, card, notice, largeText, palette)
             else -> Dashboard(
                 snapshot = snapshot,
                 slots = slots.take(4),
                 card = card,
                 notice = notice,
                 interactive = interactive,
-                oled = oled,
+                palette = palette,
                 busySlotId = busySlotId,
                 fontScale = context.resources.configuration.fontScale,
             )
@@ -217,7 +319,7 @@ internal fun WidgetCard(
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×1 快捷条（保留原卡片质感，最多 3 键与 4×2 统一高亮，双行清晰呈现续航/车图与车辆状态）
+// 4×1 快捷条（最多 3 键，双行清晰呈现续航/车图与车辆状态，支持展厅/液态玻璃/自定义透明材质）
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -227,10 +329,9 @@ private fun Strip(
     card: GlanceModifier,
     notice: String,
     interactive: Boolean,
-    oled: Boolean,
+    palette: WidgetVisualPalette,
     busySlotId: String,
 ) {
-    val colors = GlanceTheme.colors
     val width = LocalSize.current.width
     val wideStrip = width >= 320.dp
     val park = parkState(snapshot)
@@ -238,28 +339,34 @@ private fun Strip(
     val activeTag = resolveWidgetActiveThermalTag(snapshot)
     val statusText: String
     val statusColor: ColorProvider
+    val statusWeight: FontWeight
     when {
-        notice.isNotEmpty() -> { statusText = notice; statusColor = colors.onSurface }
-        park.lockAlert -> { statusText = park.lock; statusColor = colors.error }
-        park.windowAlert -> { statusText = park.window; statusColor = colors.error }
-        windows.isVentOnly -> { statusText = "${park.lock} · ${park.window}"; statusColor = colors.onSurface }
+        notice.isNotEmpty() -> { statusText = notice; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
+        park.lockAlert -> { statusText = park.lock; statusColor = palette.error; statusWeight = FontWeight.Medium }
+        park.windowAlert -> { statusText = park.window; statusColor = palette.error; statusWeight = FontWeight.Medium }
+        windows.isVentOnly -> { statusText = "${park.lock} · ${park.window}"; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
         activeTag != null -> {
             statusText = "${park.lock} · ${activeTag.first}"
-            statusColor = if (activeTag.second) colors.tertiary else colors.onSurface
+            statusColor = if (activeTag.second) palette.tertiary else palette.onSurface
+            statusWeight = FontWeight.Medium
         }
-        else -> { statusText = "${park.lock} · ${park.window}"; statusColor = colors.onSurfaceVariant }
+        else -> {
+            statusText = "${park.lock} · ${park.window}"
+            statusColor = palette.onSurfaceVariant
+            statusWeight = FontWeight.Normal
+        }
     }
     val btnWidth = 42.dp
     val btnHeight = 42.dp
     val btnGap = if (wideStrip) 6.dp else 5.dp
 
     Row(
-        card.padding(start = 13.dp, end = 10.dp),
+        card.padding(start = 14.dp, end = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(GlanceModifier.defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
             Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Range(snapshot, if (wideStrip) 21 else 19)
+                Range(snapshot, if (wideStrip) 22 else 20, palette)
                 Spacer(GlanceModifier.width(6.dp))
                 Box(
                     GlanceModifier.defaultWeight().height(if (wideStrip) 32.dp else 28.dp),
@@ -270,9 +377,9 @@ private fun Strip(
             }
             Spacer(GlanceModifier.height(2.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(dotColor(snapshot, park))
-                Spacer(GlanceModifier.width(4.dp))
-                Label(text = statusText, size = 11, color = statusColor)
+                StatusDot(dotColor(snapshot, park, palette))
+                Spacer(GlanceModifier.width(5.dp))
+                Label(text = statusText, size = 11, weight = statusWeight, color = statusColor)
             }
         }
         if (slots.isNotEmpty()) {
@@ -284,7 +391,7 @@ private fun Strip(
                     slot = slot,
                     modifier = GlanceModifier.width(btnWidth).height(btnHeight),
                     interactive = interactive,
-                    oled = oled,
+                    palette = palette,
                     busy = busySlotId == slot.id,
                 )
             }
@@ -297,8 +404,13 @@ private fun Strip(
 // ---------------------------------------------------------------------------------------------
 
 @Composable
-private fun Compact(snapshot: CachedWidgetSnapshot, card: GlanceModifier, notice: String, largeText: Boolean) {
-    val colors = GlanceTheme.colors
+private fun Compact(
+    snapshot: CachedWidgetSnapshot,
+    card: GlanceModifier,
+    notice: String,
+    largeText: Boolean,
+    palette: WidgetVisualPalette,
+) {
     val size = LocalSize.current
     val narrow = size.width < 145.dp || largeText
     val park = parkState(snapshot)
@@ -306,21 +418,28 @@ private fun Compact(snapshot: CachedWidgetSnapshot, card: GlanceModifier, notice
     val activeTag = resolveWidgetActiveThermalTag(snapshot)
     val statusText: String
     val statusColor: ColorProvider
+    val statusWeight: FontWeight
     when {
-        notice.isNotEmpty() -> { statusText = notice; statusColor = colors.onSurface }
-        park.lockAlert -> { statusText = park.lock; statusColor = colors.error }
-        park.windowAlert -> { statusText = park.window; statusColor = colors.error }
-        windows.isVentOnly -> { statusText = "车窗通风中"; statusColor = colors.onSurface }
+        notice.isNotEmpty() -> { statusText = notice; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
+        park.lockAlert -> { statusText = park.lock; statusColor = palette.error; statusWeight = FontWeight.Medium }
+        park.windowAlert -> { statusText = park.window; statusColor = palette.error; statusWeight = FontWeight.Medium }
+        windows.isVentOnly -> { statusText = "车窗通风中"; statusColor = palette.onSurface; statusWeight = FontWeight.Medium }
         activeTag != null -> {
             statusText = "${park.lock} · ${activeTag.first}"
-            statusColor = if (activeTag.second) colors.tertiary else colors.onSurface
+            statusColor = if (activeTag.second) palette.tertiary else palette.onSurface
+            statusWeight = FontWeight.Medium
         }
-        else -> { statusText = park.lock; statusColor = colors.onSurfaceVariant }
+        else -> {
+            statusText = park.lock
+            statusColor = palette.onSurfaceVariant
+            statusWeight = FontWeight.Normal
+        }
     }
     Column(card.padding(horizontal = if (narrow) 12.dp else 15.dp, vertical = if (narrow) 10.dp else 13.dp)) {
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Label(snapshot.vehicleName, 13, GlanceModifier.defaultWeight(), FontWeight.Medium, colors.onSurface)
-            StatusDot(dotColor(snapshot, park))
+            Label(snapshot.vehicleName, 13, GlanceModifier.defaultWeight(), FontWeight.Medium, palette.onSurface)
+            Spacer(GlanceModifier.width(6.dp))
+            StatusDot(dotColor(snapshot, park, palette))
         }
         Box(
             GlanceModifier.fillMaxWidth().defaultWeight().padding(horizontal = 2.dp, vertical = if (narrow) 4.dp else 6.dp),
@@ -328,14 +447,14 @@ private fun Compact(snapshot: CachedWidgetSnapshot, card: GlanceModifier, notice
         ) {
             Car(snapshot, GlanceModifier.fillMaxSize())
         }
-        Range(snapshot, if (narrow) 22 else 26)
+        Range(snapshot, if (narrow) 23 else 27, palette)
         Spacer(GlanceModifier.height(2.dp))
-        Label(statusText, 11, color = statusColor, maxLines = if (notice.isEmpty()) 1 else 2)
+        Label(statusText, 11, weight = statusWeight, color = statusColor, maxLines = if (notice.isEmpty()) 1 else 2)
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×2 主控卡：车名与续航在左，整车在右，圆角瓷砖控车坞
+// 4×2 主控卡：车名与续航在左，整车在右，圆角瓷砖/玻璃控车坞
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -345,11 +464,10 @@ private fun Dashboard(
     card: GlanceModifier,
     notice: String,
     interactive: Boolean,
-    oled: Boolean,
+    palette: WidgetVisualPalette,
     busySlotId: String,
     fontScale: Float = 1f,
 ) {
-    val colors = GlanceTheme.colors
     val size = LocalSize.current
     val m = resolveDashboardMetrics(size.width.value, size.height.value, fontScale)
     val park = parkState(snapshot)
@@ -362,21 +480,26 @@ private fun Dashboard(
                         notice,
                         m.nameSp,
                         weight = FontWeight.Medium,
-                        color = colors.onSurface,
+                        color = palette.onSurface,
                         maxLines = if (m.rangeSp >= 29) 2 else 1,
                     )
                 } else {
-                    Label(snapshot.vehicleName, m.nameSp, weight = FontWeight.Medium, color = colors.onSurface)
+                    Label(snapshot.vehicleName, m.nameSp, weight = FontWeight.Medium, color = palette.onSurface)
                 }
                 if (m.nameRangeGapDp > 0) Spacer(GlanceModifier.height(m.nameRangeGapDp.dp))
-                Range(snapshot, m.rangeSp)
+                Range(snapshot, m.rangeSp, palette)
                 if (m.rangeParkGapDp > 0) Spacer(GlanceModifier.height(m.rangeParkGapDp.dp))
-                ParkLine(snapshot, park, m.parkSp)
+                ParkLine(snapshot, park, m.parkSp, palette)
             }
             Spacer(GlanceModifier.width(10.dp))
             Column(GlanceModifier.defaultWeight().fillMaxHeight(), horizontalAlignment = Alignment.End) {
                 if (m.showUpdatedAt) {
-                    Label(snapshot.compactUpdatedAt, 11)
+                    Label(
+                        text = snapshot.compactUpdatedAt,
+                        size = 10,
+                        weight = if (palette.surfaceStyle == WidgetSurfaceStyle.Showroom && palette.opacityPercent >= 80) FontWeight.Normal else FontWeight.Medium,
+                        color = palette.onSurfaceVariant,
+                    )
                 }
                 Box(
                     GlanceModifier.fillMaxWidth().defaultWeight().padding(top = 2.dp, start = 4.dp),
@@ -392,9 +515,13 @@ private fun Dashboard(
                 slots.forEachIndexed { index, slot ->
                     if (index > 0) Spacer(GlanceModifier.width(8.dp))
                     TactileDockButton(
-                        snapshot, slot,
-                        GlanceModifier.defaultWeight().height(m.dockHeightDp.dp),
-                        interactive, oled, showLabel = false, busy = busySlotId == slot.id,
+                        snapshot = snapshot,
+                        slot = slot,
+                        modifier = GlanceModifier.defaultWeight().height(m.dockHeightDp.dp),
+                        interactive = interactive,
+                        palette = palette,
+                        showLabel = false,
+                        busy = busySlotId == slot.id,
                     )
                 }
             }
@@ -432,62 +559,92 @@ private fun parkState(snapshot: CachedWidgetSnapshot): ParkState {
 }
 
 @Composable
-private fun dotColor(snapshot: CachedWidgetSnapshot, park: ParkState): ColorProvider {
-    val colors = GlanceTheme.colors
-    return when {
-        park.alert -> colors.error
-        snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging -> colors.tertiary
-        else -> colors.onSurfaceVariant
+private fun dotColor(snapshot: CachedWidgetSnapshot, park: ParkState, palette: WidgetVisualPalette): ColorProvider =
+    when {
+        park.alert -> palette.error
+        snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging -> palette.tertiary
+        else -> palette.onSurfaceVariant
     }
-}
 
 @Composable
 private fun StatusDot(color: ColorProvider) {
     Spacer(
-        GlanceModifier.size(6.dp)
+        GlanceModifier.size(5.5.dp)
             .background(ImageProvider(R.drawable.rui_widget_btn_circle), colorFilter = ColorFilter.tint(color)),
     )
 }
 
 @Composable
-private fun ParkLine(snapshot: CachedWidgetSnapshot, park: ParkState, textSize: Int) {
-    val colors = GlanceTheme.colors
+private fun ParkLine(
+    snapshot: CachedWidgetSnapshot,
+    park: ParkState,
+    textSize: Int,
+    palette: WidgetVisualPalette,
+) {
     val windows = summarizeWindowsState(snapshot.windowsState)
     val activeTag = resolveWidgetActiveThermalTag(snapshot)
     val secondText: String
     val secondColor: ColorProvider
+    val secondWeight: FontWeight
     when {
         park.windowAlert -> {
             secondText = park.window
-            secondColor = colors.error
+            secondColor = palette.error
+            secondWeight = FontWeight.Medium
         }
         windows.isVentOnly -> {
             secondText = park.window
-            secondColor = colors.onSurface
+            secondColor = palette.onSurface
+            secondWeight = FontWeight.Medium
         }
         activeTag != null -> {
             secondText = activeTag.first
-            secondColor = if (activeTag.second) colors.tertiary else colors.onSurface
+            secondColor = if (activeTag.second) palette.tertiary else palette.onSurface
+            secondWeight = FontWeight.Medium
         }
         else -> {
             secondText = park.window
-            secondColor = colors.onSurfaceVariant
+            secondColor = palette.onSurfaceVariant
+            secondWeight = FontWeight.Normal
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        StatusDot(dotColor(snapshot, park))
+        StatusDot(dotColor(snapshot, park, palette))
         Spacer(GlanceModifier.width(5.dp))
-        Label(park.lock, textSize, color = if (park.lockAlert) colors.error else colors.onSurfaceVariant)
-        Spacer(GlanceModifier.width(7.dp))
-        Label(secondText, textSize, color = secondColor)
+        Label(
+            text = park.lock,
+            size = textSize,
+            weight = if (park.lockAlert) FontWeight.Medium else FontWeight.Normal,
+            color = if (park.lockAlert) palette.error else palette.onSurfaceVariant,
+        )
+        Spacer(GlanceModifier.width(5.dp))
+        Label(text = "·", size = textSize, color = palette.onSurfaceVariant)
+        Spacer(GlanceModifier.width(5.dp))
+        Label(text = secondText, size = textSize, weight = secondWeight, color = secondColor)
     }
 }
 
 @Composable
-private fun tileColor(oled: Boolean): ColorProvider =
-    if (oled) ColorProvider(R.color.widget_oled_tile) else GlanceTheme.colors.secondaryContainer
+private fun GlanceModifier.idleTileBackground(palette: WidgetVisualPalette): GlanceModifier {
+    val usesCustom = RuiWidgetVisualMath.usesCustomSurfaceBitmap(palette.surfaceStyle, palette.opacityPercent)
+    if (!usesCustom) {
+        val baseColor = if (palette.oled) ColorProvider(R.color.widget_oled_tile) else GlanceTheme.colors.secondaryContainer
+        return background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(baseColor))
+    }
+    if (palette.surfaceStyle == WidgetSurfaceStyle.LiquidGlass) {
+        val glassTile = RuiWidgetSurfaceRenderer.renderGlassTile(
+            style = palette.surfaceStyle,
+            opacityPercent = palette.opacityPercent,
+            darkInk = palette.darkInk,
+        )
+        return background(ImageProvider(glassTile), contentScale = ContentScale.FillBounds)
+    }
+    val alpha = RuiWidgetVisualMath.tileSurfaceAlpha(palette.surfaceStyle, palette.opacityPercent, palette.darkInk)
+    val tint = if (palette.darkInk) Color(0xFFFFFFFF).copy(alpha = alpha) else Color(0xFF1F242D).copy(alpha = alpha)
+    return background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(ColorProvider(tint)))
+}
 
-private fun GlanceModifier.tileBackground(color: ColorProvider): GlanceModifier =
+private fun GlanceModifier.activeTileBackground(color: ColorProvider): GlanceModifier =
     background(ImageProvider(R.drawable.rui_widget_tile_bg), colorFilter = ColorFilter.tint(color))
 
 @Composable
@@ -503,11 +660,17 @@ internal fun Label(
 }
 
 @Composable
-private fun Range(snapshot: CachedWidgetSnapshot, size: Int) {
+private fun Range(snapshot: CachedWidgetSnapshot, size: Int, palette: WidgetVisualPalette) {
     val km = snapshot.primaryRangeKm?.toString() ?: "—"
     Row(GlanceModifier.semantics { contentDescription = "${snapshot.rangeLabel} $km 公里" }, verticalAlignment = Alignment.Bottom) {
-        Label(km, size, weight = FontWeight.Bold, color = GlanceTheme.colors.onSurface)
-        Label("km", if (size >= 25) 12 else 11, GlanceModifier.padding(start = 3.dp, bottom = (size / 8).dp))
+        Label(km, size, weight = FontWeight.Bold, color = palette.onSurface)
+        Label(
+            text = "km",
+            size = if (size >= 25) 12 else 11,
+            modifier = GlanceModifier.padding(start = 3.dp, bottom = (size / 10).dp),
+            weight = FontWeight.Medium,
+            color = palette.onSurfaceVariant,
+        )
     }
 }
 
@@ -571,23 +734,22 @@ private fun isSlotActive(slot: QuickControlSlot, snapshot: CachedWidgetSnapshot)
         QuickControlSlot.Windows, QuickControlSlot.FindCar -> false
     }
 
-/** 4×1 长条控车键：与 4×2 统一激活态视觉（开启态主色实心高对比、静置为浅瓷砖、执行中内联转圈）。 */
+/** 4×1 长条控车键：与 4×2 统一激活态视觉，液态玻璃下自动切换晶透玻璃按键。 */
 @Composable
 private fun DockButton(
     snapshot: CachedWidgetSnapshot,
     slot: QuickControlSlot,
     modifier: GlanceModifier,
     interactive: Boolean,
-    oled: Boolean,
+    palette: WidgetVisualPalette,
     busy: Boolean = false,
 ) {
-    val colors = GlanceTheme.colors
     val command = WidgetCommand.forSlot(slot, snapshot)
     val active = isSlotActive(slot, snapshot)
     val label = if (busy) "正在${command.label}" else command.label
-    val background = if (active) colors.primary else tileColor(oled)
-    val foreground = if (active) colors.onPrimary else colors.onSurface
-    val tile = modifier.tileBackground(background).widgetCommand(command, snapshot, interactive)
+    val foreground = if (active) palette.activeTileFg else palette.onSurface
+    val tile = (if (active) modifier.activeTileBackground(palette.activeTileBg) else modifier.idleTileBackground(palette))
+        .widgetCommand(command, snapshot, interactive)
     Box(tile.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
         if (busy) {
             CircularProgressIndicator(GlanceModifier.size(18.dp), color = foreground)
@@ -597,24 +759,23 @@ private fun DockButton(
     }
 }
 
-/** 4×2 使用的圆角瓷砖控车键：静置为浅瓷砖，开启态为主色实心，执行中内联转圈。 */
+/** 4×2 圆角瓷砖/玻璃控车键：开启态高对比实心，静置态匹配卡片材质，执行中内联转圈。 */
 @Composable
 private fun TactileDockButton(
     snapshot: CachedWidgetSnapshot,
     slot: QuickControlSlot,
     modifier: GlanceModifier,
     interactive: Boolean,
-    oled: Boolean,
+    palette: WidgetVisualPalette,
     showLabel: Boolean,
     busy: Boolean = false,
 ) {
-    val colors = GlanceTheme.colors
     val command = WidgetCommand.forSlot(slot, snapshot)
     val active = isSlotActive(slot, snapshot)
-    val background = if (active) colors.primary else tileColor(oled)
-    val foreground = if (active) colors.onPrimary else colors.onSurface
-    val caption = if (active) colors.onPrimary else colors.onSurfaceVariant
-    val tile = modifier.tileBackground(background).widgetCommand(command, snapshot, interactive)
+    val foreground = if (active) palette.activeTileFg else palette.onSurface
+    val caption = if (active) palette.activeTileFg else palette.onSurfaceVariant
+    val tile = (if (active) modifier.activeTileBackground(palette.activeTileBg) else modifier.idleTileBackground(palette))
+        .widgetCommand(command, snapshot, interactive)
     Column(
         tile.semantics { contentDescription = if (busy) "正在${command.label}" else command.label },
         verticalAlignment = Alignment.CenterVertically,

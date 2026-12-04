@@ -1992,6 +1992,18 @@ fun VehicleState.primaryRangeKm(
     PowertrainType.ICE -> fuelRangeKm ?: totalRangeKm
 }?.roundToInt()
 
+enum class WidgetSurfaceStyle(val label: String) {
+    Showroom("展厅实底"),
+    LiquidGlass("液态玻璃"),
+    PureTransparent("纯透浮空"),
+}
+
+enum class WidgetTextTone(val label: String) {
+    Auto("跟随系统"),
+    Light("纯白文字"),
+    Dark("深墨文字"),
+}
+
 @Immutable
 data class RuiUserSettings(
     val confirmHighRiskActions: Boolean = false,
@@ -2005,6 +2017,9 @@ data class RuiUserSettings(
         QuickControlSlot.Windows,
         QuickControlSlot.Tailgate,
     ),
+    val widgetSurfaceStyle: WidgetSurfaceStyle = WidgetSurfaceStyle.Showroom,
+    val widgetOpacityPercent: Int = 100,
+    val widgetTextTone: WidgetTextTone = WidgetTextTone.Auto,
     val demoPowertrain: PowertrainType = PowertrainType.PHEV,
     val themeMode: ThemeMode = ThemeMode.Dark,
     val colorPaletteMode: ColorPaletteMode = ColorPaletteMode.BrandTitanium,

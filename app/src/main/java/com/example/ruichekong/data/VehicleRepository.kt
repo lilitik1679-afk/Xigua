@@ -2211,6 +2211,12 @@ class VehicleRepository(
             if (optimistic.rangeStandard != prevSettings.rangeStandard) add("rangeStd=${optimistic.rangeStandard.name}")
             if (optimistic.includeLocation != prevSettings.includeLocation) add("includeLoc=${optimistic.includeLocation}")
             if (optimistic.widgetSlots != prevSettings.widgetSlots) add("widgetSlots=${optimistic.widgetSlots.map { it.id }}")
+            if (optimistic.widgetSurfaceStyle != prevSettings.widgetSurfaceStyle ||
+                optimistic.widgetOpacityPercent != prevSettings.widgetOpacityPercent ||
+                optimistic.widgetTextTone != prevSettings.widgetTextTone
+            ) {
+                add("widgetStyle=${optimistic.widgetSurfaceStyle.name}/${optimistic.widgetOpacityPercent}%/${optimistic.widgetTextTone.name}")
+            }
             if (optimistic.widgetAutoSyncActive != prevSettings.widgetAutoSyncActive ||
                 optimistic.widgetRefreshMinutes != prevSettings.widgetRefreshMinutes
             ) {
@@ -2258,6 +2264,9 @@ class VehicleRepository(
             }
             val affectsWidget = updated.rangeStandard != prevSettings.rangeStandard ||
                 updated.widgetSlots != prevSettings.widgetSlots ||
+                updated.widgetSurfaceStyle != prevSettings.widgetSurfaceStyle ||
+                updated.widgetOpacityPercent != prevSettings.widgetOpacityPercent ||
+                updated.widgetTextTone != prevSettings.widgetTextTone ||
                 updated.colorPaletteMode != prevSettings.colorPaletteMode ||
                 updated.pureBlackDark != prevSettings.pureBlackDark ||
                 updated.themeMode != prevSettings.themeMode ||
