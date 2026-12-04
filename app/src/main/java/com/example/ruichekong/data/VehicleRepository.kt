@@ -28,6 +28,7 @@ import com.chery.sdk.UnsupportedPlatformException
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import com.chery.sdk.crypto.CheryCrypto
+import com.chery.sdk.json.StrictJson
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
 import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
 import com.example.ruichekong.widget.RuiCarWidgetUpdater
@@ -54,10 +55,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * 全局统一车控数据仓库：
@@ -96,6 +103,15 @@ class VehicleRepository(
             appVersion = cherySdk.config.appVersion,
             appVersionCode = cherySdk.config.appVersionCode,
         )
+    }
+    private val eagleEyeProbeHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(2, 1, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(false)
+            .build()
     }
     private val profileMutex = Mutex()
     private val notificationMutex = Mutex()
@@ -3100,8 +3116,11 @@ class VehicleRepository(
     // ------------------------------------------------------------------
 
     /**
-     * 第一步：执行 3 个纯只读探测接口（0 副作用、不会唤醒车机），
-     * 自动按情况 1/2/3 分类并输出严格脱敏后的报告文本（可直接复制发送排查）。
+     * 第一步（v2 补参纯只读探针）：
+     * 1) 并发拉取只读身份与绑车上下文（getTspUserInfoV2 / bindData / bindList / sentinelStatus / rncStatus / permissions），
+     *    自动识别可用 tuserId / dtspUserId / sdkUserId（严格脱敏，永不输出明文 ID）；
+     * 2) 分别用 Body 参数与 Header 补全后只读探测 /ast/v1/sbx/box/detail 与 /ast/clairvoyance/room/apply，
+     *    0 副作用、不会唤醒车机、遇 429 立即止步。
      */
     suspend fun runEagleEyeReadOnlyProbe(): EagleEyeProbeReport = withContext(Dispatchers.IO) {
         val snap = _uiState.value
@@ -3116,29 +3135,261 @@ class VehicleRepository(
                 roomApplySummary = "未执行（当前为演示或未登录状态）",
                 sbxDetailSummary = "未执行",
                 eyePermsSummary = "未执行",
-                reportText = "=== 西瓜千里眼只读探测报告（已自动脱敏） ===\n状态: $tip",
+                reportText = "=== 西瓜千里眼只读探测报告 v2（已自动脱敏） ===\n状态: $tip",
             )
         }
         val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
-        val (roomRes, boxRes, permsRes) = coroutineScope {
-            val roomJob = async { runCatching { cherySdk.applyClairvoyanceRoom(vin) } }
-            val boxJob = async { runCatching { cherySdk.getSentinelBoxDetail(vin) } }
+        val session = cherySdk.session
+        val sdkJwt = runCatching { CheryCrypto.parseJwtMeta(session.sdkToken) }.getOrNull()
+        val appJwt = runCatching { CheryCrypto.parseJwtMeta(session.appAccessToken) }.getOrNull()
+
+        // 阶段一：纯只读上下文探测（0 副作用）
+        val (tspUserInfoRes, bindDataRes, bindListRes, sentinelRes, rncRes, permsRes) = coroutineScope {
+            val tspUserJob = async { runCatching { cherySdk.getTspUserInfoV2().first } }
+            val bindDataJob = async { runCatching { cherySdk.getBindData(vin).first } }
+            val bindListJob = async { runCatching { cherySdk.getBindList(vin).first } }
+            val sentinelJob = async { runCatching { cherySdk.getSentinelStatus(vin).first } }
+            val rncJob = async { runCatching { cherySdk.getRncStatus(vin).first } }
             val permsJob = async { runCatching { cherySdk.getPermissions(vin) } }
-            Triple(roomJob.await(), boxJob.await(), permsJob.await())
+            EagleEyeContextBundle(
+                tspUserInfo = tspUserJob.await(),
+                bindData = bindDataJob.await(),
+                bindList = bindListJob.await(),
+                sentinelStatus = sentinelJob.await(),
+                rncStatus = rncJob.await(),
+                permissions = permsJob.await(),
+            )
         }
+
+        val candidates = extractEagleEyeIdentityCandidates(
+            sdkUserId = session.sdkUserId,
+            sdkJwtUserId = sdkJwt?.userId,
+            sdkJwtDtspUserId = sdkJwt?.dtspUserId,
+            appJwtUserId = appJwt?.userId,
+            appJwtDtspUserId = appJwt?.dtspUserId,
+            tspUserInfo = tspUserInfoRes.getOrNull(),
+            bindData = bindDataRes.getOrNull(),
+            bindList = bindListRes.getOrNull(),
+        )
+        val identityTags = candidates.map { (src, raw) -> "$src(len=${raw.length})" }
+
+        // 阶段二：带参/带头只读对照探测（仅白名单只读路径，遇成功或 429 立即止步）
+        val sbxAttempts = mutableListOf<EagleEyeAttemptResult>()
+        val roomAttempts = mutableListOf<EagleEyeAttemptResult>()
+        var hitRateLimit = false
+
+        val primary = candidates.firstOrNull()
+        val secondary = candidates.getOrNull(1)
+
+        if (primary != null) {
+            val s1 = runCatching {
+                cherySdk.callNtsp("/ast/v1/sbx/box/detail", vin, mapOf("tuserId" to primary.second)).first
+            }
+            sbxAttempts += EagleEyeAttemptResult("body(tuserId@${primary.first})", s1)
+            if (s1.exceptionOrNull() is RateLimitException) hitRateLimit = true
+
+            if (s1.isFailure && !hitRateLimit) {
+                val s2 = runCatching {
+                    cherySdk.callNtsp(
+                        "/ast/v1/sbx/box/detail",
+                        vin,
+                        mapOf(
+                            "tuserId" to primary.second,
+                            "tUserId" to primary.second,
+                            "TuserID" to primary.second,
+                            "userId" to primary.second,
+                        ),
+                    ).first
+                }
+                sbxAttempts += EagleEyeAttemptResult("body(multiKey@${primary.first})", s2)
+                if (s2.exceptionOrNull() is RateLimitException) hitRateLimit = true
+
+                if (s2.isFailure && !hitRateLimit) {
+                    val s3 = runCatching {
+                        postNtspReadOnlyWithExtraHeaders(
+                            path = "/ast/v1/sbx/box/detail",
+                            body = linkedMapOf(
+                                "vin" to vin,
+                                "tuserId" to primary.second,
+                                "userId" to primary.second,
+                            ),
+                            headerUserId = primary.second,
+                            extraHeaders = linkedMapOf(
+                                "TuserID" to primary.second,
+                                "tuserId" to primary.second,
+                                "tUserId" to primary.second,
+                            ),
+                        )
+                    }
+                    sbxAttempts += EagleEyeAttemptResult("hdr(TuserID+tuserId@${primary.first})", s3)
+                    if (s3.exceptionOrNull() is RateLimitException) hitRateLimit = true
+
+                    if (s3.isFailure && !hitRateLimit && secondary != null) {
+                        val s4 = runCatching {
+                            postNtspReadOnlyWithExtraHeaders(
+                                path = "/ast/v1/sbx/box/detail",
+                                body = linkedMapOf(
+                                    "vin" to vin,
+                                    "tuserId" to secondary.second,
+                                    "userId" to secondary.second,
+                                ),
+                                headerUserId = secondary.second,
+                                extraHeaders = linkedMapOf(
+                                    "TuserID" to secondary.second,
+                                    "tuserId" to secondary.second,
+                                    "tUserId" to secondary.second,
+                                ),
+                            )
+                        }
+                        sbxAttempts += EagleEyeAttemptResult("altHdr+body(@${secondary.first})", s4)
+                        if (s4.exceptionOrNull() is RateLimitException) hitRateLimit = true
+                    }
+                }
+            }
+
+            if (!hitRateLimit) {
+                val r1 = runCatching {
+                    cherySdk.applyClairvoyanceRoom(
+                        vin,
+                        mapOf("tuserId" to primary.second, "userId" to primary.second),
+                    ).first
+                }
+                roomAttempts += EagleEyeAttemptResult("body(tuserId+userId@${primary.first})", r1)
+                if (r1.exceptionOrNull() is RateLimitException) hitRateLimit = true
+
+                if (r1.isFailure && !hitRateLimit) {
+                    val r2 = runCatching {
+                        postNtspReadOnlyWithExtraHeaders(
+                            path = "/ast/clairvoyance/room/apply",
+                            body = linkedMapOf(
+                                "vin" to vin,
+                                "vinCode" to vin,
+                                "tuserId" to primary.second,
+                                "userId" to primary.second,
+                            ),
+                            headerUserId = primary.second,
+                            extraHeaders = linkedMapOf(
+                                "TuserID" to primary.second,
+                                "tuserId" to primary.second,
+                                "tUserId" to primary.second,
+                            ),
+                        )
+                    }
+                    roomAttempts += EagleEyeAttemptResult("hdr+vinCode(@${primary.first})", r2)
+                    if (r2.exceptionOrNull() is RateLimitException) hitRateLimit = true
+
+                    if (r2.isFailure && !hitRateLimit && secondary != null) {
+                        val r3 = runCatching {
+                            postNtspReadOnlyWithExtraHeaders(
+                                path = "/ast/clairvoyance/room/apply",
+                                body = linkedMapOf(
+                                    "vin" to vin,
+                                    "vinCode" to vin,
+                                    "tuserId" to secondary.second,
+                                    "userId" to secondary.second,
+                                ),
+                                headerUserId = secondary.second,
+                                extraHeaders = linkedMapOf(
+                                    "TuserID" to secondary.second,
+                                    "tuserId" to secondary.second,
+                                    "tUserId" to secondary.second,
+                                ),
+                            )
+                        }
+                        roomAttempts += EagleEyeAttemptResult("altHdr+body(@${secondary.first})", r3)
+                    }
+                }
+            }
+        } else {
+            val s0 = runCatching { cherySdk.getSentinelBoxDetail(vin).first }
+            sbxAttempts += EagleEyeAttemptResult("default(noUid)", s0)
+            if (s0.exceptionOrNull() !is RateLimitException) {
+                val r0 = runCatching { cherySdk.applyClairvoyanceRoom(vin).first }
+                roomAttempts += EagleEyeAttemptResult("default(noUid)", r0)
+            }
+        }
+
         val report = buildEagleEyeProbeReport(
             vehicleMasked = vehicle.vinMasked,
             platformLabel = "${vehicle.platform}(raw=${vehicle.platformRaw})",
-            roomResult = roomRes.map { it.first },
-            boxResult = boxRes.map { it.first },
+            roomAttempts = roomAttempts,
+            sbxAttempts = sbxAttempts,
             permissionsResult = permsRes,
+            identityTags = identityTags,
+            tspUserInfoResult = tspUserInfoRes,
+            bindDataResult = bindDataRes,
+            bindListResult = bindListRes,
+            sentinelStatusResult = sentinelRes,
+            rncStatusResult = rncRes,
         )
         diagnosticLogger.info(
             "EAGLE_EYE_TEST",
-            "vin=${vehicle.vinMasked} verdict=${report.verdict.name} protocols=${report.detectedProtocols} " +
-                "room=${report.roomApplySummary.take(420)} sbx=${report.sbxDetailSummary.take(300)} perms=${report.eyePermsSummary.take(260)}",
+            "vin=${vehicle.vinMasked} verdict=${report.verdict.name} ids=$identityTags protocols=${report.detectedProtocols} " +
+                "room=${report.roomApplySummary.take(460)} sbx=${report.sbxDetailSummary.take(420)} perms=${report.eyePermsSummary.take(220)}",
         )
         report
+    }
+
+    /**
+     * 仅限白名单只读路径（/ast/v1/sbx/box/detail 与 /ast/clairvoyance/room/apply）的补充 Header 签名探测。
+     * 严禁触碰任何 /asc/ 控车或写入路径；POST 严禁自动重试。
+     */
+    private fun postNtspReadOnlyWithExtraHeaders(
+        path: String,
+        body: Map<String, Any?>,
+        headerUserId: String,
+        extraHeaders: Map<String, String>,
+    ): Any? {
+        require(path == "/ast/v1/sbx/box/detail" || path == "/ast/clairvoyance/room/apply") {
+            "仅允许只读白名单路径: $path"
+        }
+        val session = cherySdk.session
+        if (!session.hasNtspSdk) {
+            throw AuthExpiredException("缺少 NTSP sdk_token 或 userId，请重新登录")
+        }
+        val cfg = cherySdk.config
+        val ts = System.currentTimeMillis().toString()
+        val nonce = CheryCrypto.randomNonce()
+        val sign = CheryCrypto.ntspSign(body, cfg.ntspAppSecret, nonce, ts, cfg.brand)
+        val url = "${cfg.ntspBase.trimEnd('/')}$path"
+        val jsonBody = StrictJson.compact(body)
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .post(jsonBody.toRequestBody("application/json; charset=UTF-8".toMediaType()))
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .header("userId", headerUserId.ifBlank { session.sdkUserId })
+            .header("Authorization", session.sdkToken)
+            .header("x-App-Id", cfg.brand)
+            .header("x-App-Sys", "Android")
+            .header("x-App-Sys-Version", "33")
+            .header("x-Mobile-Model", "Pixel 5")
+            .header("timestamp", ts)
+            .header("nonce", nonce)
+            .header("sign", sign)
+        for ((k, v) in extraHeaders) {
+            if (v.isNotBlank()) reqBuilder.header(k, v)
+        }
+        eagleEyeProbeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw TransportException("$path HTTP ${resp.code}", resp.code, null)
+            }
+            val parsed = runCatching { StrictJson.parseObject(raw) }.getOrElse { err ->
+                throw TransportException("$path JSON 解析失败: ${err.message}", resp.code, err)
+            }
+            val code = parsed["code"]?.toString()?.trim().orEmpty()
+            val msg = (parsed["message"] ?: parsed["msg"] ?: parsed["description"])?.toString()?.trim().orEmpty()
+            return when {
+                code in setOf("401", "A00401", "A01001", "A01002", "TOKEN_EXPIRED") ->
+                    throw AuthExpiredException("$path 认证失效 ($code): $msg")
+                code in setOf("429", "A00429") ->
+                    throw RateLimitException("$path 触发限流 ($code): $msg", 30_000L)
+                code.isEmpty() || code in setOf("000000", "0", "200") ->
+                    parsed["data"] ?: parsed
+                else ->
+                    throw BusinessRejectedException(code = code, serverMessage = msg, operation = path)
+            }
+        }
     }
 
     /**
@@ -3243,12 +3494,118 @@ data class EagleEyeProbeReport(
     val reportText: String,
 )
 
+private data class EagleEyeContextBundle(
+    val tspUserInfo: Result<Any?>,
+    val bindData: Result<Any?>,
+    val bindList: Result<Any?>,
+    val sentinelStatus: Result<Any?>,
+    val rncStatus: Result<Any?>,
+    val permissions: Result<List<PermissionNode>>,
+)
+
+internal data class EagleEyeAttemptResult(
+    val label: String,
+    val result: Result<Any?>,
+)
+
+/**
+ * 从会话、JWT 与只读用户信息/绑车上下文中提取候选用户 ID（按优先级去重，最多保留 3 组），
+ * 仅在内存中用于补参探测，严禁在任何脱敏报告或日志中输出原值。
+ */
+internal fun extractEagleEyeIdentityCandidates(
+    sdkUserId: String?,
+    sdkJwtUserId: String?,
+    sdkJwtDtspUserId: String?,
+    appJwtUserId: String?,
+    appJwtDtspUserId: String?,
+    tspUserInfo: Any?,
+    bindData: Any?,
+    bindList: Any?,
+): List<Pair<String, String>> {
+    val found = mutableListOf<Pair<String, String>>()
+    val seen = LinkedHashSet<String>()
+    fun addCandidate(source: String, raw: String?) {
+        val v = raw?.trim().orEmpty()
+        if (v.isEmpty() || v.equals("null", ignoreCase = true)) return
+        if (seen.add(v)) found += source to v
+    }
+
+    val priorityKeys = listOf(
+        "tuserId", "tUserId", "TuserID", "tspUserId",
+        "dtspUserId", "stspUserId", "huUserId", "userId", "accountId", "uid", "globalId",
+    )
+
+    fun scanPayload(prefix: String, node: Any?) {
+        if (node == null) return
+        val collected = LinkedHashMap<String, String>()
+        fun walk(cur: Any?, depth: Int) {
+            if (cur == null || depth > 6) return
+            when (cur) {
+                is Map<*, *> -> {
+                    for ((k, v) in cur) {
+                        val key = k?.toString()?.trim().orEmpty()
+                        if (key.isEmpty()) continue
+                        if (v is String || v is Number) {
+                            val match = priorityKeys.firstOrNull { it.equals(key, ignoreCase = true) }
+                            if (match != null && !collected.containsKey(match)) {
+                                val vs = v.toString().trim()
+                                if (vs.isNotEmpty() && !vs.equals("null", ignoreCase = true)) {
+                                    collected[match] = vs
+                                }
+                            }
+                        } else if (v is Map<*, *> || v is Iterable<*>) {
+                            walk(v, depth + 1)
+                        }
+                    }
+                }
+                is Iterable<*> -> {
+                    for (item in cur) walk(item, depth + 1)
+                }
+            }
+        }
+        walk(node, 0)
+        for (key in priorityKeys) {
+            collected[key]?.let { addCandidate("$prefix.$key", it) }
+        }
+    }
+
+    scanPayload("tspUserInfo", tspUserInfo)
+    scanPayload("bindData", bindData)
+    scanPayload("bindList", bindList)
+    addCandidate("sdkJwt.dtspUserId", sdkJwtDtspUserId)
+    addCandidate("session.sdkUserId", sdkUserId)
+    addCandidate("sdkJwt.userId", sdkJwtUserId)
+    addCandidate("appJwt.dtspUserId", appJwtDtspUserId)
+    addCandidate("appJwt.userId", appJwtUserId)
+    return found.take(3)
+}
+
 internal fun buildEagleEyeProbeReport(
     vehicleMasked: String,
     platformLabel: String,
     roomResult: Result<Any?>,
     boxResult: Result<Any?>,
     permissionsResult: Result<List<PermissionNode>>,
+): EagleEyeProbeReport = buildEagleEyeProbeReport(
+    vehicleMasked = vehicleMasked,
+    platformLabel = platformLabel,
+    roomAttempts = listOf(EagleEyeAttemptResult("default", roomResult)),
+    sbxAttempts = listOf(EagleEyeAttemptResult("default", boxResult)),
+    permissionsResult = permissionsResult,
+)
+
+internal fun buildEagleEyeProbeReport(
+    vehicleMasked: String,
+    platformLabel: String,
+    roomAttempts: List<EagleEyeAttemptResult>,
+    sbxAttempts: List<EagleEyeAttemptResult>,
+    permissionsResult: Result<List<PermissionNode>>,
+    identityTags: List<String> = emptyList(),
+    tspUserInfoResult: Result<Any?>? = null,
+    bindDataResult: Result<Any?>? = null,
+    bindListResult: Result<Any?>? = null,
+    sentinelStatusResult: Result<Any?>? = null,
+    rncStatusResult: Result<Any?>? = null,
 ): EagleEyeProbeReport {
     fun extractRoomId(node: Any?, depth: Int = 0): String? {
         if (node == null || depth > 5) return null
@@ -3275,39 +3632,66 @@ internal fun buildEagleEyeProbeReport(
         }
     }
 
-    fun formatPayloadForProbe(payload: Any?): Triple<String, List<String>, List<String>> {
+    fun formatPayloadForProbe(payload: Any?, maxChars: Int = 1200): Triple<String, List<String>, List<String>> {
         if (payload == null) return Triple("null", emptyList(), emptyList())
         val fields = RuiLogSanitizer.extractPayloadFieldNames(payload)
         val rawStr = payload.toString()
         val schemes = RuiLogSanitizer.extractUrlSchemes(rawStr)
-        val sanitized = RuiLogSanitizer.sanitizeStreamPayload(payload, maxChars = 1600, maxDepth = 8)
+        val sanitized = RuiLogSanitizer.sanitizeStreamPayload(payload, maxChars = maxChars, maxDepth = 8)
         return Triple(sanitized, fields, schemes)
+    }
+
+    fun summarizeResult(res: Result<Any?>, includePayload: Boolean = true, maxChars: Int = 1200): Triple<String, List<String>, List<String>> {
+        return if (res.isSuccess) {
+            val (sanitized, fields, schemes) = formatPayloadForProbe(res.getOrNull(), maxChars = maxChars)
+            val text = if (includePayload) {
+                "OK | fields=$fields | protocols=$schemes | payload=$sanitized"
+            } else {
+                "OK | fields=$fields"
+            }
+            Triple(text, fields, schemes)
+        } else {
+            val errDesc = RuiLogSanitizer.sanitizeStreamText(
+                res.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "unknown",
+            )
+            Triple("ERR | $errDesc", emptyList(), emptyList())
+        }
     }
 
     var detectedRoomId: String? = null
     val allProtocols = LinkedHashSet<String>()
 
-    val roomSummary: String
-    val roomFields: List<String>
-    val roomErr = roomResult.exceptionOrNull()
-    if (roomResult.isSuccess) {
-        val payload = roomResult.getOrNull()
-        detectedRoomId = extractRoomId(payload)
-        val (sanitized, fields, schemes) = formatPayloadForProbe(payload)
-        roomFields = fields
+    var succeededRoomAttempt: EagleEyeAttemptResult? = null
+    var roomFields: List<String> = emptyList()
+    val roomLines = roomAttempts.map { att ->
+        val (text, fields, schemes) = summarizeResult(att.result, includePayload = true)
         allProtocols += schemes
-        roomSummary = "OK | fields=$fields | protocols=$schemes | payload=$sanitized"
-    } else {
-        roomFields = emptyList()
-        roomSummary = "ERR | ${RuiLogSanitizer.sanitizeStreamText(roomErr?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
+        if (att.result.isSuccess && succeededRoomAttempt == null) {
+            succeededRoomAttempt = att
+            detectedRoomId = extractRoomId(att.result.getOrNull())
+            roomFields = fields
+        }
+        "[${att.label}] $text"
     }
+    val roomSummary = if (roomLines.isEmpty()) "未执行" else roomLines.joinToString("\n   ")
 
-    val boxSummary = if (boxResult.isSuccess) {
-        val (sanitized, fields, schemes) = formatPayloadForProbe(boxResult.getOrNull())
+    var succeededSbxAttempt: EagleEyeAttemptResult? = null
+    val sbxLines = sbxAttempts.map { att ->
+        val (text, _, schemes) = summarizeResult(att.result, includePayload = true)
         allProtocols += schemes
-        "OK | fields=$fields | protocols=$schemes | payload=$sanitized"
-    } else {
-        "ERR | ${RuiLogSanitizer.sanitizeStreamText(boxResult.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
+        if (att.result.isSuccess && succeededSbxAttempt == null) {
+            succeededSbxAttempt = att
+        }
+        "[${att.label}] $text"
+    }
+    val boxSummary = if (sbxLines.isEmpty()) "未执行" else sbxLines.joinToString("\n   ")
+
+    val contextLines = buildList {
+        tspUserInfoResult?.let { add("tspUserInfo: ${summarizeResult(it, includePayload = false).first}") }
+        bindDataResult?.let { add("bindData: ${summarizeResult(it, includePayload = false).first}") }
+        bindListResult?.let { add("bindList: ${summarizeResult(it, includePayload = false).first}") }
+        sentinelStatusResult?.let { add("sentinelStatus: ${summarizeResult(it, includePayload = true, maxChars = 600).first}") }
+        rncStatusResult?.let { add("rncStatus: ${summarizeResult(it, includePayload = true, maxChars = 400).first}") }
     }
 
     val eyePerms = permissionsResult.getOrDefault(emptyList()).filter { node ->
@@ -3334,51 +3718,78 @@ internal fun buildEagleEyeProbeReport(
             low.contains("hls") || low.endsWith("url")
     }
 
+    val lastRoomErr = roomAttempts.lastOrNull()?.result?.exceptionOrNull()
+    val lastSbxErr = sbxAttempts.lastOrNull()?.result?.exceptionOrNull()
+
+    fun isMissingParamErr(err: Throwable?): Boolean {
+        if (err !is BusinessRejectedException) return false
+        val code = err.code.trim().uppercase(java.util.Locale.ROOT)
+        val combined = "$code ${err.serverMessage}".lowercase(java.util.Locale.ROOT)
+        return code == "400" ||
+            code == "A00471" ||
+            combined.contains("tuserid") ||
+            combined.contains("参数") ||
+            combined.contains("不能为空") ||
+            combined.contains("为空") ||
+            combined.contains("缺失") ||
+            combined.contains("missing") ||
+            combined.contains("required") ||
+            combined.contains("cameratype") ||
+            combined.contains("channel")
+    }
+
+    fun isNoPermErr(err: Throwable?): Boolean {
+        if (err !is BusinessRejectedException) return false
+        val code = err.code.trim().uppercase(java.util.Locale.ROOT)
+        val combined = "$code ${err.serverMessage}".lowercase(java.util.Locale.ROOT)
+        return code == "A00084" ||
+            combined.contains("无权") ||
+            combined.contains("未开通") ||
+            combined.contains("不支持") ||
+            combined.contains("no permission")
+    }
+
     val (verdict, detail) = when {
-        roomResult.isSuccess && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
-            EagleEyeVerdict.Ready to "云端已返回千里眼房间或流地址字段，可在下方谨慎测试第三步推流（请确保电量 > 25%，测完立即关闭）。"
+        succeededRoomAttempt != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
+            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoomAttempt!!.label} 返回千里眼房间或流地址字段，可在下方谨慎测试第三步推流（请确保电量 > 25%，测完立即关闭）。"
         }
-        roomResult.isSuccess -> {
-            EagleEyeVerdict.Ready to "房间申请接口返回成功，请复制下方脱敏报告核对返回字段。"
+        succeededRoomAttempt != null -> {
+            EagleEyeVerdict.Ready to "房间申请接口通过 ${succeededRoomAttempt!!.label} 返回成功，请复制下方脱敏报告核对返回字段。"
         }
-        roomErr is BusinessRejectedException -> {
-            val code = roomErr.code.trim().uppercase(java.util.Locale.ROOT)
-            val msg = roomErr.serverMessage.trim()
-            val combined = "$code $msg".lowercase(java.util.Locale.ROOT)
-            when {
-                code == "A00084" ||
-                    combined.contains("无权") ||
-                    combined.contains("未开通") ||
-                    combined.contains("不支持") ||
-                    combined.contains("no permission") -> {
-                    EagleEyeVerdict.NotSupported to "云端返回无权限或车型不支持（$code: ${RuiLogSanitizer.sanitizeText(msg).ifBlank { "无权限" }}），该车未开通千里眼。"
-                }
-                combined.contains("参数") ||
-                    combined.contains("不能为空") ||
-                    combined.contains("缺失") ||
-                    combined.contains("missing") ||
-                    combined.contains("required") ||
-                    combined.contains("cameratype") ||
-                    combined.contains("channel") ||
-                    code == "400" -> {
-                    EagleEyeVerdict.MissingParams to "接口已通但提示缺少参数（$code: ${RuiLogSanitizer.sanitizeText(msg)}），复制报告发给我即可补全参数。"
-                }
-                else -> {
-                    EagleEyeVerdict.NetworkOrOther to "云端业务返回（$code: ${RuiLogSanitizer.sanitizeText(msg).ifBlank { "未通过" }}），可复制脱敏报告继续排查。"
-                }
+        isNoPermErr(lastRoomErr) -> {
+            val rej = lastRoomErr as BusinessRejectedException
+            EagleEyeVerdict.NotSupported to "云端返回无权限或车型不支持（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage).ifBlank { "无权限" }}），该车未开通千里眼。"
+        }
+        isMissingParamErr(lastRoomErr) || (succeededSbxAttempt == null && isMissingParamErr(lastSbxErr)) -> {
+            val rej = (if (isMissingParamErr(lastRoomErr)) lastRoomErr else lastSbxErr) as BusinessRejectedException
+            EagleEyeVerdict.MissingParams to "接口已通但仍缺少或未识别必填参数（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage)}），复制报告发给我即可核对协议。"
+        }
+        lastRoomErr is BusinessRejectedException -> {
+            val sbxNote = if (succeededSbxAttempt != null) {
+                "哨兵盒接口已通过 ${succeededSbxAttempt!!.label} 返回数据；"
+            } else {
+                ""
             }
+            EagleEyeVerdict.NetworkOrOther to "${sbxNote}房间申请返回（${lastRoomErr.code}: ${RuiLogSanitizer.sanitizeText(lastRoomErr.serverMessage).ifBlank { "未通过" }}），复制下方脱敏报告即可继续判断。"
         }
         else -> {
-            EagleEyeVerdict.NetworkOrOther to "请求未成功（${roomErr?.javaClass?.simpleName ?: "未知错误"}），请检查网络或复制下方脱敏报告排查。"
+            EagleEyeVerdict.NetworkOrOther to "请求未成功（${lastRoomErr?.javaClass?.simpleName ?: "未知错误"}），请检查网络或复制下方脱敏报告排查。"
         }
     }
 
     val reportText = buildString {
-        appendLine("=== 西瓜千里眼只读探测报告（已自动脱敏） ===")
+        appendLine("=== 西瓜千里眼只读探测报告 v2（已自动脱敏） ===")
         appendLine("车辆: $vehicleMasked | 平台: $platformLabel")
         appendLine("结论: ${verdict.label}")
+        if (identityTags.isNotEmpty()) {
+            appendLine("候选身份(仅来源与长度): ${identityTags.joinToString(", ")}")
+        }
         appendLine("协议头: ${if (allProtocols.isEmpty()) "(none)" else allProtocols.joinToString(", ")}")
         appendLine("roomId: ${if (detectedRoomId != null) "[PRESENT len=${detectedRoomId.length}]" else "(none)"}")
+        if (contextLines.isNotEmpty()) {
+            appendLine("0) 身份与绑车只读上下文:")
+            contextLines.forEach { appendLine("   - $it") }
+        }
         appendLine("1) roomApply (/ast/clairvoyance/room/apply):")
         appendLine("   $roomSummary")
         appendLine("2) sbxDetail (/ast/v1/sbx/box/detail):")

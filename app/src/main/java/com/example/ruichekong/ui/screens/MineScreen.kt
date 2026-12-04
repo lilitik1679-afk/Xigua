@@ -989,7 +989,7 @@ private fun EagleEyeTestDialog(
                     color = scheme.primary,
                 )
                 Text(
-                    text = "正在并发探测房间、哨兵盒与权限树（不会唤醒车机）…",
+                    text = "正在执行只读身份核验与补参探测（不会唤醒车机）…",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -1005,15 +1005,16 @@ private fun EagleEyeTestDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "第一步将执行以下 3 个纯只读接口：",
+                    text = "第一步将执行纯只读上下文与补参探测（v2）：",
                     style = MaterialTheme.typography.labelMedium,
                     color = scheme.onSurface,
                 )
                 Text(
-                    text = "1) /ast/clairvoyance/room/apply（申请千里眼房间）\n" +
-                        "2) /ast/v1/sbx/box/detail（查询哨兵/千里眼盒）\n" +
-                        "3) getPermissions（筛选千里眼/影像/哨兵权限）\n" +
-                        "报告已自动隐藏真实 VIN 及 URL 中的 token / sig / key。",
+                    text = "0) 只读拉取 TSP 用户档案 / 绑车数据 / 哨兵与 RNC 状态\n" +
+                        "1) 补齐 tuserId（Body 与 Header 对照）探测 room/apply\n" +
+                        "2) 补齐 tuserId / TuserID 探测 sbx/box/detail\n" +
+                        "3) getPermissions 权限树筛选\n" +
+                        "报告自动隐藏真实 VIN、用户 ID 及流地址中的 token / sig / key。",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 11.sp,
                         lineHeight = 16.sp,

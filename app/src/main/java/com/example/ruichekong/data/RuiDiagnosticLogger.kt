@@ -21,7 +21,7 @@ object RuiLogSanitizer {
     private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}""")
 
     private val sensitiveFieldValueRegex = Regex(
-        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|androidId|oaid|gaid|bleMac|btMac|wifiMac|macAddr|macAddress|licenseNum|licensePlate|plateNo|plateNum|engineNum|engineNo|serialNo|tboxSn|deviceSn|sn|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid|email|ownerName|realName|wifiSsid|ssid|bssid|sig|userSig|privateMapKey|streamKey|playKey|authKey|accessKey|secretKey|appKey|txSecret|txTime|roomId|roomNo|roomCode)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
+        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|androidId|oaid|gaid|bleMac|btMac|wifiMac|macAddr|macAddress|licenseNum|licensePlate|plateNo|plateNum|engineNum|engineNo|serialNo|tboxSn|deviceSn|sn|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid|email|ownerName|realName|wifiSsid|ssid|bssid|sig|userSig|privateMapKey|streamKey|playKey|authKey|accessKey|secretKey|appKey|txSecret|txTime|roomId|roomNo|roomCode|tuserId|tspUserId|dtspUserId|stspUserId|huUserId|userId|tboxId|vehicleId)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
     )
 
     private val phoneRegex = Regex("""(?<!\d)(?:\+?86[- ]?)?(1[3-9]\d)\d{4}(\d{4})(?!\d)""")
@@ -62,6 +62,7 @@ object RuiLogSanitizer {
         "sn", "tboxsn", "devicesn", "serialno", "serialnum", "enginenum", "engineno",
         "mac", "macaddr", "macaddress", "blemac", "btmac", "wifimac", "bssid", "ssid", "wifissid",
         "uid", "userid", "usercode", "accountid", "memberid", "unionid", "openid", "globalid", "deviceid", "clientid",
+        "tuserid", "tspuserid", "dtspuserid", "stspuserid", "huuserid", "bindid", "tboxid", "tboxcode", "vehicleid", "carid", "ownerid", "masteruserid",
         "androidid", "oaid", "gaid", "hostname",
         "idcard", "certno", "certnum", "realname", "ownername", "username", "nickname", "email",
         "plate", "plateno", "platenum", "platenumber", "license", "licensenum", "licenseplate", "carplate", "carno", "carnumber",

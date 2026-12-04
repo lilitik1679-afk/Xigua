@@ -3,10 +3,12 @@ package com.example.ruichekong
 import com.chery.sdk.BusinessRejectedException
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.RateLimitException
+import com.example.ruichekong.data.EagleEyeAttemptResult
 import com.example.ruichekong.data.EagleEyeVerdict
 import com.example.ruichekong.data.RuiDiagnosticLogger
 import com.example.ruichekong.data.RuiLogSanitizer
 import com.example.ruichekong.data.buildEagleEyeProbeReport
+import com.example.ruichekong.data.extractEagleEyeIdentityCandidates
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -379,5 +381,82 @@ class DiagnosticLoggerTest {
         assertFalse(case3.reportText.contains("vtok"))
         assertFalse(case3.reportText.contains("stream.chery.cn"))
         assertFalse(case3.reportText.contains("vod.chery.cn"))
+    }
+
+    @Test
+    fun extractEagleEyeIdentityCandidatesPrioritizesTuserIdAndV2ReportRedactsAllIds() {
+        val candidates = extractEagleEyeIdentityCandidates(
+            sdkUserId = "SDK_UID_888111",
+            sdkJwtUserId = "SDK_UID_888111",
+            sdkJwtDtspUserId = "DTSP_UID_777222",
+            appJwtUserId = "APP_UID_666333",
+            appJwtDtspUserId = null,
+            tspUserInfo = mapOf("data" to mapOf("tuserId" to "TUSER_999000", "userId" to "SDK_UID_888111")),
+            bindData = mapOf("vehicleId" to "VEH_SECRET_555", "tuserId" to "TUSER_999000"),
+            bindList = null,
+        )
+        assertEquals(3, candidates.size)
+        assertEquals("tspUserInfo.tuserId" to "TUSER_999000", candidates[0])
+        assertEquals("tspUserInfo.userId" to "SDK_UID_888111", candidates[1])
+        assertEquals("sdkJwt.dtspUserId" to "DTSP_UID_777222", candidates[2])
+
+        // 模拟 A00471: TuserID为空 命中 MissingParams，且报告中不泄露任何明文 ID
+        val missingTuserReport = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = listOf(
+                EagleEyeAttemptResult(
+                    "body(tuserId+userId@tspUserInfo.tuserId)",
+                    Result.failure(BusinessRejectedException("S0500", "未查询到绑车信息", "/ast/clairvoyance/room/apply")),
+                ),
+            ),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult(
+                    "body(tuserId@tspUserInfo.tuserId)",
+                    Result.failure(BusinessRejectedException("A00471", "TuserID为空", "/ast/v1/sbx/box/detail")),
+                ),
+            ),
+            permissionsResult = Result.success(emptyList()),
+            identityTags = candidates.map { (src, raw) -> "$src(len=${raw.length})" },
+            tspUserInfoResult = Result.success(mapOf("tuserId" to "TUSER_999000", "dtspUserId" to "DTSP_UID_777222")),
+            bindDataResult = Result.success(mapOf("vehicleId" to "VEH_SECRET_555", "bindState" to 1)),
+            sentinelStatusResult = Result.success(mapOf("sentinelSwitch" to 0, "tuserId" to "TUSER_999000")),
+            rncStatusResult = Result.success(mapOf("rncSwitch" to 1)),
+        )
+        assertEquals(EagleEyeVerdict.MissingParams, missingTuserReport.verdict)
+        assertTrue(missingTuserReport.reportText.contains("tspUserInfo.tuserId(len=12)"))
+        assertTrue(missingTuserReport.reportText.contains("A00471"))
+        assertTrue(missingTuserReport.reportText.contains("sentinelStatus"))
+        assertTrue(missingTuserReport.reportText.contains("rncStatus"))
+        assertFalse(missingTuserReport.reportText.contains("TUSER_999000"))
+        assertFalse(missingTuserReport.reportText.contains("DTSP_UID_777222"))
+        assertFalse(missingTuserReport.reportText.contains("SDK_UID_888111"))
+        assertFalse(missingTuserReport.reportText.contains("VEH_SECRET_555"))
+
+        // 模拟第二次补头尝试成功 -> 自动判别 Ready 并记录生效方式
+        val fallbackSuccessReport = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = listOf(
+                EagleEyeAttemptResult(
+                    "body(tuserId+userId@tspUserInfo.tuserId)",
+                    Result.failure(BusinessRejectedException("S0500", "未查询到绑车信息", "/ast/clairvoyance/room/apply")),
+                ),
+                EagleEyeAttemptResult(
+                    "hdr+vinCode(@tspUserInfo.tuserId)",
+                    Result.success(mapOf("roomId" to "rm_v2_secret", "webrtcUrl" to "webrtc://live.chery.cn/r1?sig=s999")),
+                ),
+            ),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult("hdr(TuserID+tuserId@tspUserInfo.tuserId)", Result.success(mapOf("boxOnline" to 1))),
+            ),
+            permissionsResult = Result.success(emptyList()),
+        )
+        assertEquals(EagleEyeVerdict.Ready, fallbackSuccessReport.verdict)
+        assertEquals("rm_v2_secret", fallbackSuccessReport.roomId)
+        assertTrue(fallbackSuccessReport.verdictDetail.contains("hdr+vinCode(@tspUserInfo.tuserId)"))
+        assertTrue(fallbackSuccessReport.reportText.contains("webrtc://***?keys=[sig]"))
+        assertFalse(fallbackSuccessReport.reportText.contains("rm_v2_secret"))
+        assertFalse(fallbackSuccessReport.reportText.contains("s999"))
     }
 }
