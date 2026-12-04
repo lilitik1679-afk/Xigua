@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.ruichekong"
         minSdk = 26
         targetSdk = 37
-        versionCode = 10203
-        versionName = "1.2.3"
+        versionCode = 10204
+        versionName = "1.2.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

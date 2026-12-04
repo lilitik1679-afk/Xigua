@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -77,12 +78,25 @@ internal object RuiTripMapMath {
     const val DefaultWidthPx: Int = 960
     const val DefaultHeightPx: Int = 620
     const val DefaultTileDrawPx: Float = 384f
-    const val MinZoom: Int = 10
+    const val MinZoom: Int = 4
     const val MaxZoom: Int = 17
     const val SinglePointZoom: Int = 15
 
     /**
-     * 按轨迹包络自动计算最优整数缩放级与瓦片拼接计划，确保整段路径舒适居中且为底部浮层留足视觉呼吸区。
+     * 过滤 GPS 偶发飞点（与中位点偏离超过 8 度以上的异常点），避免单个异常点把整段行程缩放拉爆。
+     */
+    fun filterTrackOutliers(points: List<TripTrackPoint>): List<TripTrackPoint> {
+        if (points.size < 4) return points
+        val sortedLat = points.map { it.lat }.sorted()
+        val sortedLon = points.map { it.lon }.sorted()
+        val medLat = sortedLat[sortedLat.size / 2]
+        val medLon = sortedLon[sortedLon.size / 2]
+        val kept = points.filter { abs(it.lat - medLat) <= 8.0 && abs(it.lon - medLon) <= 8.0 }
+        return if (kept.size >= 2) kept else points
+    }
+
+    /**
+     * 按轨迹包络自动计算最优整数缩放级与瓦片拼接计划，确保无论市内短途还是数百公里跨城长途都完整落在视口安全区内。
      */
     fun computeTrackViewport(
         points: List<TripTrackPoint>,
@@ -90,19 +104,20 @@ internal object RuiTripMapMath {
         heightPx: Int = DefaultHeightPx,
         tileDrawPx: Float = DefaultTileDrawPx,
         sidePaddingFraction: Float = 0.14f,
-        topPaddingFraction: Float = 0.20f,
-        bottomPaddingFraction: Float = 0.28f,
+        topPaddingFraction: Float = 0.22f,
+        bottomPaddingFraction: Float = 0.18f,
     ): TripMapViewport {
         require(points.isNotEmpty()) { "points must not be empty" }
-        val minLat = points.minOf { it.lat }
-        val maxLat = points.maxOf { it.lat }
-        val minLon = points.minOf { it.lon }
-        val maxLon = points.maxOf { it.lon }
+        val clean = filterTrackOutliers(points)
+        val minLat = clean.minOf { it.lat }
+        val maxLat = clean.maxOf { it.lat }
+        val minLon = clean.minOf { it.lon }
+        val maxLon = clean.maxOf { it.lon }
 
         val availW = (widthPx * (1f - sidePaddingFraction * 2f)).coerceAtLeast(120f)
         val availH = (heightPx * (1f - topPaddingFraction - bottomPaddingFraction)).coerceAtLeast(100f)
 
-        val chosenZoom = if (points.size == 1 || (abs(maxLat - minLat) < 0.0002 && abs(maxLon - minLon) < 0.0002)) {
+        val chosenZoom = if (clean.size == 1 || (abs(maxLat - minLat) < 0.0002 && abs(maxLon - minLon) < 0.0002)) {
             SinglePointZoom
         } else {
             var best = MinZoom
@@ -495,7 +510,9 @@ internal fun RuiTripRouteMapView(
         else -> RuiMiniMapThemeVariant.Light
     }
 
-    val sampledPoints = remember(points) { downsampleTrackPoints(points, maxPoints = 240) }
+    val sampledPoints = remember(points) {
+        downsampleTrackPoints(RuiTripMapMath.filterTrackOutliers(points), maxPoints = 240)
+    }
     val viewport = remember(sampledPoints, bottomPaddingFraction) {
         if (sampledPoints.isNotEmpty()) {
             RuiTripMapMath.computeTrackViewport(
@@ -550,6 +567,7 @@ internal fun RuiTripRouteMapView(
         modifier = modifier
             .fillMaxWidth()
             .aspectRatio(aspectRatioValue)
+            .clipToBounds()
             .background(fallbackBg),
     ) {
         // 加载期间或离线时的极简柔和底图（无空白闪烁）

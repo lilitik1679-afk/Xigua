@@ -62,12 +62,14 @@ import kotlin.math.roundToInt
 
 private val SheetOriginDot = Color(0xFF22C55E)
 private val SheetDestDot = Color(0xFF3B82F6)
+private val SheetPureEvTint = Color(0xFF16A34A)
+private val SheetPureEvTintDark = Color(0xFF4ADE80)
 
 /**
  * 底部上滑展开的「行程详情」全景抽屉：
- * - 上半区全宽展示真实高德路线地图（支持路网/卫星即时切换）与大字里程/评分概览；
- * - 中段清晰展示起终点垂直路线时间轴；
- * - 下半区按「行驶表现」「能耗与费用参考」「驾驶行为与记录信息」分组排版呈现全部维度。
+ * - 上半区全宽展示严苛裁切、零溢出的真实高德路线地图（支持路网/卫星切换）与大字里程头；
+ * - 中段清晰展示起终点完整地址与时间轴；
+ * - 下半区按真实可用字段动态排版：行驶表现 + 车速分布条、能耗/纯电零油耗表现、驾驶行为与记录信息（杜绝成片空横杠）。
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -97,6 +99,7 @@ internal fun TripDetailBottomSheet(
     val pillBg = if (overlayDark) Color(0xBD0D1016) else Color(0xEBFFFFFF)
     val pillBorder = if (overlayDark) Color.White.copy(alpha = 0.14f) else scheme.outlineVariant.copy(alpha = 0.55f)
     val pillText = if (overlayDark) Color(0xFFF3F6FA) else Color(0xFF141820)
+    val pureEvAccent = if (isDark) SheetPureEvTintDark else SheetPureEvTint
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -122,7 +125,7 @@ internal fun TripDetailBottomSheet(
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f),
         ) {
-            // 顶部标题栏：行程详情 + 行程时间 + 关闭按钮
+            // 顶部标题栏
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -200,10 +203,9 @@ internal fun TripDetailBottomSheet(
                         RuiTripRouteMapView(
                             points = mapPoints,
                             mapStyle = mapStyle,
-                            bottomPaddingFraction = 0.14f,
+                            bottomPaddingFraction = 0.16f,
                             aspectRatioValue = 1.56f,
                         ) {
-                            // 左上轨迹状态徽标
                             Row(
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
@@ -223,8 +225,8 @@ internal fun TripDetailBottomSheet(
                                 )
                                 Text(
                                     text = when {
-                                        trip.trackPoints.size >= 2 -> "实景轨迹 · ${trip.trackPoints.size} 点"
-                                        trip.effectiveMapPoints.size >= 2 -> "起终点直连预览"
+                                        trip.trackPoints.size >= 2 -> "全程轨迹 · ${trip.trackPoints.size} 点"
+                                        trip.effectiveMapPoints.size >= 2 -> "起终点预览"
                                         else -> "位置预览"
                                     },
                                     style = MaterialTheme.typography.labelSmall.copy(
@@ -237,7 +239,6 @@ internal fun TripDetailBottomSheet(
                                 )
                             }
 
-                            // 右上路网/卫星一键切换
                             val styleInteraction = remember { MutableInteractionSource() }
                             Box(
                                 modifier = Modifier
@@ -273,9 +274,10 @@ internal fun TripDetailBottomSheet(
                                 }
                             }
                         }
+                        RuiShowroomDivider(horizontalPadding = 0.dp)
                     }
 
-                    // 地图正下方：干净无遮挡的大字距离 + 时长/评分头
+                    // 地图正下方：干净无遮挡的大字距离 + 节奏/纯电/评分标签
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -325,37 +327,82 @@ internal fun TripDetailBottomSheet(
                             }
                         }
 
-                        trip.score?.let { score ->
-                            Column(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(16.dp))
-                                    .background(scheme.primaryContainer)
-                                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                Text(
-                                    text = "$score",
-                                    style = MaterialTheme.typography.titleLarge.copy(
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    color = scheme.onPrimaryContainer,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
-                                Text(
-                                    text = scoreGradeLabel(score),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = scheme.onPrimaryContainer.copy(alpha = 0.85f),
-                                    maxLines = 1,
-                                    softWrap = false,
-                                )
+                        when {
+                            trip.score != null -> {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(scheme.primaryContainer)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = "${trip.score}",
+                                        style = MaterialTheme.typography.titleLarge.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = scheme.onPrimaryContainer,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        text = scoreGradeLabel(trip.score),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.onPrimaryContainer.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                            trip.isZeroFuelTrip && powertrain != PowertrainType.ICE -> {
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(pureEvAccent.copy(alpha = if (isDark) 0.16f else 0.10f))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    Text(
+                                        text = "纯电",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = pureEvAccent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        text = "零油耗",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = pureEvAccent.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                            else -> {
+                                val roadStyle = inferTripRoadStyle(trip.avgSpeedKmh, trip.maxSpeedKmh)
+                                if (roadStyle != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(scheme.surfaceContainerHigh)
+                                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                                    ) {
+                                        Text(
+                                            text = roadStyle,
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = scheme.onSurface,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
 
-                // 2. 起终点路线时间轴卡
+                // 2. 起终点完整路线时间轴卡
                 RuiShowroomCard(cornerRadius = 22.dp) {
                     Column(
                         modifier = Modifier
@@ -378,100 +425,90 @@ internal fun TripDetailBottomSheet(
                             dotColor = SheetOriginDot,
                             roleTag = "出发",
                             place = trip.startLabel.ifBlank { "出发地点（云端未上报路名）" },
+                            fullAddress = trip.startFullAddress.takeIf { it.isNotBlank() && it != trip.startLabel },
                             isPlaceholder = trip.startLabel.isBlank(),
                             timeText = startClock,
                         )
-                        // 垂直连接引导线
                         Box(
                             modifier = Modifier
                                 .padding(start = 3.5.dp, top = 2.dp, bottom = 2.dp)
                                 .width(1.5.dp)
-                                .height(18.dp)
+                                .height(20.dp)
                                 .background(scheme.outlineVariant.copy(alpha = 0.55f)),
                         )
                         DetailRouteNodeRow(
                             dotColor = SheetDestDot,
                             roleTag = "到达",
                             place = trip.endLabel.ifBlank { "到达地点（云端未上报路名）" },
+                            fullAddress = trip.endFullAddress.takeIf { it.isNotBlank() && it != trip.endLabel },
                             isPlaceholder = trip.endLabel.isBlank(),
                             timeText = endClock,
                         )
                     }
                 }
 
-                // 3. 行驶表现（2×2 清晰十字网格）
-                DetailMetricsGridCard(
-                    sectionTitle = "行驶表现",
-                    cells = listOf(
-                        DetailMetricCell("行驶里程", trip.distanceKm?.let { "${sheetFmt1(it)} km" } ?: "—", "本次实跑"),
-                        DetailMetricCell("行驶时长", sheetFmtDuration(trip.durationMin), "点火至熄火"),
-                        DetailMetricCell("平均车速", trip.avgSpeedKmh?.let { "${sheetFmt1(it)} km/h" } ?: "—", "全程均速"),
-                        DetailMetricCell("最高车速", trip.maxSpeedKmh?.let { "${sheetFmt1(it)} km/h" } ?: "—", "峰值速度"),
-                    ),
-                )
+                // 3. 行驶表现（仅展示真实有值维度 + 车速分布可视化条）
+                val perfCells = buildList {
+                    trip.distanceKm?.let { add(DetailMetricCell("行驶里程", "${sheetFmt1(it)} km", "本程实跑距离")) }
+                    trip.durationMin?.let { add(DetailMetricCell("行驶时长", sheetFmtDuration(it), "点火至熄火用时")) }
+                    trip.avgSpeedKmh?.let { add(DetailMetricCell("平均车速", "${sheetFmt1(it)} km/h", inferTripRoadStyle(it, trip.maxSpeedKmh) ?: "全程均速")) }
+                    trip.maxSpeedKmh?.let { add(DetailMetricCell("最高车速", "${sheetFmt1(it)} km/h", "本程峰值车速")) }
+                    trip.odometerAtEndKm?.let { add(DetailMetricCell("结束表显", "${it.roundToInt()} km", "熄火时累计总里程")) }
+                }
+                if (perfCells.isNotEmpty()) {
+                    DetailMetricsGridCard(
+                        sectionTitle = "行驶表现",
+                        cells = perfCells,
+                        footer = if (trip.avgSpeedKmh != null && trip.maxSpeedKmh != null && trip.maxSpeedKmh > 0.0) {
+                            {
+                                SpeedSpectrumBar(
+                                    avgSpeedKmh = trip.avgSpeedKmh,
+                                    maxSpeedKmh = trip.maxSpeedKmh,
+                                )
+                            }
+                        } else null,
+                    )
+                }
 
-                // 4. 能耗与参考花费（按动力类型自动精简展示全部可用项）
+                // 4. 能耗表现（纯电零油耗高亮卡 / 动态真实能耗网格，绝不堆砌空横杠）
                 val energyCells = buildList {
                     if (powertrain != PowertrainType.ICE) {
-                        add(
-                            DetailMetricCell(
-                                label = "百公里电耗",
-                                value = trip.avgElecKwh100km?.let { "${sheetFmt1(it)} kWh" } ?: "—",
-                                sub = "每百公里电耗",
-                            ),
-                        )
-                        add(
-                            DetailMetricCell(
-                                label = "本次耗电",
-                                value = trip.energyUsedKwh?.let { "${sheetFmt1(it)} kWh" }
-                                    ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null) {
-                                        "约 ${sheetFmt1(trip.distanceKm * trip.avgElecKwh100km / 100.0)} kWh"
-                                    } else "—",
-                                sub = if (trip.energyUsedKwh != null) "云端统计" else "按均耗推算",
-                            ),
-                        )
+                        trip.avgElecKwh100km?.let {
+                            add(DetailMetricCell("百公里电耗", "${sheetFmt1(it)} kWh", "每百公里耗电"))
+                        }
+                        val elecUsed = trip.energyUsedKwh ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null && trip.avgElecKwh100km > 0.0) {
+                            trip.distanceKm * trip.avgElecKwh100km / 100.0
+                        } else null
+                        elecUsed?.let {
+                            add(
+                                DetailMetricCell(
+                                    "本次耗电",
+                                    "${sheetFmt1(it)} kWh",
+                                    if (trip.energyUsedKwh != null) "云端统计" else "按均耗推算",
+                                ),
+                            )
+                        }
                     }
                     if (powertrain != PowertrainType.BEV) {
-                        add(
-                            DetailMetricCell(
-                                label = "百公里油耗",
-                                value = trip.avgFuelL100km?.let { "${sheetFmt1(it)} L" } ?: "—",
-                                sub = "每百公里油耗",
-                            ),
-                        )
-                        add(
-                            DetailMetricCell(
-                                label = "本次耗油",
-                                value = trip.fuelUsedL?.let { "${sheetFmt1(it)} L" }
-                                    ?: if (trip.distanceKm != null && trip.avgFuelL100km != null) {
-                                        "约 ${sheetFmt1(trip.distanceKm * trip.avgFuelL100km / 100.0)} L"
-                                    } else "—",
-                                sub = if (trip.fuelUsedL != null) "云端统计" else "按均耗推算",
-                            ),
-                        )
+                        trip.avgFuelL100km?.let {
+                            val valText = if (it == 0.0) "0.0 L" else "${sheetFmt1(it)} L"
+                            val subText = if (it == 0.0) "纯电通勤未耗油" else "本程燃油消耗"
+                            add(DetailMetricCell("燃油消耗", valText, subText))
+                        }
+                        trip.fuelUsedL?.takeIf { it > 0.0 }?.let {
+                            add(DetailMetricCell("本次耗油", "${sheetFmt1(it)} L", "云端统计"))
+                        }
                     }
-                    if (estCost != null) {
-                        add(
-                            DetailMetricCell(
-                                label = "本程参考花费",
-                                value = "约 ¥${sheetFmt1(estCost)}",
-                                sub = "电 0.8/度 · 油 7.8/L",
-                            ),
-                        )
+                    estCost?.let {
+                        add(DetailMetricCell("参考花费", "约 ¥${sheetFmt1(it)}", "按电0.8/度·油7.8/L估算"))
                     }
-                    if (estCo2 != null) {
-                        add(
-                            DetailMetricCell(
-                                label = "纯电减碳估算",
-                                value = "约 ${sheetFmt1(estCo2)} kg",
-                                sub = "较同程纯油参考",
-                            ),
-                        )
+                    estCo2?.let {
+                        add(DetailMetricCell("减碳估算", "约 ${sheetFmt1(it)} kg", "较同程纯油参考"))
                     }
                 }
                 if (energyCells.isNotEmpty()) {
                     DetailMetricsGridCard(
-                        sectionTitle = "能耗与费用参考",
+                        sectionTitle = "能耗与费用",
                         cells = energyCells,
                     )
                 }
@@ -485,7 +522,7 @@ internal fun TripDetailBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            text = "驾驶行为与记录",
+                            text = "记录信息",
                             style = MaterialTheme.typography.labelMedium,
                             color = scheme.onSurfaceVariant,
                             maxLines = 1,
@@ -526,7 +563,7 @@ internal fun TripDetailBottomSheet(
                             },
                         )
                         DetailInfoKeyValue(
-                            "车辆通道",
+                            "数据通道",
                             when (platform) {
                                 PlatformKind.NTSP_V3 -> "奇瑞三代新平台"
                                 PlatformKind.LEGACY_TSP_V2 -> "奇瑞二代平台"
@@ -536,7 +573,7 @@ internal fun TripDetailBottomSheet(
                     }
                 }
 
-                // 底部操作区：删除记录（需二次确认）
+                // 底部操作区：删除记录
                 if (canDelete) {
                     Box(
                         modifier = Modifier
@@ -592,6 +629,7 @@ private data class DetailMetricCell(
 private fun DetailMetricsGridCard(
     sectionTitle: String,
     cells: List<DetailMetricCell>,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
     RuiShowroomCard(cornerRadius = 22.dp) {
@@ -665,6 +703,67 @@ private fun DetailMetricsGridCard(
                     }
                 }
             }
+
+            if (footer != null) {
+                RuiShowroomDivider(horizontalPadding = 0.dp)
+                footer()
+            }
+        }
+    }
+}
+
+/** 极简克制的均速/极速横向比例刻度条（无彩虹渐变，跟随主题色阶）。 */
+@Composable
+private fun SpeedSpectrumBar(
+    avgSpeedKmh: Double,
+    maxSpeedKmh: Double,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val ceiling = maxOf(120.0, maxSpeedKmh * 1.12)
+    val avgFraction = (avgSpeedKmh / ceiling).toFloat().coerceIn(0.06f, 0.96f)
+    val maxFraction = (maxSpeedKmh / ceiling).toFloat().coerceIn(avgFraction + 0.04f, 1.0f)
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "车速区间",
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = "均速 ${avgSpeedKmh.roundToInt()} · 峰值 ${maxSpeedKmh.roundToInt()} km/h",
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(scheme.surfaceContainerHigh),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(maxFraction)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(scheme.primary.copy(alpha = 0.28f)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(avgFraction)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(scheme.primary),
+            )
         }
     }
 }
@@ -674,6 +773,7 @@ private fun DetailRouteNodeRow(
     dotColor: Color,
     roleTag: String,
     place: String,
+    fullAddress: String?,
     isPlaceholder: Boolean,
     timeText: String,
 ) {
@@ -710,6 +810,15 @@ private fun DetailRouteNodeRow(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (!fullAddress.isNullOrBlank()) {
+                Text(
+                    text = fullAddress,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant.copy(alpha = 0.80f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
         if (timeText.isNotBlank()) {
             Text(
@@ -788,6 +897,14 @@ private fun DetailInfoKeyValue(label: String, value: String) {
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+private fun inferTripRoadStyle(avgSpeedKmh: Double?, maxSpeedKmh: Double?): String? = when {
+    maxSpeedKmh != null && maxSpeedKmh >= 95.0 -> "高速巡航"
+    avgSpeedKmh != null && avgSpeedKmh >= 48.0 -> "畅通路段"
+    avgSpeedKmh != null && avgSpeedKmh >= 24.0 -> "城区通勤"
+    avgSpeedKmh != null && avgSpeedKmh > 0.0 -> "缓行路段"
+    else -> null
 }
 
 private fun scoreGradeLabel(score: Int): String = when {

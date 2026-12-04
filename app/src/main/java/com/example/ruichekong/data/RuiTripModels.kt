@@ -59,6 +59,9 @@ data class TripRecordItem(
     val sharpTurnCount: Int? = null,
     val startLabel: String = "",
     val endLabel: String = "",
+    val startFullAddress: String = "",
+    val endFullAddress: String = "",
+    val odometerAtEndKm: Double? = null,
     val startPoint: TripTrackPoint? = null,
     val endPoint: TripTrackPoint? = null,
     val trackPoints: List<TripTrackPoint> = emptyList(),
@@ -73,6 +76,10 @@ data class TripRecordItem(
             endPoint != null -> listOf(endPoint)
             else -> emptyList()
         }
+
+    /** 插混/新能源车本程油耗为 0（纯电零油耗通勤）。 */
+    val isZeroFuelTrip: Boolean
+        get() = (fuelUsedL != null && fuelUsedL == 0.0) || (avgFuelL100km != null && avgFuelL100km == 0.0)
 }
 
 @Immutable
@@ -146,6 +153,9 @@ data class TripFootprintState(
     val recordSwitchSupported: Boolean = true,
     val selectedDay: String = currentChinaDateKey(),
     val activeTripDates: Set<String> = emptySet(),
+    val indexedTripDates: List<String> = emptyList(),
+    val loadedIndexedDates: Set<String> = emptySet(),
+    val cloudTotalDistanceKm: Double? = null,
     val lastTrip: TripRecordItem? = null,
     val lastTripTrack: List<TripTrackPoint> = emptyList(),
     val records: List<TripRecordItem> = emptyList(),
@@ -279,6 +289,74 @@ fun parseDriveRecordSwitchState(payload: Any?): Boolean? {
 }
 
 /**
+ * 从 `/asd/v1/vehicle/drive/record` 响应提取有行程记录的日期索引列表（如 `{dataList:[{date:"2026-12-04"}, ...]}`）。
+ * 按日期降序去重返回标准 `yyyy-MM-dd` 列表。
+ */
+fun parseDriveRecordDates(payload: Any?): List<String> {
+    if (payload == null) return emptyList()
+    val rawList = extractListPayload(
+        payload = payload,
+        listKeys = listOf("dataList", "records", "list", "rows", "items", "dateList", "dayList"),
+    ) ?: return emptyList()
+    val dates = LinkedHashSet<String>()
+    for (entry in rawList) {
+        val rawDate = when (entry) {
+            is String -> entry
+            is Map<*, *> -> readString(entry, "date", "curDate", "day", "tripDate", "driveDate")
+            else -> null
+        } ?: continue
+        normalizeDateKey(rawDate)?.let { dates += it }
+    }
+    return dates.sortedDescending()
+}
+
+/** 从 `/asd/v1/vehicle/drive/record/last` 读取累计里程 `distanceSum`（如有）。 */
+fun parseLastDriveDistanceSum(payload: Any?): Double? {
+    val map = unwrapSingleRecordMap(payload) ?: return null
+    return readPositiveDouble(map, 0.1..999_999.0, "distanceSum", "totalDistance", "sumDistance")
+}
+
+private fun normalizeDateKey(raw: String): String? {
+    val clean = raw.trim().replace('/', '-').replace('.', '-')
+    return when {
+        clean.length >= 10 && clean[4] == '-' && clean[7] == '-' -> clean.substring(0, 10)
+        clean.length == 8 && clean.all(Char::isDigit) ->
+            "${clean.substring(0, 4)}-${clean.substring(4, 6)}-${clean.substring(6, 8)}"
+        else -> null
+    }
+}
+
+/**
+ * 精简冗长中文省市前缀用于卡片短显示（保留完整地址用于详情页）：
+ * 如「安徽省芜湖市弋江区中山南路88号」→「弋江区 · 中山南路88号」。
+ */
+fun simplifyChinesePlaceDisplay(raw: String): String {
+    var text = sanitizeTripAddressDisplay(raw)
+    if (text.isEmpty()) return ""
+    text = text.removePrefix("中国").trim()
+    // 剥离省级/自治区前缀（仅当剩余部分仍有具体地名）
+    val provStripped = text.replaceFirst(
+        Regex("""^[\u4E00-\u9FFF]{2,7}(?:省|自治区|特别行政区)"""),
+        "",
+    ).trim()
+    if (provStripped.length >= 4) text = provStripped
+    // 剥离地级市前缀（仅当后面紧跟区/县/镇/街道/路名等）
+    val cityStripped = text.replaceFirst(
+        Regex("""^[\u4E00-\u9FFF]{2,6}市(?=[\u4E00-\u9FFF]{3,})"""),
+        "",
+    ).trim()
+    if (cityStripped.length >= 4) text = cityStripped
+    // 若以「XX区/县 + 具体路名」开头，中间插入轻量中点提升可读性
+    val districtMatch = Regex("""^([\u4E00-\u9FFF]{2,5}[区县])([\u4E00-\u9FFF0-9].{2,})$""").matchEntire(text)
+    if (districtMatch != null) {
+        val dist = districtMatch.groupValues[1]
+        val rest = districtMatch.groupValues[2].trimStart('·', ' ', '-')
+        if (rest.isNotEmpty()) return "$dist · $rest".take(30)
+    }
+    return text.take(30)
+}
+
+/**
  * 从单次行程或分页行程载荷中提取列表（兼容三代 NTSP 与二代 DTSP 常见字段命名）。
  */
 fun parseTripRecords(
@@ -367,14 +445,9 @@ private fun parseSingleTripRecord(
         "recordId", "tripId", "driveRecordId", "travelId", "id", "travelNo", "tripNo",
     ).orEmpty()
 
-    val startEpoch = readEpochMs(
-        map,
-        "startTime", "beginTime", "driveStartTime", "tripStartTime", "startDate", "departureTime", "createTime",
-    )
-    val endEpoch = readEpochMs(
-        map,
-        "endTime", "finishTime", "driveFinishTime", "driveEndTime", "tripEndTime", "endDate", "arrivalTime",
-    )
+    val rawCurDate = readString(map, "curDate", "date", "day", "tripDate", "driveDate")
+        ?.let(::normalizeDateKey)
+        .orEmpty()
     val rawStartStr = readString(
         map,
         "startTimeStr", "startTime", "beginTime", "driveStartTime", "tripStartTime", "startDate",
@@ -384,7 +457,18 @@ private fun parseSingleTripRecord(
         "endTimeStr", "endTime", "finishTime", "driveFinishTime", "driveEndTime", "tripEndTime", "endDate",
     ).orEmpty()
 
+    val effectiveFallbackDate = rawCurDate.ifBlank { fallbackDateKey }
+    val startEpoch = readEpochMs(
+        map,
+        "startTime", "beginTime", "driveStartTime", "tripStartTime", "startDate", "departureTime", "createTime",
+    ) ?: combineDateAndClockEpoch(effectiveFallbackDate, rawStartStr)
+    val endEpoch = readEpochMs(
+        map,
+        "endTime", "finishTime", "driveFinishTime", "driveEndTime", "tripEndTime", "endDate", "arrivalTime",
+    ) ?: combineDateAndClockEpoch(effectiveFallbackDate, rawEndStr)
+
     val dateKey = when {
+        rawCurDate.isNotEmpty() -> rawCurDate
         startEpoch != null -> Instant.ofEpochMilli(startEpoch).atZone(TRIP_ZONE).toLocalDate().format(TRIP_DATE_FMT)
         endEpoch != null -> Instant.ofEpochMilli(endEpoch).atZone(TRIP_ZONE).toLocalDate().format(TRIP_DATE_FMT)
         rawStartStr.length >= 10 && rawStartStr[4] == '-' -> rawStartStr.substring(0, 10)
@@ -402,9 +486,14 @@ private fun parseSingleTripRecord(
         else -> ""
     }
 
-    val distanceKm = readDistanceKm(map)
     val durationMin = readDurationMinutes(map, startEpoch, endEpoch)
-    val avgSpeed = readPositiveDouble(map, 0.1..260.0, "avgSpeed", "averageSpeed", "meanSpeed", "avgVelocity", "speedAvg")
+    val rawAvgSpeed = readPositiveDouble(map, 0.1..260.0, "avgSpeed", "averageSpeed", "meanSpeed", "avgVelocity", "speedAvg")
+    val (distanceKm, odometerAtEndKm) = readSmartDistanceAndOdometer(
+        map = map,
+        avgSpeedKmh = rawAvgSpeed,
+        durationMin = durationMin,
+    )
+    val avgSpeed = rawAvgSpeed
         ?: if (distanceKm != null && durationMin != null && durationMin > 0) {
             (distanceKm / (durationMin / 60.0)).takeIf { it in 0.5..240.0 }
         } else {
@@ -414,27 +503,27 @@ private fun parseSingleTripRecord(
 
     val avgElec = readPositiveDouble(
         map,
-        0.5..99.0,
+        0.0..99.0,
         "avgElec", "avgElecConsume", "avgPowerConsumption", "averagePowerConsumption",
         "elecConsume", "elecConsumption", "powerConsumption", "avgElectricity", "avgKwh",
         "hundredElecConsume", "powerConsumeAvg",
     )
     val avgFuel = readPositiveDouble(
         map,
-        0.5..45.0,
+        0.0..45.0,
         "avgFuel", "avgFuelConsume", "avgFuelConsumption", "averageFuelConsumption",
         "fuelConsume", "fuelConsumption", "oilConsume", "avgOil", "hundredFuelConsume",
         "fuelConsumeAvg",
     )
     val energyUsedKwh = readPositiveDouble(
         map,
-        0.05..200.0,
+        0.0..200.0,
         "totalElec", "elecUsed", "consumeElec", "powerUsed", "totalPowerConsumption",
         "costElec", "drivingElec", "energyConsume", "electricityConsume",
     )
     val fuelUsedL = readPositiveDouble(
         map,
-        0.05..120.0,
+        0.0..120.0,
         "totalFuel", "fuelUsed", "consumeFuel", "oilUsed", "totalFuelConsumption",
         "costFuel", "drivingFuel",
     )
@@ -443,28 +532,30 @@ private fun parseSingleTripRecord(
     val rapidDecel = readIntInRange(map, 0..999, "rapidDecelCount", "harshBrakeCount", "rapidDeceleration", "decelCount", "brakeCount")
     val sharpTurn = readIntInRange(map, 0..999, "sharpTurnCount", "harshTurnCount", "turnCount")
 
-    val startLabel = readPlaceLabel(
+    val startFullAddress = readPlaceLabel(
         map = map,
         nestedKey = "startPoint",
         directKeys = arrayOf(
-            "startAddress", "startAddr", "startLocation", "startLocationName", "startPoi", "startPoiName",
-            "beginAddress", "beginAddr", "originAddress", "fromAddress", "departAddress", "startPlace", "startName",
+            "startPlace", "startAddress", "startAddr", "startLocation", "startLocationName", "startPoi", "startPoiName",
+            "beginAddress", "beginAddr", "originAddress", "fromAddress", "departAddress", "startName",
         ),
         districtKeys = arrayOf("startDistrict", "startArea", "startCounty", "beginDistrict"),
         roadKeys = arrayOf("startRoad", "startStreet", "beginRoad"),
         cityKeys = arrayOf("startCity", "beginCity"),
     )
-    val endLabel = readPlaceLabel(
+    val endFullAddress = readPlaceLabel(
         map = map,
         nestedKey = "endPoint",
         directKeys = arrayOf(
-            "endAddress", "endAddr", "endLocation", "endLocationName", "endPoi", "endPoiName",
-            "finishAddress", "finishAddr", "destAddress", "toAddress", "arrivalAddress", "endPlace", "endName",
+            "endPlace", "endAddress", "endAddr", "endLocation", "endLocationName", "endPoi", "endPoiName",
+            "finishAddress", "finishAddr", "destAddress", "toAddress", "arrivalAddress", "endName",
         ),
         districtKeys = arrayOf("endDistrict", "endArea", "endCounty", "finishDistrict"),
         roadKeys = arrayOf("endRoad", "endStreet", "finishRoad"),
         cityKeys = arrayOf("endCity", "finishCity"),
     )
+    val startLabel = simplifyChinesePlaceDisplay(startFullAddress)
+    val endLabel = simplifyChinesePlaceDisplay(endFullAddress)
 
     val trackPoints = parseTripTrackPoints(map)
     val startPoint = readEndpointCoord(
@@ -522,6 +613,9 @@ private fun parseSingleTripRecord(
         sharpTurnCount = sharpTurn,
         startLabel = startLabel,
         endLabel = endLabel,
+        startFullAddress = startFullAddress,
+        endFullAddress = endFullAddress,
+        odometerAtEndKm = odometerAtEndKm,
         startPoint = startPoint,
         endPoint = endPoint,
         trackPoints = trackPoints,
@@ -784,6 +878,9 @@ fun mergeTripRecord(
         sharpTurnCount = primary.sharpTurnCount ?: detail.sharpTurnCount,
         startLabel = primary.startLabel.ifEmpty { detail.startLabel },
         endLabel = primary.endLabel.ifEmpty { detail.endLabel },
+        startFullAddress = primary.startFullAddress.ifEmpty { detail.startFullAddress },
+        endFullAddress = primary.endFullAddress.ifEmpty { detail.endFullAddress },
+        odometerAtEndKm = primary.odometerAtEndKm ?: detail.odometerAtEndKm,
         startPoint = primary.startPoint ?: detail.startPoint ?: mergedTrack.firstOrNull(),
         endPoint = primary.endPoint ?: detail.endPoint ?: mergedTrack.lastOrNull(),
         trackPoints = mergedTrack,
@@ -1111,10 +1208,10 @@ private fun unwrapSingleRecordMap(payload: Any?, depth: Int = 0): Map<*, *>? {
 private fun looksLikeTripRecord(map: Map<*, *>): Boolean {
     val keys = map.keys.map { it.toString().lowercase(Locale.ROOT) }.toSet()
     val markers = listOf(
-        "mileage", "distance", "duration", "drivetime", "traveltime",
-        "starttime", "endtime", "begintime", "track", "locus", "tripid", "recordid",
-        "avgelec", "avgfuel", "avgspeed", "maxspeed",
-        "startaddress", "endaddress", "startaddr", "endaddr",
+        "mileage", "distance", "duration", "drivetime", "traveltime", "runningtime", "consumetime",
+        "starttime", "endtime", "begintime", "track", "locus", "points", "tripid", "recordid",
+        "avgelec", "avgfuel", "fuelconsumption", "avgspeed", "maxspeed",
+        "startaddress", "endaddress", "startaddr", "endaddr", "startplace", "endplace",
         "totalelec", "totalfuel", "score",
     )
     return markers.any { m -> keys.any { it.contains(m) } }
@@ -1137,7 +1234,12 @@ private fun readString(map: Map<*, *>, vararg keys: String): String? {
 
 private fun anyToDouble(raw: Any?): Double? = when (raw) {
     is Number -> raw.toDouble()
-    is String -> raw.trim().removeSuffix("km").removeSuffix("KM").removeSuffix("%").trim().toDoubleOrNull()
+    is String -> {
+        val cleaned = raw.trim()
+            .replace(Regex("""(?i)\s*(km/h|kwh/100km|l/100km|kwh|km|min|分钟|小时|度|升|l|%)\s*$"""), "")
+            .trim()
+        cleaned.toDoubleOrNull()
+    }
     else -> null
 }
 
@@ -1165,25 +1267,81 @@ private fun readRawCoordinate(map: Map<*, *>, vararg keys: String): Double? {
     return null
 }
 
-private fun readDistanceKm(map: Map<*, *>): Double? {
+/**
+ * 智能区分单程里程 `distance` 与表显总里程 `mileage`（实测三代 A9L 的 `/day` 与 `/last/detail` 同时返回两者）：
+ * - 若有均速与时长，交叉校验最贴近 `avgSpeed * durationMin / 60` 的数值，避免把总表显里程误当成本程距离；
+ * - 若无均速，则当某值明显属于表显大数（≥500）而另一值为正常单程（0.1..499）时自动分流。
+ */
+private fun readSmartDistanceAndOdometer(
+    map: Map<*, *>,
+    avgSpeedKmh: Double?,
+    durationMin: Int?,
+): Pair<Double?, Double?> {
     val unit = readString(map, "mileageUnit", "distanceUnit", "unit")?.lowercase(Locale.ROOT).orEmpty()
     val meterVal = readPositiveDouble(map, 10.0..5_000_000.0, "distanceM", "mileageM", "travelDistanceM")
-    if (meterVal != null) return (meterVal / 1000.0).takeIf { it in 0.01..5000.0 }
+    if (meterVal != null) {
+        return (meterVal / 1000.0).takeIf { it in 0.01..5000.0 } to null
+    }
 
-    val kmVal = readPositiveDouble(
-        map,
-        0.01..5000.0,
-        "drivMileage", "driveMileage", "tripMileage", "totalMileage", "mileage",
-        "distance", "travelMileage", "runMileage", "kilometre", "km", "totalDistance",
-    )
-    if (kmVal != null) {
+    val rawDist = readPositiveDouble(map, 0.01..5_000_000.0, "distance", "drivMileage", "driveMileage", "tripMileage", "travelMileage", "runMileage", "kilometre", "km")
+    val rawMileage = readPositiveDouble(map, 0.01..5_000_000.0, "mileage", "totalMileage", "totalDistance", "odometer")
+
+    fun normalizeKm(v: Double?): Double? {
+        if (v == null) return null
         return if (unit == "m" || unit == "meter" || unit == "meters") {
-            (kmVal / 1000.0).takeIf { it in 0.01..5000.0 }
+            (v / 1000.0).takeIf { it in 0.01..5000.0 }
         } else {
-            kmVal
+            v.takeIf { it in 0.01..5000.0 }
         }
     }
-    return null
+
+    if (rawDist != null && rawMileage != null && abs(rawDist - rawMileage) > 0.01) {
+        val expectedKm = if (avgSpeedKmh != null && durationMin != null && durationMin > 0) {
+            avgSpeedKmh * durationMin / 60.0
+        } else null
+
+        if (expectedKm != null && expectedKm in 0.05..2000.0) {
+            val candidates = buildList {
+                normalizeKm(rawDist)?.let { add(it to rawMileage.takeIf { m -> m > it * 3.0 }) }
+                if (rawDist > 100.0) {
+                    val mToKm = rawDist / 1000.0
+                    if (mToKm in 0.01..5000.0) add(mToKm to rawMileage.takeIf { m -> m > mToKm * 3.0 })
+                }
+                normalizeKm(rawMileage)?.let { add(it to null) }
+            }
+            val best = candidates.minByOrNull { (km, _) -> abs(km - expectedKm) }
+            if (best != null) return best
+        }
+
+        // 无均速交叉验证时：若 mileage 是 4 位以上大表显数而 distance 是小单程数，明确分离
+        if (rawMileage >= 500.0 && rawDist < 500.0) {
+            return normalizeKm(rawDist) to rawMileage
+        }
+        if (rawDist >= 500.0 && rawMileage < 500.0) {
+            // 若 distance 很可能是米（如 12400 vs 12.4）
+            if (abs(rawDist / 1000.0 - rawMileage) < 1.5) return rawMileage to null
+            return normalizeKm(rawMileage) to rawDist
+        }
+        // 两者同量级时（如 detail 中 distance="12"、mileage="12.4"），优先带小数的更精确值或 distance
+        val distHasFrac = abs(rawDist - rawDist.roundToInt()) > 0.001
+        val mileHasFrac = abs(rawMileage - rawMileage.roundToInt()) > 0.001
+        val chosen = if (!distHasFrac && mileHasFrac && abs(rawDist - rawMileage) < 1.5) rawMileage else rawDist
+        return normalizeKm(chosen) to null
+    }
+
+    val only = rawDist ?: rawMileage ?: return null to null
+    return normalizeKm(only) to null
+}
+
+private fun readDistanceKm(map: Map<*, *>): Double? = readSmartDistanceAndOdometer(map, null, null).first
+
+private fun combineDateAndClockEpoch(dateKey: String, rawTime: String): Long? {
+    val cleanDate = normalizeDateKey(dateKey) ?: return null
+    val trimmed = rawTime.trim()
+    if (trimmed.isEmpty()) return null
+    val clockOnly = Regex("""^\d{1,2}:\d{2}(?::\d{2})?$""").matches(trimmed)
+    if (!clockOnly) return null
+    return parseFlexibleEpochMs("$cleanDate $trimmed")
 }
 
 private fun readDurationMinutes(map: Map<*, *>, startEpochMs: Long?, endEpochMs: Long?): Int? {
@@ -1199,13 +1357,22 @@ private fun readDurationMinutes(map: Map<*, *>, startEpochMs: Long?, endEpochMs:
     if (secVal != null) return (secVal / 60.0).roundToInt().coerceAtLeast(1)
 
     val rawKeys = listOf(
-        "duration", "travelTime", "driveTime", "costTime", "drivingTime",
-        "tripDuration", "totalTime", "useTime", "timeCost", "durationMin",
+        "runningTime", "consumeTime", "duration", "travelTime", "driveTime",
+        "costTime", "drivingTime", "tripDuration", "totalTime", "useTime",
+        "runTime", "timeCost", "durationMin",
     )
     for (k in rawKeys) {
         val raw = map[k] ?: continue
         if (raw is String) {
             val trimmed = raw.trim()
+            val cnHm = Regex("""^(?:(\d{1,2})\s*小时\s*)?(?:(\d{1,3})\s*分(?:钟)?)?(?:(\d{1,2})\s*秒)?$""").matchEntire(trimmed)
+            if (cnHm != null && (cnHm.groupValues[1].isNotEmpty() || cnHm.groupValues[2].isNotEmpty() || cnHm.groupValues[3].isNotEmpty())) {
+                val h = cnHm.groupValues[1].toIntOrNull() ?: 0
+                val m = cnHm.groupValues[2].toIntOrNull() ?: 0
+                val s = cnHm.groupValues[3].toIntOrNull() ?: 0
+                val totalMin = h * 60 + m + if (s >= 30 || (h == 0 && m == 0 && s > 0)) 1 else 0
+                if (totalMin in 1..24 * 60) return totalMin
+            }
             val hms = Regex("""^(\d{1,2}):(\d{2})(?::(\d{2}))?$""").matchEntire(trimmed)
             if (hms != null) {
                 val p1 = hms.groupValues[1].toIntOrNull() ?: 0

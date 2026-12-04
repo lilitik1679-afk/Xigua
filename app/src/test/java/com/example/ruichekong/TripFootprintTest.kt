@@ -19,12 +19,15 @@ import com.example.ruichekong.data.formatChinaMonthTitle
 import com.example.ruichekong.data.formatCompactChineseAddressText
 import com.example.ruichekong.data.hasNextTripPage
 import com.example.ruichekong.data.mergeTripRecord
+import com.example.ruichekong.data.parseDriveRecordDates
 import com.example.ruichekong.data.parseDriveRecordSwitchState
+import com.example.ruichekong.data.parseLastDriveDistanceSum
 import com.example.ruichekong.data.parseSingleTripRecord
 import com.example.ruichekong.data.parseTripAnalysisItems
 import com.example.ruichekong.data.parseTripRecords
 import com.example.ruichekong.data.parseTripTrackPoints
 import com.example.ruichekong.data.shiftChinaDateKey
+import com.example.ruichekong.data.simplifyChinesePlaceDisplay
 import com.example.ruichekong.data.summarizeTripPeriod
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -350,5 +353,89 @@ class TripFootprintTest {
                 province = "安徽省",
             ),
         )
+    }
+
+    @Test
+    fun realA9lReportSchemaParsesDatesRunningTimePureEvAndLongRouteFitsMap() {
+        // 1. [records] 实车日期索引列表
+        val recordsIndexPayload = mapOf(
+            "dataList" to listOf(
+                mapOf("date" to "2026-12-01"),
+                mapOf("date" to "2026-12-04"),
+                mapOf("date" to "2026-12-03"),
+            ),
+        )
+        assertEquals(listOf("2026-12-04", "2026-12-03", "2026-12-01"), parseDriveRecordDates(recordsIndexPayload))
+
+        // 2. [last] 实车摘要
+        val lastPayload = mapOf(
+            "consumeTime" to "28",
+            "distance" to "18.6",
+            "distanceSum" to "420",
+            "consumeTimeSum" to "9",
+        )
+        val lastItem = parseSingleTripRecord(lastPayload, defaultCanDelete = true)
+        assertNotNull(lastItem)
+        assertEquals(28, lastItem!!.durationMin)
+        assertEquals(18.6, lastItem.distanceKm!!, 0.01)
+        assertEquals(420.0, parseLastDriveDistanceSum(lastPayload)!!, 0.01)
+
+        // 3. [daily] 实车 14 字段（含 runningTime / curDate / startPlace / endPlace / distance vs mileage 表显 / 0.0 纯电零油耗）
+        val dailyPayload = mapOf(
+            "dataList" to listOf(
+                mapOf(
+                    "id" to 99887766L,
+                    "curDate" to "2026-12-04",
+                    "startTime" to "08:20:00",
+                    "endTime" to "08:48:00",
+                    "runningTime" to "28",
+                    "startPlace" to "安徽省芜湖市弋江区中山南路88号",
+                    "endPlace" to "安徽省芜湖市镜湖区银湖中路12号",
+                    "distance" to "18.6",
+                    "mileage" to "5820",
+                    "avgSpeed" to "39.8",
+                    "maxSpeed" to "78.0",
+                    "fuelConsumption" to "0.0",
+                    "points" to listOf(
+                        mapOf("lat" to 31.3264, "lon" to 118.3596),
+                        mapOf("lat" to 31.3660, "lon" to 118.3994),
+                    ),
+                ),
+            ),
+        )
+        val dailyTrips = parseTripRecords(dailyPayload, defaultCanDelete = true, fallbackDateKey = "2026-12-04")
+        assertEquals(1, dailyTrips.size)
+        val trip = dailyTrips.first()
+        assertEquals("99887766", trip.rawRecordId)
+        assertEquals("2026-12-04", trip.dateKey)
+        assertEquals(18.6, trip.distanceKm!!, 0.01)
+        assertEquals(5820.0, trip.odometerAtEndKm!!, 0.01)
+        assertEquals(28, trip.durationMin)
+        assertEquals(39.8, trip.avgSpeedKmh!!, 0.01)
+        assertEquals(78.0, trip.maxSpeedKmh!!, 0.01)
+        assertEquals(0.0, trip.avgFuelL100km!!, 0.001)
+        assertTrue(trip.isZeroFuelTrip)
+        assertEquals("弋江区 · 中山南路88号", trip.startLabel)
+        assertEquals("镜湖区 · 银湖中路12号", trip.endLabel)
+        assertEquals("安徽省芜湖市弋江区中山南路88号", trip.startFullAddress)
+        assertEquals("弋江区 · 滨江公园", simplifyChinesePlaceDisplay("中国安徽省芜湖市弋江区滨江公园"))
+
+        // 4. 超长跨省行程（500+ km）及单点飞点过滤：投影点必须全部落在地图视口内，绝不溢出遮挡下方公里数
+        val veryLongTrackWithOutlier = listOf(
+            TripTrackPoint(31.3264, 118.3596),
+            TripTrackPoint(32.0603, 118.7969),
+            TripTrackPoint(34.2610, 117.1859),
+            TripTrackPoint(35.8000, 117.1000),
+            TripTrackPoint(10.0000, 95.0000), // 偶发飞点
+        )
+        val filtered = RuiTripMapMath.filterTrackOutliers(veryLongTrackWithOutlier)
+        assertEquals(4, filtered.size)
+        val longVp = RuiTripMapMath.computeTrackViewport(veryLongTrackWithOutlier)
+        assertTrue("跨省长途应降到低缩放级: zoom=${longVp.zoom}", longVp.zoom < 10)
+        filtered.forEach { pt ->
+            val (nx, ny) = RuiTripMapMath.projectNormalized(pt.lat, pt.lon, longVp)
+            assertTrue("长途轨迹 X 必须完全落在视口内: $nx", nx in 0.05f..0.95f)
+            assertTrue("长途轨迹 Y 必须完全落在视口内: $ny", ny in 0.05f..0.95f)
+        }
     }
 }
