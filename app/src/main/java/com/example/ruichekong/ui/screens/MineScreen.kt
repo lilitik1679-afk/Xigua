@@ -34,6 +34,7 @@ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -44,6 +45,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,10 +73,13 @@ import coil.compose.rememberAsyncImagePainter
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.chery.sdk.BusinessRejectedException
+import com.chery.sdk.CommandTicket
 import com.chery.sdk.DeviceBindRequiredException
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.RateLimitException
 import com.chery.sdk.TransportException
+import com.example.ruichekong.data.EagleEyeProbeReport
+import com.example.ruichekong.data.EagleEyeVerdict
 import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.RangeStandard
@@ -133,6 +138,7 @@ fun MineScreen(
     var showCarAppearanceDialog by remember { mutableStateOf(false) }
     var showMapStyleDialog by remember { mutableStateOf(false) }
     var showDiagnosticDialog by remember { mutableStateOf(false) }
+    var showEagleEyeDialog by remember { mutableStateOf(false) }
     var ignoringBattery by remember(context) { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
     DisposableEffect(lifecycleOwner) {
@@ -489,6 +495,14 @@ fun MineScreen(
                     showChevron = true,
                     onClick = { showDiagnosticDialog = true },
                 )
+                RuiShowroomDivider()
+                RuiShowroomRow(
+                    title = "千里眼探测测试",
+                    summary = "先纯只读探测云端权限与房间协议，结果自动脱敏",
+                    trailingText = "测试",
+                    showChevron = true,
+                    onClick = { showEagleEyeDialog = true },
+                )
             }
         }
     }
@@ -644,6 +658,14 @@ fun MineScreen(
             uiState = uiState,
             repository = repository,
             onDismiss = { showDiagnosticDialog = false },
+        )
+    }
+
+    if (showEagleEyeDialog && repository != null) {
+        EagleEyeTestDialog(
+            uiState = uiState,
+            repository = repository,
+            onDismiss = { showEagleEyeDialog = false },
         )
     }
 }
@@ -850,6 +872,392 @@ private fun DiagnosticLogDialog(
                         maxLines = 1,
                         softWrap = false,
                     )
+                }
+            }
+        }
+
+        if (!feedback.isNullOrBlank()) {
+            Text(
+                text = feedback.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = if (feedbackIsError) scheme.error else scheme.primary,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun EagleEyeTestDialog(
+    uiState: RuiUiState,
+    repository: VehicleRepository,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val scheme = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+
+    var probing by remember { mutableStateOf(false) }
+    var controlling by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf<EagleEyeProbeReport?>(null) }
+    val ctrlLogs = remember { mutableStateListOf<String>() }
+    var uncertainTicket by remember { mutableStateOf<CommandTicket?>(null) }
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
+
+    val selectedVehicle = uiState.selectedVehicle
+    val vehicleLabel = remember(selectedVehicle, uiState.settings.customVehicleNames) {
+        if (selectedVehicle == null) {
+            "未绑定车辆"
+        } else {
+            resolveVehicleDisplayName(selectedVehicle, uiState.settings.customVehicleNames)
+        }
+    }
+    val socPercent = uiState.vehicleState?.socPercent
+    val busy = probing || controlling
+
+    RuiLiquidDialog(
+        onDismissRequest = onDismiss,
+        title = "千里眼探测测试",
+        message = "先执行 3 项纯只读接口探测（0 副作用、不唤醒车机），确认云端支持后才开放推流测试。",
+        confirmText = if (report == null) "开始只读探测" else "重新探测",
+        confirmLoading = busy,
+        onConfirm = {
+            if (busy) return@RuiLiquidDialog
+            RuiHaptics.click(view)
+            scope.launch {
+                probing = true
+                feedback = null
+                feedbackIsError = false
+                uncertainTicket = null
+                ctrlLogs.clear()
+                report = repository.runEagleEyeReadOnlyProbe()
+                probing = false
+            }
+        },
+        dismissText = "关闭",
+        onDismissAction = onDismiss,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(RuiRadius.md))
+                .background(scheme.surfaceContainerLow)
+                .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = if (uiState.isLoggedIn && !uiState.isDemoMode && selectedVehicle != null) {
+                    "$vehicleLabel · ${selectedVehicle.vinMasked}"
+                } else {
+                    "当前为演示或未登录状态"
+                },
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = if (uiState.isLoggedIn && !uiState.isDemoMode && selectedVehicle != null) {
+                    val socText = socPercent?.let { "电量 ${it}%" } ?: "电量 未知"
+                    "平台：${selectedVehicle.platform.name} · $socText"
+                } else {
+                    "请先登录真实奇瑞账号并选择车辆后再执行探测"
+                },
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                color = scheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        if (probing) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RuiRadius.md))
+                    .background(scheme.surfaceContainerLow)
+                    .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
+                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LoadingIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = scheme.primary,
+                )
+                Text(
+                    text = "正在并发探测房间、哨兵盒与权限树（不会唤醒车机）…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        } else if (report == null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RuiRadius.md))
+                    .background(scheme.surfaceContainerLow)
+                    .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "第一步将执行以下 3 个纯只读接口：",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurface,
+                )
+                Text(
+                    text = "1) /ast/clairvoyance/room/apply（申请千里眼房间）\n" +
+                        "2) /ast/v1/sbx/box/detail（查询哨兵/千里眼盒）\n" +
+                        "3) getPermissions（筛选千里眼/影像/哨兵权限）\n" +
+                        "报告已自动隐藏真实 VIN 及 URL 中的 token / sig / key。",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                    ),
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+        }
+
+        val currentReport = report
+        if (currentReport != null && !probing) {
+            val (verdictBg, verdictFg) = when (currentReport.verdict) {
+                EagleEyeVerdict.Ready -> scheme.primaryContainer to scheme.onPrimaryContainer
+                EagleEyeVerdict.MissingParams -> scheme.secondaryContainer to scheme.onSecondaryContainer
+                EagleEyeVerdict.NotSupported,
+                EagleEyeVerdict.NetworkOrOther,
+                -> scheme.errorContainer to scheme.onErrorContainer
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RuiRadius.md))
+                    .background(verdictBg)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = currentReport.verdict.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = verdictFg,
+                )
+                Text(
+                    text = currentReport.verdictDetail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = verdictFg.copy(alpha = 0.92f),
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(RuiRadius.md))
+                    .background(scheme.surfaceContainerLow)
+                    .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "脱敏探测日志（可直接复制发送排查）",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = currentReport.reportText,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+
+            FilledTonalButton(
+                onClick = {
+                    RuiHaptics.click(view)
+                    val fullText = buildString {
+                        append(currentReport.reportText)
+                        if (ctrlLogs.isNotEmpty()) {
+                            appendLine()
+                            appendLine()
+                            appendLine("=== 第三步推流测试回执 ===")
+                            ctrlLogs.forEach { appendLine(it) }
+                        }
+                    }.trimEnd()
+                    runCatching {
+                        val cm = context.getSystemService(ClipboardManager::class.java)
+                        checkNotNull(cm) { "clipboard unavailable" }
+                        cm.setPrimaryClip(ClipData.newPlainText("西瓜千里眼探测报告", fullText))
+                    }.onSuccess {
+                        feedback = "已复制脱敏报告，可直接粘贴发送"
+                        feedbackIsError = false
+                    }.onFailure {
+                        feedback = "复制失败，请稍后重试"
+                        feedbackIsError = true
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp),
+                shapes = ButtonDefaults.shapes(),
+                elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+            ) {
+                Text(
+                    text = "复制脱敏报告",
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+
+            if (currentReport.verdict == EagleEyeVerdict.Ready && uiState.isLoggedIn && !uiState.isDemoMode) {
+                val lowBatteryBlocked = socPercent != null && socPercent <= 25
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(RuiRadius.md))
+                        .background(scheme.surfaceContainerLow)
+                        .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "第三步 · 车端唤醒推流测试",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (lowBatteryBlocked) {
+                            "当前电量 ${socPercent}%，需电量 > 25% 才允许测试唤醒推流。"
+                        } else {
+                            "请确认车辆停在安全位置、电量 > 25%、4G 信号正常；测完请立刻点击「立即关闭」。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (lowBatteryBlocked) scheme.error else scheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (busy || lowBatteryBlocked) return@FilledTonalButton
+                                RuiHaptics.click(view)
+                                scope.launch {
+                                    controlling = true
+                                    uncertainTicket = null
+                                    feedback = null
+                                    feedbackIsError = false
+                                    uncertainTicket = repository.runEagleEyeStreamControl(
+                                        turnOn = true,
+                                        roomId = currentReport.roomId,
+                                    ) { line ->
+                                        scope.launch { ctrlLogs.add(line) }
+                                    }
+                                    controlling = false
+                                }
+                            },
+                            enabled = !busy && !lowBatteryBlocked,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shapes = ButtonDefaults.shapes(),
+                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+                        ) {
+                            Text(
+                                text = "开启推流",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                if (busy) return@FilledTonalButton
+                                RuiHaptics.click(view)
+                                scope.launch {
+                                    controlling = true
+                                    uncertainTicket = null
+                                    feedback = null
+                                    feedbackIsError = false
+                                    uncertainTicket = repository.runEagleEyeStreamControl(
+                                        turnOn = false,
+                                        roomId = null,
+                                    ) { line ->
+                                        scope.launch { ctrlLogs.add(line) }
+                                    }
+                                    controlling = false
+                                }
+                            },
+                            enabled = !busy,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp),
+                            shapes = ButtonDefaults.shapes(),
+                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+                        ) {
+                            Text(
+                                text = "立即关闭",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    val pendingTicket = uncertainTicket
+                    if (pendingTicket != null) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (busy) return@FilledTonalButton
+                                RuiHaptics.click(view)
+                                scope.launch {
+                                    controlling = true
+                                    repository.pollEagleEyeReceipt(pendingTicket) { line ->
+                                        scope.launch { ctrlLogs.add(line) }
+                                    }
+                                    controlling = false
+                                }
+                            },
+                            enabled = !busy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            shapes = ButtonDefaults.shapes(),
+                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+                        ) {
+                            Text(
+                                text = "仅查回执（不重发控车）",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+
+                    if (ctrlLogs.isNotEmpty()) {
+                        Text(
+                            text = ctrlLogs.joinToString("\n"),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

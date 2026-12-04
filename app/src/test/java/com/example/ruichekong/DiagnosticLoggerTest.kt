@@ -1,9 +1,12 @@
 package com.example.ruichekong
 
 import com.chery.sdk.BusinessRejectedException
+import com.chery.sdk.PermissionNode
 import com.chery.sdk.RateLimitException
+import com.example.ruichekong.data.EagleEyeVerdict
 import com.example.ruichekong.data.RuiDiagnosticLogger
 import com.example.ruichekong.data.RuiLogSanitizer
+import com.example.ruichekong.data.buildEagleEyeProbeReport
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -278,5 +281,103 @@ class DiagnosticLoggerTest {
         assertFalse(safePayload.contains("SN000999"))
         assertTrue(safePayload.contains("\"engineState\":\"0\""))
         assertTrue(safePayload.contains("\"vehicleName\":\"T28PHEV_SQRH4J15舒适型\""))
+    }
+
+    @Test
+    fun sanitizeStreamTextAndExtractSchemesPreserveProtocolsWithoutLeakingSecrets() {
+        val sample = "play webrtc://live.chery.cn/app/s1?token=tok_secret_1&sig=sig_secret_2&key=key_secret_3 " +
+            "backup https://cdn.example.com/hls/live.m3u8?txSecret=tx999&txTime=1799999999 " +
+            "plain rtmp://push.example.com/live/ch1"
+
+        val schemes = RuiLogSanitizer.extractUrlSchemes(sample)
+        assertEquals(listOf("webrtc://", "https://", "rtmp://"), schemes)
+
+        val cleaned = RuiLogSanitizer.sanitizeStreamText(sample)
+        assertEquals(cleaned, RuiLogSanitizer.sanitizeStreamText(cleaned))
+        assertTrue(cleaned.contains("webrtc://***?keys=[token,sig,key]"))
+        assertTrue(cleaned.contains("https://***?keys=[txSecret,txTime]"))
+        assertTrue(cleaned.contains("rtmp://***"))
+
+        assertFalse(cleaned.contains("live.chery.cn"))
+        assertFalse(cleaned.contains("tok_secret_1"))
+        assertFalse(cleaned.contains("sig_secret_2"))
+        assertFalse(cleaned.contains("key_secret_3"))
+        assertFalse(cleaned.contains("tx999"))
+        assertFalse(cleaned.contains("cdn.example.com"))
+        assertFalse(cleaned.contains("push.example.com"))
+    }
+
+    @Test
+    fun buildEagleEyeProbeReportClassifiesThreeCasesAndRedactsSecrets() {
+        // 情况 1：A00084 无权限
+        val case1 = buildEagleEyeProbeReport(
+            vehicleMasked = "LVVD*********0801",
+            platformLabel = "NTSP_V3(raw=NTSP)",
+            roomResult = Result.failure(
+                BusinessRejectedException("A00084", "无权限访问千里眼", "ntsp:applyClairvoyanceRoom"),
+            ),
+            boxResult = Result.failure(
+                BusinessRejectedException("A00084", "无权限", "ntsp:getSentinelBoxDetail"),
+            ),
+            permissionsResult = Result.success(emptyList()),
+        )
+        assertEquals(EagleEyeVerdict.NotSupported, case1.verdict)
+        assertTrue(case1.reportText.contains("A00084"))
+
+        // 情况 2：缺少参数
+        val case2 = buildEagleEyeProbeReport(
+            vehicleMasked = "LVVD*********0801",
+            platformLabel = "NTSP_V3(raw=NTSP)",
+            roomResult = Result.failure(
+                BusinessRejectedException("400", "缺少必要参数 cameraType", "ntsp:applyClairvoyanceRoom"),
+            ),
+            boxResult = Result.success(mapOf("boxStatus" to 1)),
+            permissionsResult = Result.success(emptyList()),
+        )
+        assertEquals(EagleEyeVerdict.MissingParams, case2.verdict)
+        assertTrue(case2.reportText.contains("cameraType"))
+
+        // 情况 3：拿到房间与流地址 -> 自动判别 Ready，保留协议头与字段名，严格隐藏敏感值
+        val roomPayload = linkedMapOf<String, Any?>(
+            "vin" to "LVVDB11B0PD000801",
+            "roomId" to "rm_secret_999",
+            "webrtcUrl" to "webrtc://stream.chery.cn/live/abc?token=tok123&sig=sig456&key=k789",
+            "userSig" to "u_sig_789",
+            "sdkAppId" to 1400001234,
+        )
+        val perms = listOf(
+            PermissionNode("ctlSentinel", "20101", "201", "哨兵模式"),
+            PermissionNode("ctlEagleEye", "20102", "201", "千里眼远程影像"),
+            PermissionNode("ctlDoorLock", "20103", "201", "车门锁"),
+        )
+        val case3 = buildEagleEyeProbeReport(
+            vehicleMasked = "LVVD*********0801",
+            platformLabel = "NTSP_V3(raw=NTSP)",
+            roomResult = Result.success(roomPayload),
+            boxResult = Result.success(mapOf("cameraCount" to 4, "playUrl" to "https://vod.chery.cn/v1?token=vtok")),
+            permissionsResult = Result.success(perms),
+        )
+        assertEquals(EagleEyeVerdict.Ready, case3.verdict)
+        assertEquals("rm_secret_999", case3.roomId)
+        assertEquals(listOf("webrtc://", "https://"), case3.detectedProtocols)
+
+        // 报告中保留字段名、协议头、脱敏后 VIN 与权限节点
+        assertTrue(case3.reportText.contains("webrtc://***?keys=[token,sig,key]"))
+        assertTrue(case3.reportText.contains("https://***?keys=[token]"))
+        assertTrue(case3.reportText.contains("roomId: [PRESENT len=13]"))
+        assertTrue(case3.reportText.contains("ctlEagleEye"))
+        assertTrue(case3.reportText.contains("ctlSentinel"))
+        assertFalse(case3.reportText.contains("ctlDoorLock"))
+
+        // 严禁任何明文敏感信息进入可复制报告
+        assertFalse(case3.reportText.contains("LVVDB11B0PD000801"))
+        assertFalse(case3.reportText.contains("rm_secret_999"))
+        assertFalse(case3.reportText.contains("tok123"))
+        assertFalse(case3.reportText.contains("sig456"))
+        assertFalse(case3.reportText.contains("k789"))
+        assertFalse(case3.reportText.contains("u_sig_789"))
+        assertFalse(case3.reportText.contains("vtok"))
+        assertFalse(case3.reportText.contains("stream.chery.cn"))
+        assertFalse(case3.reportText.contains("vod.chery.cn"))
     }
 }

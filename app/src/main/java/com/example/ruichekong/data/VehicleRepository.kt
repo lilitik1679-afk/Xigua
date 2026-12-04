@@ -3094,6 +3094,311 @@ class VehicleRepository(
         lastConnectivitySummary = null
         diagnosticLogger.info("DIAG", "logs cleared by user")
     }
+
+    // ------------------------------------------------------------------
+    // 千里眼远程影像三步实验探测（先纯只读探路，仅确认支持后可手动测唤醒推流）
+    // ------------------------------------------------------------------
+
+    /**
+     * 第一步：执行 3 个纯只读探测接口（0 副作用、不会唤醒车机），
+     * 自动按情况 1/2/3 分类并输出严格脱敏后的报告文本（可直接复制发送排查）。
+     */
+    suspend fun runEagleEyeReadOnlyProbe(): EagleEyeProbeReport = withContext(Dispatchers.IO) {
+        val snap = _uiState.value
+        val vehicle = snap.selectedVehicle
+        if (!snap.isLoggedIn || snap.isDemoMode || vehicle == null || vehicle.vin.isBlank()) {
+            val tip = "请先在「我的」登录真实奇瑞账号并选定车辆后再执行千里眼探测。"
+            return@withContext EagleEyeProbeReport(
+                vehicleMasked = vehicle?.vinMasked ?: "未登录",
+                platformLabel = vehicle?.platform?.name ?: "-",
+                verdict = EagleEyeVerdict.NetworkOrOther,
+                verdictDetail = tip,
+                roomApplySummary = "未执行（当前为演示或未登录状态）",
+                sbxDetailSummary = "未执行",
+                eyePermsSummary = "未执行",
+                reportText = "=== 西瓜千里眼只读探测报告（已自动脱敏） ===\n状态: $tip",
+            )
+        }
+        val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
+        val (roomRes, boxRes, permsRes) = coroutineScope {
+            val roomJob = async { runCatching { cherySdk.applyClairvoyanceRoom(vin) } }
+            val boxJob = async { runCatching { cherySdk.getSentinelBoxDetail(vin) } }
+            val permsJob = async { runCatching { cherySdk.getPermissions(vin) } }
+            Triple(roomJob.await(), boxJob.await(), permsJob.await())
+        }
+        val report = buildEagleEyeProbeReport(
+            vehicleMasked = vehicle.vinMasked,
+            platformLabel = "${vehicle.platform}(raw=${vehicle.platformRaw})",
+            roomResult = roomRes.map { it.first },
+            boxResult = boxRes.map { it.first },
+            permissionsResult = permsRes,
+        )
+        diagnosticLogger.info(
+            "EAGLE_EYE_TEST",
+            "vin=${vehicle.vinMasked} verdict=${report.verdict.name} protocols=${report.detectedProtocols} " +
+                "room=${report.roomApplySummary.take(420)} sbx=${report.sbxDetailSummary.take(300)} perms=${report.eyePermsSummary.take(260)}",
+        )
+        report
+    }
+
+    /**
+     * 第三步：仅在第一步确认云端已返回房间后，由用户手动触发单发不重试的唤醒/关闭推流测试。
+     * 严守单发不重试安全红线，且开启前强制校验电量 > 25%。
+     */
+    suspend fun runEagleEyeStreamControl(
+        turnOn: Boolean,
+        roomId: String?,
+        onEvent: (String) -> Unit,
+    ): CommandTicket? = withContext(Dispatchers.IO) {
+        val snap = _uiState.value
+        val vehicle = snap.selectedVehicle
+        if (!snap.isLoggedIn || snap.isDemoMode || vehicle == null || vehicle.vin.isBlank()) {
+            onEvent("错误：请先登录真实奇瑞账号")
+            return@withContext null
+        }
+        if (turnOn) {
+            val soc = snap.vehicleState?.socPercent
+            if (soc != null && soc <= 25) {
+                onEvent("安全拦截：当前电量 ${soc}%，需大于 25% 才可测试唤醒推流")
+                return@withContext null
+            }
+        }
+        val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
+        val params = buildMap<String, Any?> {
+            put("state", if (turnOn) "1" else "0")
+            if (turnOn && !roomId.isNullOrBlank()) {
+                put("roomId", roomId)
+            }
+        }
+        val actionText = if (turnOn) "开启推流 (state=1${if (!roomId.isNullOrBlank()) ", 携带 roomId" else ""})" else "关闭推流 (state=0)"
+        onEvent("下发: /asc/v1/vc/eagle/eye · $actionText")
+        diagnosticLogger.info("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} start turnOn=$turnOn hasRoomId=${!roomId.isNullOrBlank()}")
+        var uncertainTicket: CommandTicket? = null
+        try {
+            cherySdk.controlFlow(
+                vin = vin,
+                action = ControlAction.Raw("/asc/v1/vc/eagle/eye", params),
+            ).collect { ev ->
+                val cleanMsg = RuiLogSanitizer.sanitizeStreamText(ev.message)
+                val line = "回执[${ev.type}] (${ev.elapsedMs}ms) ${cleanMsg.ifBlank { "-" }}"
+                onEvent(line)
+                diagnosticLogger.info("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} $line")
+            }
+        } catch (e: CommandUncertainException) {
+            uncertainTicket = e.ticket
+            val line = "状态不确定（严禁盲目重发，可点「仅查回执」核验）：${RuiLogSanitizer.describeThrowable(e)}"
+            onEvent(line)
+            diagnosticLogger.warn("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} uncertain $line")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val line = "失败：${RuiLogSanitizer.describeThrowable(e)}"
+            onEvent(line)
+            diagnosticLogger.warn("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} failed $line")
+        }
+        uncertainTicket
+    }
+
+    /** 针对千里眼不确定态回执执行单次只读查询（绝不重新发控）。 */
+    suspend fun pollEagleEyeReceipt(
+        ticket: CommandTicket,
+        onEvent: (String) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        onEvent("仅查回执中…")
+        try {
+            cherySdk.pollReceiptFlow(ticket).collect { ev ->
+                val cleanMsg = RuiLogSanitizer.sanitizeStreamText(ev.message)
+                val line = "查回执[${ev.type}] (${ev.elapsedMs}ms) ${cleanMsg.ifBlank { "-" }}"
+                onEvent(line)
+                diagnosticLogger.info("EAGLE_EYE_CTRL", "poll $line")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val line = "查回执失败：${RuiLogSanitizer.describeThrowable(e)}"
+            onEvent(line)
+            diagnosticLogger.warn("EAGLE_EYE_CTRL", "poll failed $line")
+        }
+    }
+}
+
+enum class EagleEyeVerdict(val label: String) {
+    NotSupported("情况 1 · 云端未开通或无权限"),
+    MissingParams("情况 2 · 接口已通，缺少参数"),
+    Ready("情况 3 · 已拿到房间，支持千里眼"),
+    NetworkOrOther("探测未通过，请查看下方脱敏日志"),
+}
+
+@androidx.compose.runtime.Immutable
+data class EagleEyeProbeReport(
+    val vehicleMasked: String,
+    val platformLabel: String,
+    val verdict: EagleEyeVerdict,
+    val verdictDetail: String,
+    val roomId: String? = null,
+    val detectedProtocols: List<String> = emptyList(),
+    val roomApplySummary: String,
+    val sbxDetailSummary: String,
+    val eyePermsSummary: String,
+    val reportText: String,
+)
+
+internal fun buildEagleEyeProbeReport(
+    vehicleMasked: String,
+    platformLabel: String,
+    roomResult: Result<Any?>,
+    boxResult: Result<Any?>,
+    permissionsResult: Result<List<PermissionNode>>,
+): EagleEyeProbeReport {
+    fun extractRoomId(node: Any?, depth: Int = 0): String? {
+        if (node == null || depth > 5) return null
+        return when (node) {
+            is Map<*, *> -> {
+                for (key in listOf("roomId", "roomNo", "roomCode", "channelId")) {
+                    val v = node[key]?.toString()?.trim().orEmpty()
+                    if (v.isNotEmpty() && !v.equals("null", ignoreCase = true)) return v
+                }
+                for ((_, v) in node) {
+                    if (v is Map<*, *> || v is Iterable<*>) {
+                        extractRoomId(v, depth + 1)?.let { return it }
+                    }
+                }
+                null
+            }
+            is Iterable<*> -> {
+                for (item in node) {
+                    extractRoomId(item, depth + 1)?.let { return it }
+                }
+                null
+            }
+            else -> null
+        }
+    }
+
+    fun formatPayloadForProbe(payload: Any?): Triple<String, List<String>, List<String>> {
+        if (payload == null) return Triple("null", emptyList(), emptyList())
+        val fields = RuiLogSanitizer.extractPayloadFieldNames(payload)
+        val rawStr = payload.toString()
+        val schemes = RuiLogSanitizer.extractUrlSchemes(rawStr)
+        val sanitized = RuiLogSanitizer.sanitizeStreamPayload(payload, maxChars = 1600, maxDepth = 8)
+        return Triple(sanitized, fields, schemes)
+    }
+
+    var detectedRoomId: String? = null
+    val allProtocols = LinkedHashSet<String>()
+
+    val roomSummary: String
+    val roomFields: List<String>
+    val roomErr = roomResult.exceptionOrNull()
+    if (roomResult.isSuccess) {
+        val payload = roomResult.getOrNull()
+        detectedRoomId = extractRoomId(payload)
+        val (sanitized, fields, schemes) = formatPayloadForProbe(payload)
+        roomFields = fields
+        allProtocols += schemes
+        roomSummary = "OK | fields=$fields | protocols=$schemes | payload=$sanitized"
+    } else {
+        roomFields = emptyList()
+        roomSummary = "ERR | ${RuiLogSanitizer.sanitizeStreamText(roomErr?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
+    }
+
+    val boxSummary = if (boxResult.isSuccess) {
+        val (sanitized, fields, schemes) = formatPayloadForProbe(boxResult.getOrNull())
+        allProtocols += schemes
+        "OK | fields=$fields | protocols=$schemes | payload=$sanitized"
+    } else {
+        "ERR | ${RuiLogSanitizer.sanitizeStreamText(boxResult.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
+    }
+
+    val eyePerms = permissionsResult.getOrDefault(emptyList()).filter { node ->
+        node.code.contains("eagle", ignoreCase = true) ||
+            node.code.contains("clairvoy", ignoreCase = true) ||
+            node.text.contains("千里眼") ||
+            node.text.contains("影像") ||
+            node.text.contains("哨兵")
+    }
+    val eyePermsSummary = if (permissionsResult.isSuccess) {
+        val total = permissionsResult.getOrDefault(emptyList()).size
+        val matched = eyePerms.joinToString(", ") {
+            "${it.id}:${it.code}:${RuiLogSanitizer.sanitizeText(it.text)}(enabled=${it.enabled})"
+        }
+        "OK | totalPerms=$total | matched=${eyePerms.size} [$matched]"
+    } else {
+        "ERR | ${RuiLogSanitizer.sanitizeStreamText(permissionsResult.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
+    }
+
+    val hasStreamOrRoomField = roomFields.any { f ->
+        val low = f.lowercase(java.util.Locale.ROOT)
+        low.contains("room") || low.contains("webrtc") || low.contains("playurl") ||
+            low.contains("stream") || low.contains("rtmp") || low.contains("flv") ||
+            low.contains("hls") || low.endsWith("url")
+    }
+
+    val (verdict, detail) = when {
+        roomResult.isSuccess && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
+            EagleEyeVerdict.Ready to "云端已返回千里眼房间或流地址字段，可在下方谨慎测试第三步推流（请确保电量 > 25%，测完立即关闭）。"
+        }
+        roomResult.isSuccess -> {
+            EagleEyeVerdict.Ready to "房间申请接口返回成功，请复制下方脱敏报告核对返回字段。"
+        }
+        roomErr is BusinessRejectedException -> {
+            val code = roomErr.code.trim().uppercase(java.util.Locale.ROOT)
+            val msg = roomErr.serverMessage.trim()
+            val combined = "$code $msg".lowercase(java.util.Locale.ROOT)
+            when {
+                code == "A00084" ||
+                    combined.contains("无权") ||
+                    combined.contains("未开通") ||
+                    combined.contains("不支持") ||
+                    combined.contains("no permission") -> {
+                    EagleEyeVerdict.NotSupported to "云端返回无权限或车型不支持（$code: ${RuiLogSanitizer.sanitizeText(msg).ifBlank { "无权限" }}），该车未开通千里眼。"
+                }
+                combined.contains("参数") ||
+                    combined.contains("不能为空") ||
+                    combined.contains("缺失") ||
+                    combined.contains("missing") ||
+                    combined.contains("required") ||
+                    combined.contains("cameratype") ||
+                    combined.contains("channel") ||
+                    code == "400" -> {
+                    EagleEyeVerdict.MissingParams to "接口已通但提示缺少参数（$code: ${RuiLogSanitizer.sanitizeText(msg)}），复制报告发给我即可补全参数。"
+                }
+                else -> {
+                    EagleEyeVerdict.NetworkOrOther to "云端业务返回（$code: ${RuiLogSanitizer.sanitizeText(msg).ifBlank { "未通过" }}），可复制脱敏报告继续排查。"
+                }
+            }
+        }
+        else -> {
+            EagleEyeVerdict.NetworkOrOther to "请求未成功（${roomErr?.javaClass?.simpleName ?: "未知错误"}），请检查网络或复制下方脱敏报告排查。"
+        }
+    }
+
+    val reportText = buildString {
+        appendLine("=== 西瓜千里眼只读探测报告（已自动脱敏） ===")
+        appendLine("车辆: $vehicleMasked | 平台: $platformLabel")
+        appendLine("结论: ${verdict.label}")
+        appendLine("协议头: ${if (allProtocols.isEmpty()) "(none)" else allProtocols.joinToString(", ")}")
+        appendLine("roomId: ${if (detectedRoomId != null) "[PRESENT len=${detectedRoomId.length}]" else "(none)"}")
+        appendLine("1) roomApply (/ast/clairvoyance/room/apply):")
+        appendLine("   $roomSummary")
+        appendLine("2) sbxDetail (/ast/v1/sbx/box/detail):")
+        appendLine("   $boxSummary")
+        appendLine("3) eyePerms (权限树筛选):")
+        appendLine("   $eyePermsSummary")
+    }.trimEnd()
+
+    return EagleEyeProbeReport(
+        vehicleMasked = vehicleMasked,
+        platformLabel = platformLabel,
+        verdict = verdict,
+        verdictDetail = detail,
+        roomId = detectedRoomId,
+        detectedProtocols = allProtocols.toList(),
+        roomApplySummary = roomSummary,
+        sbxDetailSummary = boxSummary,
+        eyePermsSummary = eyePermsSummary,
+        reportText = reportText,
+    )
 }
 
 private const val OFFICIAL_TSP_ALL_TYPE_CODES =

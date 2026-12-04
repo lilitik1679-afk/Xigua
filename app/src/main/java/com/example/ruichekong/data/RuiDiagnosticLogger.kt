@@ -21,7 +21,7 @@ object RuiLogSanitizer {
     private val jwtRegex = Regex("""eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}""")
 
     private val sensitiveFieldValueRegex = Regex(
-        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|androidId|oaid|gaid|bleMac|btMac|wifiMac|macAddr|macAddress|licenseNum|licensePlate|plateNo|plateNum|engineNum|engineNo|serialNo|tboxSn|deviceSn|sn|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid|email|ownerName|realName|wifiSsid|ssid|bssid)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
+        """(?i)(?<![A-Za-z0-9_])("?(?:access_?token|refresh_?token|sdk_?token|token|globalId|authorization|password|passwd|safePasswd|vehiclePass|verificationCode|verifyCode|smsCode|secret|cookie|phone|mobile|tel|deviceId|androidId|oaid|gaid|bleMac|btMac|wifiMac|macAddr|macAddress|licenseNum|licensePlate|plateNo|plateNum|engineNum|engineNo|serialNo|tboxSn|deviceSn|sn|gcj02Lat|gcj02Lon|wgs84Lat|wgs84Lon|latitude|longitude|lat|lon|lng|address|addr|idCard|unionid|openid|email|ownerName|realName|wifiSsid|ssid|bssid|sig|userSig|privateMapKey|streamKey|playKey|authKey|accessKey|secretKey|appKey|txSecret|txTime|roomId|roomNo|roomCode)"?\s*[:=]\s*"?)(?!\[REDACTED)([^"',\s&}\]]+)("?)""",
     )
 
     private val phoneRegex = Regex("""(?<!\d)(?:\+?86[- ]?)?(1[3-9]\d)\d{4}(\d{4})(?!\d)""")
@@ -44,6 +44,9 @@ object RuiLogSanitizer {
     // 32 位以上裸露十六进制/长密钥串（避开 16 位 vinKey 与常规短 ID）
     private val longOpaqueTokenRegex = Regex("""(?<![A-Za-z0-9/_.-])[A-Fa-f0-9]{32,}(?![A-Za-z0-9/_.-])""")
 
+    // 音视频/流媒体 URL 脱敏：仅保留协议头（https:// / webrtc:// / rtmp:// / wss:// 等）与查询参数键名，绝不保留域名、路径令牌、sig 或 key 值
+    private val streamUrlRegex = Regex("""(?i)\b(https?|wss?|webrtc|rtmps?|rtsp)://([^\s"',}\]]+)""")
+
     private val vinKeys = setOf("vin", "carvin", "vehiclevin", "chassisno", "chassisnumber")
 
     // 短键或易与业务词（如 platform / ventilation / passenger / template / simple）撞车的敏感键采用精确匹配
@@ -62,12 +65,15 @@ object RuiLogSanitizer {
         "androidid", "oaid", "gaid", "hostname",
         "idcard", "certno", "certnum", "realname", "ownername", "username", "nickname", "email",
         "plate", "plateno", "platenum", "platenumber", "license", "licensenum", "licenseplate", "carplate", "carno", "carnumber",
-        "cookie", "authorization", "signature", "sign", "secret", "sessionid",
+        "cookie", "authorization", "signature", "sign", "sig", "usersig", "secret", "sessionid",
+        "key", "appkey", "accesskey", "secretkey", "streamkey", "playkey", "authkey", "txsecret", "txtime",
+        "roomid", "roomno", "roomcode", "trtcroomid", "privatemapkey",
     )
 
     // 仅保留无歧义长片段，避免误伤 platform / ventilation / passenger / template / simple / engineState 等字段
     private val sensitiveKeyFragments = listOf(
         "token", "passwd", "password", "secret", "authorization", "authtoken",
+        "usersig", "accesskey", "secretkey", "streamkey", "playkey", "authkey", "txsecret",
         "globalid", "cookie", "mobile", "phone", "idcard",
         "latitude", "longitude", "gcj02", "wgs84", "address",
         "licenseplate", "licensenum", "carplate", "plateno", "platenum",
@@ -120,6 +126,74 @@ object RuiLogSanitizer {
         return text
     }
 
+    /**
+     * 专用于千里眼/音视频接口回报的强脱敏：
+     * 保留 URL 协议头（如 `https://` / `webrtc://` / `rtmp://` / `wss://`）与查询参数键名，
+     * 将主机、路径令牌与所有参数值（token / sig / key 等）替换为 `***`。
+     */
+    fun sanitizeStreamText(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        val urlScrubbed = streamUrlRegex.replace(raw) { m ->
+            val scheme = m.groupValues[1].lowercase(Locale.ROOT)
+            val rest = m.groupValues[2]
+            if (rest.startsWith("***")) {
+                return@replace m.value
+            }
+            val queryPart = rest.substringAfter('?', "")
+            val queryKeys = if (queryPart.isNotEmpty()) {
+                queryPart.split('&')
+                    .mapNotNull { seg -> seg.substringBefore('=').trim().takeIf { it.isNotEmpty() } }
+                    .distinct()
+                    .take(12)
+            } else {
+                emptyList()
+            }
+            if (queryKeys.isNotEmpty()) {
+                "$scheme://***?keys=[${queryKeys.joinToString(",")}]"
+            } else {
+                "$scheme://***"
+            }
+        }
+        return sanitizeText(urlScrubbed)
+    }
+
+    /** 提取文本中出现过的流媒体/网络协议头（如 `webrtc://`、`https://`、`rtmp://`）。 */
+    fun extractUrlSchemes(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return streamUrlRegex.findAll(raw)
+            .map { "${it.groupValues[1].lowercase(Locale.ROOT)}://" }
+            .distinct()
+            .toList()
+    }
+
+    /** 递归提取载荷中的 JSON 字段名（不含任何敏感值），便于接口联调核对结构。 */
+    fun extractPayloadFieldNames(value: Any?, maxFields: Int = 60, maxDepth: Int = 6): List<String> {
+        val out = LinkedHashSet<String>()
+        fun walk(node: Any?, prefix: String, depth: Int) {
+            if (node == null || depth > maxDepth || out.size >= maxFields) return
+            when (node) {
+                is Map<*, *> -> {
+                    for ((k, v) in node) {
+                        if (out.size >= maxFields) break
+                        val key = k?.toString()?.trim().orEmpty()
+                        if (key.isEmpty()) continue
+                        val full = if (prefix.isEmpty()) key else "$prefix.$key"
+                        out += full
+                        if (v is Map<*, *> || v is Iterable<*>) {
+                            walk(v, full, depth + 1)
+                        }
+                    }
+                }
+                is Iterable<*> -> {
+                    val first = node.firstOrNull { it is Map<*, *> }
+                    if (first != null) walk(first, "$prefix[]", depth + 1)
+                }
+            }
+        }
+        walk(value, "", 0)
+        return out.toList()
+    }
+
     fun sanitizePayload(
         value: Any?,
         maxChars: Int = 5200,
@@ -133,6 +207,31 @@ object RuiLogSanitizer {
             maxDepth = maxDepth,
             maxMapEntries = maxMapEntries,
             maxListItems = maxListItems,
+            scrubStreamUrls = false,
+        )
+        val scrubbed = sanitizeText(rendered)
+        return if (scrubbed.length > maxChars) {
+            scrubbed.take(maxChars) + "...(truncated,${scrubbed.length}c)"
+        } else {
+            scrubbed
+        }
+    }
+
+    /** 专用于千里眼/流媒体响应载荷的递归脱敏：先清洗完整流地址（保留协议头与参数名），再做常规字段脱敏。 */
+    fun sanitizeStreamPayload(
+        value: Any?,
+        maxChars: Int = 1600,
+        maxDepth: Int = 8,
+        maxMapEntries: Int = 140,
+        maxListItems: Int = 80,
+    ): String {
+        val rendered = renderSanitizedValue(
+            value = value,
+            depth = 0,
+            maxDepth = maxDepth,
+            maxMapEntries = maxMapEntries,
+            maxListItems = maxListItems,
+            scrubStreamUrls = true,
         )
         val scrubbed = sanitizeText(rendered)
         return if (scrubbed.length > maxChars) {
@@ -262,6 +361,7 @@ object RuiLogSanitizer {
         maxDepth: Int,
         maxMapEntries: Int,
         maxListItems: Int,
+        scrubStreamUrls: Boolean,
     ): String {
         if (value == null) return "null"
         if (depth >= maxDepth) return "\"[DEPTH_LIMIT]\""
@@ -272,7 +372,14 @@ object RuiLogSanitizer {
                     val safeVal = when {
                         isVinKey(keyStr) -> "\"${maskVin(v?.toString())}\""
                         isSensitiveKey(keyStr) -> "\"[REDACTED]\""
-                        else -> renderSanitizedValue(v, depth + 1, maxDepth, maxMapEntries, maxListItems)
+                        else -> renderSanitizedValue(
+                            v,
+                            depth + 1,
+                            maxDepth,
+                            maxMapEntries,
+                            maxListItems,
+                            scrubStreamUrls,
+                        )
                     }
                     "\"${sanitizeText(keyStr)}\":$safeVal"
                 }
@@ -282,14 +389,28 @@ object RuiLogSanitizer {
             is Iterable<*> -> {
                 val list = value.toList()
                 val items = list.take(maxListItems).joinToString(",") {
-                    renderSanitizedValue(it, depth + 1, maxDepth, maxMapEntries, maxListItems)
+                    renderSanitizedValue(it, depth + 1, maxDepth, maxMapEntries, maxListItems, scrubStreamUrls)
                 }
                 val suffix = if (list.size > maxListItems) ",\"...(+${list.size - maxListItems})\"" else ""
                 "[$items$suffix]"
             }
-            is Array<*> -> renderSanitizedValue(value.toList(), depth, maxDepth, maxMapEntries, maxListItems)
+            is Array<*> -> renderSanitizedValue(
+                value.toList(),
+                depth,
+                maxDepth,
+                maxMapEntries,
+                maxListItems,
+                scrubStreamUrls,
+            )
             is Number, is Boolean -> value.toString()
-            else -> "\"${sanitizeText(value.toString()).take(160)}\""
+            else -> {
+                val cleaned = if (scrubStreamUrls) {
+                    sanitizeStreamText(value.toString())
+                } else {
+                    sanitizeText(value.toString())
+                }
+                "\"${cleaned.take(160)}\""
+            }
         }
     }
 }
