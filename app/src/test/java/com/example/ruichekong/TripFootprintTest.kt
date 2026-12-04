@@ -3,8 +3,11 @@ package com.example.ruichekong
 import com.chery.sdk.BusinessRejectedException
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.VehicleState
+import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.TripTrackPoint
+import com.example.ruichekong.ui.components.RuiMiniMapThemeVariant
+import com.example.ruichekong.ui.components.RuiTripMapMath
 import com.example.ruichekong.data.buildSanitizedTripSchemaReport
 import com.example.ruichekong.data.demoTripFootprintState
 import com.example.ruichekong.data.extractEnergySegmentBreakdown
@@ -238,5 +241,39 @@ class TripFootprintTest {
         assertTrue(summary.totalDistanceKm > 100.0)
         assertNotNull(demo.lastTrip)
         assertTrue(demo.lastTripTrack.size >= 2)
+    }
+
+    @Test
+    fun tripMapMathFitsTrackInsideViewportAndSelectsZoomBySpan() {
+        val shortCityTrack = listOf(
+            TripTrackPoint(31.3264, 118.3596),
+            TripTrackPoint(31.3372, 118.3610),
+            TripTrackPoint(31.3452, 118.3782),
+        )
+        val cityVp = RuiTripMapMath.computeTrackViewport(shortCityTrack)
+        assertTrue("城市短途缩放应在合理范围内", cityVp.zoom in RuiTripMapMath.MinZoom..RuiTripMapMath.MaxZoom)
+        assertTrue("瓦片计划不得为空", cityVp.placements.isNotEmpty())
+        shortCityTrack.forEach { pt ->
+            val (nx, ny) = RuiTripMapMath.projectNormalized(pt.lat, pt.lon, cityVp)
+            assertTrue("轨迹点 X 应落在视口安全区内: $nx", nx in 0.08f..0.92f)
+            assertTrue("轨迹点 Y 应落在视口安全区内（避开底部文字遮罩）: $ny", ny in 0.12f..0.82f)
+        }
+
+        val longIntercityTrack = listOf(
+            TripTrackPoint(31.3264, 118.3596),
+            TripTrackPoint(31.8612, 117.2830),
+        )
+        val longVp = RuiTripMapMath.computeTrackViewport(longIntercityTrack)
+        assertTrue("跨城长途缩放级别应小于市内短途", longVp.zoom < cityVp.zoom)
+
+        val singleVp = RuiTripMapMath.computeTrackViewport(listOf(TripTrackPoint(31.3264, 118.3596)))
+        assertEquals(RuiTripMapMath.SinglePointZoom, singleVp.zoom)
+        val (sx, sy) = RuiTripMapMath.projectNormalized(31.3264, 118.3596, singleVp)
+        assertEquals(0.5f, sx, 0.01f)
+        assertTrue(sy in 0.35f..0.60f)
+
+        val keyStandard = RuiTripMapMath.buildViewportCacheKey(cityVp, HomeMapStyle.ShowroomSlate, RuiMiniMapThemeVariant.Dark)
+        val keySat = RuiTripMapMath.buildViewportCacheKey(cityVp, HomeMapStyle.Satellite, RuiMiniMapThemeVariant.Dark)
+        assertTrue(keyStandard != keySat)
     }
 }

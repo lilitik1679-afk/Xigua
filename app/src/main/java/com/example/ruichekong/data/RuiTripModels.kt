@@ -736,16 +736,37 @@ fun demoTripFootprintState(
     val showElec = powertrain != PowertrainType.ICE
     val showFuel = powertrain != PowertrainType.BEV
 
+    // 沿芜湖滨江大道 -> 中山南路 -> 弋江北路方向的真实 GCJ-02 城市道路示例轨迹
     val sampleTrack = listOf(
-        TripTrackPoint(31.3210, 118.3680),
-        TripTrackPoint(31.3235, 118.3712),
-        TripTrackPoint(31.3268, 118.3755),
-        TripTrackPoint(31.3292, 118.3820),
-        TripTrackPoint(31.3340, 118.3886),
-        TripTrackPoint(31.3395, 118.3932),
-        TripTrackPoint(31.3442, 118.3998),
-        TripTrackPoint(31.3488, 118.4045),
-        TripTrackPoint(31.3526, 118.4110),
+        TripTrackPoint(31.3264, 118.3596),
+        TripTrackPoint(31.3318, 118.3602),
+        TripTrackPoint(31.3372, 118.3610),
+        TripTrackPoint(31.3418, 118.3638),
+        TripTrackPoint(31.3435, 118.3705),
+        TripTrackPoint(31.3452, 118.3782),
+        TripTrackPoint(31.3496, 118.3845),
+        TripTrackPoint(31.3554, 118.3892),
+        TripTrackPoint(31.3612, 118.3936),
+        TripTrackPoint(31.3660, 118.3994),
+    )
+
+    val returnTrack = listOf(
+        TripTrackPoint(31.3660, 118.3994),
+        TripTrackPoint(31.3602, 118.3960),
+        TripTrackPoint(31.3536, 118.3914),
+        TripTrackPoint(31.3478, 118.3842),
+        TripTrackPoint(31.3414, 118.3775),
+        TripTrackPoint(31.3358, 118.3698),
+        TripTrackPoint(31.3304, 118.3636),
+        TripTrackPoint(31.3264, 118.3596),
+    )
+    val lakeTrack = listOf(
+        TripTrackPoint(31.3340, 118.3680),
+        TripTrackPoint(31.3408, 118.3820),
+        TripTrackPoint(31.3490, 118.4010),
+        TripTrackPoint(31.3610, 118.4220),
+        TripTrackPoint(31.3755, 118.4415),
+        TripTrackPoint(31.3910, 118.4590),
     )
 
     val allTrips = listOf(
@@ -786,6 +807,7 @@ fun demoTripFootprintState(
             score = 91,
             startLabel = "科创园东区",
             endLabel = "滨江公园附近",
+            trackPoints = returnTrack,
             canDelete = true,
         ),
         TripRecordItem(
@@ -805,6 +827,7 @@ fun demoTripFootprintState(
             score = 89,
             startLabel = "市区主干道",
             endLabel = "环湖风景区",
+            trackPoints = lakeTrack,
             canDelete = true,
         ),
     )

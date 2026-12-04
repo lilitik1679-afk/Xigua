@@ -133,7 +133,7 @@ fun WidgetCenterScreen(
             uiState.settings,
         )
     }
-    val preview = if (repository != null && isTabActive) {
+    val preview = if (repository != null) {
         val stored by repository.preferencesStore.widgetContent.collectAsState(initialPreview)
         if (stored.snapshot.vehicleKey == initialPreview.snapshot.vehicleKey && stored.snapshot.isDemo == uiState.isDemoMode) stored else initialPreview
     } else initialPreview
@@ -189,11 +189,13 @@ fun WidgetCenterScreen(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 190.dp).padding(14.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (isTabActive) {
-                            WidgetPreview(preview, selectedFormat, appDark, onOpenControl = onOpenControl)
-                        } else {
-                            Spacer(Modifier.fillMaxWidth().height(168.dp))
-                        }
+                        WidgetPreview(
+                            state = preview,
+                            format = selectedFormat,
+                            dark = appDark,
+                            isActive = isTabActive,
+                            onOpenControl = onOpenControl,
+                        )
                     }
                 }
 

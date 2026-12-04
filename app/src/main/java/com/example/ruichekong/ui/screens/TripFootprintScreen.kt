@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -53,12 +52,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
@@ -68,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.chery.sdk.PlatformKind
 import com.example.ruichekong.data.EnergySegmentBreakdown
+import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.RuiUiState
 import com.example.ruichekong.data.TripAnalysisItem
@@ -82,6 +78,7 @@ import com.example.ruichekong.data.extractEnergySegmentBreakdown
 import com.example.ruichekong.data.formatChinaDateLabel
 import com.example.ruichekong.data.shiftChinaDateKey
 import com.example.ruichekong.data.summarizeTripPeriod
+import com.example.ruichekong.ui.components.RuiTripRouteMapView
 import com.example.ruichekong.ui.components.expressive.RuiConnectedSelectorRow
 import com.example.ruichekong.ui.components.expressive.RuiShowroomCard
 import com.example.ruichekong.ui.components.expressive.RuiShowroomDivider
@@ -89,15 +86,17 @@ import com.example.ruichekong.ui.components.expressive.RuiShowroomToggleRow
 import com.example.ruichekong.ui.components.expressive.ruiPressScale
 import com.example.ruichekong.ui.components.glass.RuiLiquidDialog
 import com.example.ruichekong.ui.components.icons.RuiIcons
+import com.example.ruichekong.ui.theme.LocalDarkTheme
 import com.example.ruichekong.ui.theme.RuiHaptics
 import kotlinx.coroutines.delay
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.roundToInt
 
+private val TripOriginDotColor = Color(0xFF22C55E)
+private val TripDestDotColor = Color(0xFF3B82F6)
+
 /**
- * 「我的」二级全屏页面：行程助手（行程足迹、轨迹预览、按日回看、驾驶分析与实时分段能耗）。
+ * 「我的」二级全屏页面：行程助手（实景高德路线地图、行程足迹、按日回看、驾驶分析与实时分段能耗）。
  */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -122,6 +121,9 @@ fun TripFootprintScreen(
     var selectedTab by rememberSaveable(isLegacyV2) {
         mutableStateOf(if (isLegacyV2) TripTab.Daily else TripTab.Records)
     }
+    var localMapStyle by rememberSaveable(uiState.settings.homeMapStyle) {
+        mutableStateOf(uiState.settings.homeMapStyle)
+    }
     var inspectingTrip by remember { mutableStateOf<TripRecordItem?>(null) }
     var confirmDeleteTrip by remember { mutableStateOf<TripRecordItem?>(null) }
     var showSchemaDialog by remember { mutableStateOf(false) }
@@ -135,6 +137,17 @@ fun TripFootprintScreen(
     val tabLabels = remember { TripTab.entries.map { it.label } }
     val todayKey = remember { currentChinaDateKey() }
 
+    val currentCarPoint = remember(uiState.vehicleState) {
+        val st = uiState.vehicleState
+        val lat = st?.gcj02Lat ?: st?.wgs84Lat
+        val lon = st?.gcj02Lon ?: st?.wgs84Lon
+        if (lat != null && lon != null && lat in -90.0..90.0 && lon in -180.0..180.0) {
+            TripTrackPoint(lat = lat, lon = lon)
+        } else {
+            null
+        }
+    }
+
     LaunchedEffect(repository, uiState.selectedVehicle?.vinKey, uiState.isDemoMode) {
         repository?.refreshTripFootprint(force = false)
     }
@@ -147,6 +160,7 @@ fun TripFootprintScreen(
     }
 
     val pullRefreshState = rememberPullToRefreshState()
+    val switchPromotedToTop = tripState.isSupported && !isLegacyV2 && tripState.recordSwitchOn == false
 
     Column(
         modifier = modifier
@@ -318,12 +332,12 @@ fun TripFootprintScreen(
                     top = 6.dp,
                     bottom = 28.dp,
                 ),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 if (uiState.isDemoMode) {
                     item(key = "demoTip") {
                         Text(
-                            text = "当前为演示模式示例行程，登录奇瑞账号后同步实车足迹与能耗。",
+                            text = "当前为演示模式示例行程，登录奇瑞账号后同步实车轨迹与能耗。",
                             style = MaterialTheme.typography.bodySmall,
                             color = scheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 2.dp),
@@ -331,41 +345,66 @@ fun TripFootprintScreen(
                     }
                 }
 
-                // 1. 行程记录开关 / 平台能力卡片
-                item(key = "switchCard") {
-                    TripRecordingStatusCard(
-                        tripState = tripState,
-                        isLegacyV2 = isLegacyV2,
-                        onToggleSwitch = { enabled ->
-                            repository?.setTripRecordingEnabled(enabled)
-                        },
-                    )
+                // 若云端行程开关明确处于关闭状态，置顶提醒引导开启
+                if (switchPromotedToTop) {
+                    item(key = "switchCardTop") {
+                        TripRecordingStatusCard(
+                            tripState = tripState,
+                            isLegacyV2 = false,
+                            onToggleSwitch = { repository?.setTripRecordingEnabled(it) },
+                        )
+                    }
                 }
 
-                // 2. 表显分段里程与能耗分布（直接复用实时车况，0 额外等待）
+                // 1. 首屏实景地图主角卡（有最近轨迹绘路线；无轨迹但有实时车位绘停车实景图）
+                val heroTrip = tripState.lastTrip
+                val heroTrack = tripState.lastTripTrack.ifEmpty { heroTrip?.trackPoints.orEmpty() }
+                val heroMapPoints = when {
+                    heroTrack.size >= 2 -> heroTrack
+                    currentCarPoint != null -> listOf(currentCarPoint)
+                    else -> emptyList()
+                }
+                if (heroTrip != null || heroMapPoints.isNotEmpty()) {
+                    item(key = "heroMapCard") {
+                        TripHeroMapCard(
+                            trip = heroTrip,
+                            mapPoints = heroMapPoints,
+                            mapStyle = localMapStyle,
+                            powertrain = uiState.powertrain,
+                            onToggleMapStyle = {
+                                localMapStyle = if (localMapStyle == HomeMapStyle.ShowroomSlate) {
+                                    HomeMapStyle.Satellite
+                                } else {
+                                    HomeMapStyle.ShowroomSlate
+                                }
+                            },
+                            onOpenDetail = heroTrip?.let { trip -> { inspectingTrip = trip } },
+                        )
+                    }
+                }
+
+                // 2. 车辆里程与能耗仪表卡（直接消费实时车况，0 网络等待）
                 if (energyBreakdown.hasAnyMetrics || energyBreakdown.hasEnergyRates) {
-                    item(key = "energyBreakdownCard") {
-                        EnergyBreakdownCard(
+                    item(key = "energyDashboardCard") {
+                        EnergyDashboardCard(
                             breakdown = energyBreakdown,
                             powertrain = uiState.powertrain,
                         )
                     }
                 }
 
-                // 3. 最近一次行程与轨迹预览卡片（仅云端行程可用且有最近行程时展示）
-                val lastTrip = tripState.lastTrip
-                if (tripState.isSupported && lastTrip != null) {
-                    item(key = "lastTripCard") {
-                        LastTripPreviewCard(
-                            trip = lastTrip,
-                            trackPoints = tripState.lastTripTrack.ifEmpty { lastTrip.trackPoints },
-                            powertrain = uiState.powertrain,
-                            onClick = { inspectingTrip = lastTrip },
+                // 3. 智云只读提示或二代平台说明
+                if (!tripState.isSupported || isLegacyV2) {
+                    item(key = "platformCard") {
+                        TripRecordingStatusCard(
+                            tripState = tripState,
+                            isLegacyV2 = isLegacyV2,
+                            onToggleSwitch = { repository?.setTripRecordingEnabled(it) },
                         )
                     }
                 }
 
-                // 4. 云端历史行程分页 / 按日回看 / 驾驶分析
+                // 4. 云端历史行程 / 按日回看 / 驾驶分析
                 if (tripState.isSupported) {
                     if (!isLegacyV2) {
                         item(key = "tabSelector") {
@@ -561,6 +600,17 @@ fun TripFootprintScreen(
                     }
                 }
 
+                // 正常开启或待查态时，将「云端行程记录开关」置于列表底部，不侵占首屏地图视域
+                if (tripState.isSupported && !isLegacyV2 && !switchPromotedToTop) {
+                    item(key = "switchCardBottom") {
+                        TripRecordingStatusCard(
+                            tripState = tripState,
+                            isLegacyV2 = false,
+                            onToggleSwitch = { repository?.setTripRecordingEnabled(it) },
+                        )
+                    }
+                }
+
                 item(key = "tripNavSpacer") {
                     Spacer(modifier = Modifier.navigationBarsPadding())
                 }
@@ -568,7 +618,7 @@ fun TripFootprintScreen(
         }
     }
 
-    // 单段行程详情弹窗
+    // 单段行程详情弹窗（内嵌真实高德路线地图）
     inspectingTrip?.let { trip ->
         val isDeleting = tripState.deletingTripId == trip.id
         RuiLiquidDialog(
@@ -589,11 +639,12 @@ fun TripFootprintScreen(
             confirmLoading = isDeleting,
         ) {
             if (trip.trackPoints.size >= 2) {
-                TripRoutePreviewCanvas(
+                RuiTripRouteMapView(
                     points = trip.trackPoints,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(132.dp),
+                    mapStyle = localMapStyle,
+                    bottomPaddingFraction = 0.16f,
+                    aspectRatioValue = 1.65f,
+                    modifier = Modifier.clip(RoundedCornerShape(18.dp)),
                 )
             }
             Column(
@@ -639,7 +690,7 @@ fun TripFootprintScreen(
         )
     }
 
-    // 脱敏接口字段结构弹窗（便于核对实车接口字段，不含任何个人位置与车架号）
+    // 脱敏接口字段结构弹窗
     if (showSchemaDialog) {
         RuiLiquidDialog(
             onDismissRequest = { showSchemaDialog = false },
@@ -680,92 +731,397 @@ fun TripFootprintScreen(
     }
 }
 
+/**
+ * 首屏实景地图主角卡片：全画幅高德路网/卫星实景 + 精准轨迹叠加 + 悬浮里程与起终点 footer。
+ */
 @Composable
-private fun TripRecordingStatusCard(
-    tripState: TripFootprintState,
-    isLegacyV2: Boolean,
-    onToggleSwitch: (Boolean) -> Unit,
+private fun TripHeroMapCard(
+    trip: TripRecordItem?,
+    mapPoints: List<TripTrackPoint>,
+    mapStyle: HomeMapStyle,
+    powertrain: PowertrainType,
+    onToggleMapStyle: () -> Unit,
+    onOpenDetail: (() -> Unit)?,
 ) {
+    val view = LocalView.current
     val scheme = MaterialTheme.colorScheme
-    RuiShowroomCard(elevated = true) {
-        when {
-            !tripState.isSupported -> {
-                Column(
+    val isDark = LocalDarkTheme.current
+    val interaction = remember { MutableInteractionSource() }
+    val styleToggleInteraction = remember { MutableInteractionSource() }
+    val hasTrack = mapPoints.size >= 2
+    val overlayDarkSurface = isDark || mapStyle == HomeMapStyle.Satellite
+    val pillBg = if (overlayDarkSurface) Color(0xBD0D1016) else Color(0xE8FFFFFF)
+    val pillBorder = if (overlayDarkSurface) Color.White.copy(alpha = 0.14f) else scheme.outlineVariant.copy(alpha = 0.55f)
+    val pillText = if (overlayDarkSurface) Color(0xFFF3F6FA) else Color(0xFF141820)
+    val scrimBottomColor = if (isDark) scheme.surfaceContainer else scheme.surfaceContainerLow
+
+    RuiShowroomCard(
+        cornerRadius = 26.dp,
+        elevated = true,
+        modifier = Modifier
+            .then(
+                if (onOpenDetail != null) {
+                    Modifier
+                        .ruiPressScale(interaction, pressedScale = 0.988f)
+                        .clickable(
+                            interactionSource = interaction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                RuiHaptics.click(view)
+                                onOpenDetail()
+                            },
+                        )
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        if (mapPoints.isNotEmpty()) {
+            RuiTripRouteMapView(
+                points = mapPoints,
+                mapStyle = mapStyle,
+                bottomPaddingFraction = if (trip != null) 0.34f else 0.22f,
+                aspectRatioValue = 1.48f,
+            ) {
+                // 底部丝滑融入卡片底色，确保大字里程在任何路网/卫星底图上清晰锐利
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "实时表显模式",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                        color = scheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Text(
-                        text = "当前智云老车通道不提供云端历史行程列表，下方展示实时车况中的总里程与分段能耗。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            isLegacyV2 -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = "二代平台行程回看",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                        color = scheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Text(
-                        text = "支持按日查询历史行程；行程记录开关需通过单次远程车控下发。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
-                    )
-                }
-                if (tripState.recordSwitchSupported) {
-                    RuiShowroomDivider()
-                    RuiShowroomToggleRow(
-                        title = "行程记录开关",
-                        summary = "切换后走单次远程指令，请在首页确认回执",
-                        checked = tripState.recordSwitchOn == true,
-                        enabled = !tripState.isTogglingSwitch,
-                        onCheckedChange = onToggleSwitch,
-                    )
-                }
-            }
-
-            else -> {
-                val stateErr = tripState.sectionErrors["state"]
-                val summary = when {
-                    tripState.isTogglingSwitch -> "正在同步开关状态…"
-                    tripState.recordSwitchOn == true -> "已开启 · 每次熄火后自动同步新行程"
-                    tripState.recordSwitchOn == false -> "已关闭 · 开启后记录后续行程（历史不补录）"
-                    !stateErr.isNullOrBlank() -> "状态读取受限（$stateErr）"
-                    else -> "开启后自动记录后续熄火行程与轨迹"
-                }
-                RuiShowroomToggleRow(
-                    title = "云端行程记录",
-                    summary = summary,
-                    checked = tripState.recordSwitchOn == true,
-                    enabled = !tripState.isTogglingSwitch && tripState.recordSwitchSupported,
-                    onCheckedChange = onToggleSwitch,
+                        .height(108.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colorStops = arrayOf(
+                                    0.0f to Color.Transparent,
+                                    0.58f to scrimBottomColor.copy(alpha = 0.80f),
+                                    1.0f to scrimBottomColor,
+                                ),
+                            ),
+                        ),
                 )
+
+                // 左上状态胶囊（最近行程时间或当前位置）
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 12.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(pillBg)
+                        .border(0.75.dp, pillBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (hasTrack) TripOriginDotColor else TripDestDotColor),
+                    )
+                    Text(
+                        text = when {
+                            trip != null -> {
+                                val t = buildTripTimeRange(trip)
+                                if (t.isNotBlank()) "最近行程 · $t" else "最近一次行程"
+                            }
+                            else -> "当前车辆位置"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = pillText,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+
+                // 右上路网/卫星切换（48dp 隐形触控热区）
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 4.dp, top = 4.dp)
+                        .size(width = 64.dp, height = 44.dp)
+                        .ruiPressScale(styleToggleInteraction, pressedScale = 0.92f)
+                        .clickable(
+                            interactionSource = styleToggleInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                RuiHaptics.tick(view)
+                                onToggleMapStyle()
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(pillBg)
+                            .border(0.75.dp, pillBorder, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = if (mapStyle == HomeMapStyle.ShowroomSlate) "卫星" else "路网",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = pillText,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
+
+                // 底部左侧大字里程 + 时长均速
+                if (trip != null) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.Bottom,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = trip.distanceKm?.let(::formatOneDecimal) ?: "—",
+                                    style = MaterialTheme.typography.displaySmall.copy(
+                                        fontSize = 34.sp,
+                                        lineHeight = 38.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = (-0.8).sp,
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                    color = scheme.onSurface,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Text(
+                                    text = "km",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(bottom = 5.dp),
+                                )
+                            }
+                            val sub = buildList {
+                                trip.durationMin?.let { add(formatDurationMin(it)) }
+                                trip.avgSpeedKmh?.let { add("均速 ${formatOneDecimal(it)} km/h") }
+                            }.joinToString(" · ")
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+
+                        if (onOpenDetail != null) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(bottom = 4.dp),
+                            ) {
+                                Text(
+                                    text = "详情",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Icon(
+                                    imageVector = RuiIcons.ChevronRight,
+                                    contentDescription = null,
+                                    tint = scheme.onSurfaceVariant,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (trip != null) {
+            // 无轨迹坐标且未开定位时的干净排版头部
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "最近一次行程",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = buildTripTimeRange(trip),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        text = trip.distanceKm?.let(::formatOneDecimal) ?: "—",
+                        style = MaterialTheme.typography.displaySmall.copy(
+                            fontSize = 32.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = "km",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                    )
+                }
+            }
+        }
+
+        // 卡片底部：起终点视觉标点 + 3 列精简能耗/评分指标（无嵌套套娃框）
+        if (trip != null) {
+            val hasRouteText = trip.startLabel.isNotBlank() || trip.endLabel.isNotBlank()
+            val footerStats = buildHeroFooterStats(trip, powertrain)
+            if (hasRouteText || footerStats.isNotEmpty()) {
+                RuiShowroomDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    if (hasRouteText) {
+                        TripOriginDestLine(
+                            startLabel = trip.startLabel,
+                            endLabel = trip.endLabel,
+                        )
+                    }
+                    if (footerStats.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            footerStats.forEachIndexed { idx, (label, value) ->
+                                if (idx > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(0.75.dp)
+                                            .height(26.dp)
+                                            .background(scheme.outlineVariant.copy(alpha = 0.40f)),
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(horizontal = if (idx == 0) 0.dp else 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        text = value,
+                                        style = MaterialTheme.typography.titleSmall.copy(
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = scheme.onSurface,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+/** 绿点起点 → 蓝点终点紧凑路线标识行。 */
 @Composable
-private fun EnergyBreakdownCard(
+private fun TripOriginDestLine(
+    startLabel: String,
+    endLabel: String,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.5.dp)
+                .clip(CircleShape)
+                .background(TripOriginDotColor),
+        )
+        Text(
+            text = startLabel.ifBlank { "起点" },
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        Text(
+            text = "→",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant.copy(alpha = 0.65f),
+            maxLines = 1,
+            softWrap = false,
+        )
+        Box(
+            modifier = Modifier
+                .size(6.5.dp)
+                .clip(CircleShape)
+                .background(TripDestDotColor),
+        )
+        Text(
+            text = endLabel.ifBlank { "终点" },
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+    }
+}
+
+/**
+ * 车辆表显里程与分段能耗仪表卡（去套娃框、双列大字排版 + 四项能耗占比条）。
+ */
+@Composable
+private fun EnergyDashboardCard(
     breakdown: EnergySegmentBreakdown,
     powertrain: PowertrainType,
 ) {
@@ -783,112 +1139,98 @@ private fun EnergyBreakdownCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "表显里程与能耗",
+                    text = "里程与能耗",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
                     color = scheme.onSurface,
                     maxLines = 1,
                     softWrap = false,
                 )
-                Text(
-                    text = "实时车况",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-
-            val topMetrics = buildList {
-                add("总里程" to formatOdometer(breakdown.odometerKm))
-                if (powertrain != PowertrainType.ICE) {
-                    add("充后里程" to formatKm(breakdown.afterChargeKm))
-                }
-                if (powertrain != PowertrainType.BEV) {
-                    add("油后里程" to formatKm(breakdown.afterOilKm))
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                topMetrics.forEach { (label, value) ->
-                    MetricTile(
-                        label = label,
-                        value = value,
-                        modifier = Modifier.weight(1f),
+                breakdown.odometerKm?.let { odo ->
+                    Text(
+                        text = "总里程 ${odo.roundToInt()} km",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Medium,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
             }
 
-            val subMetrics = buildList {
-                if (powertrain != PowertrainType.ICE && breakdown.avgElecKwh100km != null) {
-                    add("平均电耗" to "${formatOneDecimal(breakdown.avgElecKwh100km)} kWh")
+            val columns = buildList {
+                if (powertrain != PowertrainType.ICE) {
+                    val sub = buildList {
+                        breakdown.avgElecKwh100km?.let { add("电耗 ${formatOneDecimal(it)} kWh") }
+                        breakdown.afterChargeAvgSpeedKmh?.let { add("均速 ${it.roundToInt()} km/h") }
+                    }.joinToString(" · ")
+                    add(Triple("充后里程", formatKm(breakdown.afterChargeKm), sub))
                 }
-                if (powertrain != PowertrainType.BEV && breakdown.avgFuelL100km != null) {
-                    add("平均油耗" to "${formatOneDecimal(breakdown.avgFuelL100km)} L")
-                }
-                val avgSpeed = breakdown.afterChargeAvgSpeedKmh ?: breakdown.afterOilAvgSpeedKmh
-                if (avgSpeed != null) {
-                    add("分段均速" to "${formatOneDecimal(avgSpeed)} km/h")
+                if (powertrain != PowertrainType.BEV) {
+                    val sub = buildList {
+                        breakdown.avgFuelL100km?.let { add("油耗 ${formatOneDecimal(it)} L") }
+                        breakdown.afterOilAvgSpeedKmh?.let { add("均速 ${it.roundToInt()} km/h") }
+                    }.joinToString(" · ")
+                    add(Triple("油后里程", formatKm(breakdown.afterOilKm), sub))
                 }
             }
-            if (subMetrics.isNotEmpty()) {
+            if (columns.isNotEmpty()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    subMetrics.forEach { (label, value) ->
-                        MetricTile(
-                            label = label,
-                            value = value,
-                            compact = true,
+                    columns.forEachIndexed { idx, (label, value, sub) ->
+                        if (idx > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(horizontal = 12.dp)
+                                    .width(0.75.dp)
+                                    .height(44.dp)
+                                    .background(scheme.outlineVariant.copy(alpha = 0.42f)),
+                            )
+                        }
+                        Column(
                             modifier = Modifier.weight(1f),
-                        )
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Text(
+                                text = value,
+                                style = MaterialTheme.typography.titleLarge.copy(
+                                    fontSize = 21.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = scheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            if (sub.isNotBlank()) {
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
 
             if (breakdown.hasEnergyRates) {
+                RuiShowroomDivider(horizontalPadding = 0.dp)
                 EnergyRateStackedBar(breakdown = breakdown)
             }
         }
-    }
-}
-
-@Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier,
-    compact: Boolean = false,
-) {
-    val scheme = MaterialTheme.colorScheme
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(scheme.surfaceContainerLow)
-            .padding(horizontal = 10.dp, vertical = if (compact) 8.dp else 10.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = scheme.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            text = value,
-            style = (if (compact) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleSmall).copy(
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            color = scheme.onSurface,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
     }
 }
 
@@ -950,217 +1292,86 @@ private fun EnergyRateStackedBar(breakdown: EnergySegmentBreakdown) {
 }
 
 @Composable
-private fun LastTripPreviewCard(
-    trip: TripRecordItem,
-    trackPoints: List<TripTrackPoint>,
-    powertrain: PowertrainType,
-    onClick: () -> Unit,
+private fun TripRecordingStatusCard(
+    tripState: TripFootprintState,
+    isLegacyV2: Boolean,
+    onToggleSwitch: (Boolean) -> Unit,
 ) {
-    val view = LocalView.current
     val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-
-    RuiShowroomCard(
-        modifier = Modifier
-            .ruiPressScale(interaction, pressedScale = 0.985f)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                role = Role.Button,
-                onClick = {
-                    RuiHaptics.click(view)
-                    onClick()
-                },
-            ),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(
-                    imageVector = RuiIcons.TripRoute,
-                    contentDescription = null,
-                    tint = scheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = "最近一次行程",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                    color = scheme.onSurface,
-                    maxLines = 1,
-                    softWrap = false,
-                    modifier = Modifier.weight(1f),
-                )
-                val timeRange = buildTripTimeRange(trip)
-                if (timeRange.isNotBlank()) {
+    RuiShowroomCard(elevated = tripState.recordSwitchOn == false) {
+        when {
+            !tripState.isSupported -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
-                        text = timeRange,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = scheme.onSurfaceVariant,
+                        text = "实时表显模式",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                        color = scheme.onSurface,
                         maxLines = 1,
                         softWrap = false,
                     )
+                    Text(
+                        text = "当前智云老车通道不提供云端历史行程列表，以上展示实时车况中的总里程与分段能耗。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
                 }
-                Icon(
-                    imageVector = RuiIcons.ChevronRight,
-                    contentDescription = null,
-                    tint = scheme.onSurfaceVariant.copy(alpha = 0.72f),
-                    modifier = Modifier.size(16.dp),
-                )
             }
 
-            if (trackPoints.size >= 2) {
-                TripRoutePreviewCanvas(
-                    points = trackPoints,
+            isLegacyV2 -> {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(124.dp),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                MetricTile(
-                    label = "里程",
-                    value = formatKm(trip.distanceKm),
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = "时长",
-                    value = formatDurationMin(trip.durationMin),
-                    modifier = Modifier.weight(1f),
-                )
-                MetricTile(
-                    label = consumptionMetricLabel(trip, powertrain),
-                    value = consumptionMetricValue(trip, powertrain),
-                    modifier = Modifier.weight(1f),
-                )
-            }
-
-            if (trip.startLabel.isNotBlank() || trip.endLabel.isNotBlank()) {
-                val routeText = buildString {
-                    append(trip.startLabel.ifBlank { "起点" })
-                    append("  →  ")
-                    append(trip.endLabel.ifBlank { "终点" })
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = "二代平台行程回看",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    Text(
+                        text = "支持按日查询历史行程；行程记录开关需通过单次远程车控下发。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
                 }
-                Text(
-                    text = routeText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                if (tripState.recordSwitchSupported) {
+                    RuiShowroomDivider()
+                    RuiShowroomToggleRow(
+                        title = "行程记录开关",
+                        summary = "切换后走单次远程指令，请在首页确认回执",
+                        checked = tripState.recordSwitchOn == true,
+                        enabled = !tripState.isTogglingSwitch,
+                        onCheckedChange = onToggleSwitch,
+                    )
+                }
+            }
+
+            else -> {
+                val stateErr = tripState.sectionErrors["state"]
+                val summary = when {
+                    tripState.isTogglingSwitch -> "正在同步开关状态…"
+                    tripState.recordSwitchOn == true -> "已开启 · 每次熄火后自动同步新行程"
+                    tripState.recordSwitchOn == false -> "已关闭 · 开启后记录后续行程（历史不补录）"
+                    !stateErr.isNullOrBlank() -> "状态读取受限（$stateErr）"
+                    else -> "开启后自动记录后续熄火行程与轨迹"
+                }
+                RuiShowroomToggleRow(
+                    title = "云端行程记录",
+                    summary = summary,
+                    checked = tripState.recordSwitchOn == true,
+                    enabled = !tripState.isTogglingSwitch && tripState.recordSwitchSupported,
+                    onCheckedChange = onToggleSwitch,
                 )
             }
         }
-    }
-}
-
-/**
- * 纯矢量轨迹预览画布（自适应深浅色与 OLED，零第三方地图依赖、零精确坐标文字暴露）。
- */
-@Composable
-private fun TripRoutePreviewCanvas(
-    points: List<TripTrackPoint>,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val sampled = remember(points) { downsampleTrack(points, maxPoints = 220) }
-    val gridColor = scheme.outlineVariant.copy(alpha = 0.28f)
-    val routeColor = scheme.primary
-    val haloColor = scheme.primary.copy(alpha = 0.16f)
-    val surfaceBg = scheme.surfaceContainerLow
-
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(surfaceBg)
-            .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.32f), RoundedCornerShape(16.dp)),
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val padX = 22.dp.toPx()
-            val padY = 18.dp.toPx()
-            val drawW = (size.width - padX * 2f).coerceAtLeast(1f)
-            val drawH = (size.height - padY * 2f).coerceAtLeast(1f)
-
-            // 极轻背景参考网格
-            val gridStroke = 0.6.dp.toPx()
-            for (i in 1..3) {
-                val y = size.height * i / 4f
-                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = gridStroke)
-            }
-            for (i in 1..4) {
-                val x = size.width * i / 5f
-                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = gridStroke)
-            }
-
-            if (sampled.size < 2) return@Canvas
-            val minLat = sampled.minOf { it.lat }
-            val maxLat = sampled.maxOf { it.lat }
-            val minLon = sampled.minOf { it.lon }
-            val maxLon = sampled.maxOf { it.lon }
-            val spanLat = max(abs(maxLat - minLat), 0.0004)
-            val spanLon = max(abs(maxLon - minLon), 0.0004)
-
-            // 保持地理纵横比居中缩放，避免短途路线被拉扁
-            val scale = minOf(drawW / spanLon.toFloat(), drawH / spanLat.toFloat())
-            val usedW = spanLon.toFloat() * scale
-            val usedH = spanLat.toFloat() * scale
-            val offsetX = (size.width - usedW) / 2f
-            val offsetY = (size.height - usedH) / 2f
-
-            val offsets = sampled.map { pt ->
-                val x = offsetX + ((pt.lon - minLon).toFloat() * scale)
-                val y = offsetY + ((maxLat - pt.lat).toFloat() * scale)
-                Offset(x, y)
-            }
-
-            val routePath = Path().apply {
-                offsets.forEachIndexed { idx, p ->
-                    if (idx == 0) moveTo(p.x, p.y) else lineTo(p.x, p.y)
-                }
-            }
-            drawPath(
-                path = routePath,
-                color = haloColor,
-                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
-            drawPath(
-                path = routePath,
-                color = routeColor,
-                style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
-
-            // 起点空心圆 + 终点实心圆
-            val start = offsets.first()
-            val end = offsets.last()
-            drawCircle(color = surfaceBg, radius = 5.dp.toPx(), center = start)
-            drawCircle(color = routeColor, radius = 4.2.dp.toPx(), center = start, style = Stroke(width = 2.dp.toPx()))
-            drawCircle(color = surfaceBg, radius = 5.5.dp.toPx(), center = end)
-            drawCircle(color = routeColor, radius = 4.dp.toPx(), center = end)
-        }
-
-        Text(
-            text = "轨迹预览 · ${points.size} 点",
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 10.sp,
-                fontFeatureSettings = "tnum",
-            ),
-            color = scheme.onSurfaceVariant,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-        )
     }
 }
 
@@ -1308,12 +1519,12 @@ private fun TripRecordCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
                     text = buildTripTimeRange(item).ifBlank { item.dateKey.ifBlank { "历史行程" } },
@@ -1324,6 +1535,22 @@ private fun TripRecordCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
+                if (item.trackPoints.size >= 2) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(scheme.primaryContainer.copy(alpha = 0.72f))
+                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "轨迹",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = scheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                }
                 item.score?.let { score ->
                     Box(
                         modifier = Modifier
@@ -1355,9 +1582,11 @@ private fun TripRecordCard(
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = item.distanceKm?.let { formatOneDecimal(it) } ?: "—",
+                        text = item.distanceKm?.let(::formatOneDecimal) ?: "—",
                         style = MaterialTheme.typography.headlineSmall.copy(
+                            fontSize = 26.sp,
                             fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.5).sp,
                             fontFeatureSettings = "tnum",
                         ),
                         color = scheme.onSurface,
@@ -1375,18 +1604,18 @@ private fun TripRecordCard(
                 }
 
                 val detailTags = buildList {
-                    item.durationMin?.let { add("${it}分钟") }
-                    item.avgSpeedKmh?.let { add("${it.roundToInt()}km/h") }
+                    item.durationMin?.let { add(formatDurationMin(it)) }
                     if (powertrain != PowertrainType.ICE) {
                         item.avgElecKwh100km?.let { add("${formatOneDecimal(it)}度/百km") }
                     }
                     if (powertrain != PowertrainType.BEV) {
                         item.avgFuelL100km?.let { add("${formatOneDecimal(it)}L/百km") }
                     }
+                    if (size < 2) item.avgSpeedKmh?.let { add("${it.roundToInt()}km/h") }
                 }
                 if (detailTags.isNotEmpty()) {
                     Text(
-                        text = detailTags.take(3).joinToString(" · "),
+                        text = detailTags.take(2).joinToString(" · "),
                         style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
@@ -1397,13 +1626,9 @@ private fun TripRecordCard(
             }
 
             if (item.startLabel.isNotBlank() || item.endLabel.isNotBlank()) {
-                val route = "${item.startLabel.ifBlank { "起点" }}  →  ${item.endLabel.ifBlank { "终点" }}"
-                Text(
-                    text = route,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                TripOriginDestLine(
+                    startLabel = item.startLabel,
+                    endLabel = item.endLabel,
                 )
             }
         }
@@ -1466,7 +1691,7 @@ private fun TripAnalysisCard(
 
             val stats = buildList {
                 item.distanceKm?.let { add("里程 ${formatOneDecimal(it)} km") }
-                item.durationMin?.let { add("时长 ${it} 分钟") }
+                item.durationMin?.let { add("时长 ${formatDurationMin(it)}") }
                 if (powertrain != PowertrainType.ICE) {
                     item.avgElecKwh100km?.let { add("电耗 ${formatOneDecimal(it)} kWh") }
                 }
@@ -1688,6 +1913,24 @@ private fun TripDetailStatLine(label: String, value: String) {
     }
 }
 
+private fun buildHeroFooterStats(
+    trip: TripRecordItem,
+    powertrain: PowertrainType,
+): List<Pair<String, String>> = buildList {
+    if (powertrain != PowertrainType.ICE) {
+        trip.avgElecKwh100km?.let { add("百公里电耗" to "${formatOneDecimal(it)} kWh") }
+    }
+    if (powertrain != PowertrainType.BEV) {
+        trip.avgFuelL100km?.let { add("百公里油耗" to "${formatOneDecimal(it)} L") }
+    }
+    if (size < 3) {
+        trip.score?.let { add("驾驶评分" to "$it 分") }
+    }
+    if (size < 3) {
+        trip.maxSpeedKmh?.let { add("最高车速" to "${it.roundToInt()} km/h") }
+    }
+}.take(3)
+
 private fun buildTripTimeRange(trip: TripRecordItem): String = when {
     trip.startTimeText.isNotBlank() && trip.endTimeText.isNotBlank() ->
         "${trip.startTimeText} – ${trip.endTimeText}"
@@ -1695,39 +1938,12 @@ private fun buildTripTimeRange(trip: TripRecordItem): String = when {
     else -> trip.dateKey
 }
 
-private fun consumptionMetricLabel(trip: TripRecordItem, powertrain: PowertrainType): String = when {
-    powertrain == PowertrainType.BEV -> "电耗"
-    powertrain == PowertrainType.ICE -> "油耗"
-    trip.avgElecKwh100km != null -> "电耗"
-    trip.avgFuelL100km != null -> "油耗"
-    else -> "均速"
-}
-
-private fun consumptionMetricValue(trip: TripRecordItem, powertrain: PowertrainType): String = when {
-    powertrain == PowertrainType.BEV -> trip.avgElecKwh100km?.let { "${formatOneDecimal(it)} kWh" } ?: "—"
-    powertrain == PowertrainType.ICE -> trip.avgFuelL100km?.let { "${formatOneDecimal(it)} L" } ?: "—"
-    trip.avgElecKwh100km != null -> "${formatOneDecimal(trip.avgElecKwh100km)} kWh"
-    trip.avgFuelL100km != null -> "${formatOneDecimal(trip.avgFuelL100km)} L"
-    trip.avgSpeedKmh != null -> "${formatOneDecimal(trip.avgSpeedKmh)} km/h"
-    else -> "—"
-}
-
 private fun formatOneDecimal(v: Double): String = String.format(Locale.US, "%.1f", v)
 
 private fun formatKm(km: Double?): String = if (km != null) "${formatOneDecimal(km)} km" else "—"
-
-private fun formatOdometer(km: Double?): String = if (km != null) "${km.roundToInt()} km" else "—"
 
 private fun formatDurationMin(min: Int?): String = when {
     min == null -> "—"
     min >= 60 -> "${min / 60}h ${min % 60}m"
     else -> "$min 分钟"
-}
-
-private fun downsampleTrack(points: List<TripTrackPoint>, maxPoints: Int): List<TripTrackPoint> {
-    if (points.size <= maxPoints || maxPoints < 2) return points
-    val step = (points.size - 1).toDouble() / (maxPoints - 1)
-    return List(maxPoints) { idx ->
-        points[(idx * step).roundToInt().coerceIn(0, points.lastIndex)]
-    }
 }
