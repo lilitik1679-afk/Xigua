@@ -79,10 +79,16 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        // 只有用户真正打开界面才预热连接与大图，并回前台刷新车况；桌面小组件的后台唤醒不走这里。
+        // 只有用户真正打开界面才预热连接与大图，并回前台静默刷新与启动前台保鲜；桌面小组件的后台唤醒不走这里。
         val app = RuiXingApp.from(this)
         app.warmUpForForeground()
         app.vehicleRepository.onAppForeground()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // 退到后台立即停止前台静默保鲜轮询，避免后台空转耗电与无效云端请求。
+        RuiXingApp.from(this).vehicleRepository.onAppBackground()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -59,12 +59,22 @@ class RuiXingApp : Application() {
     }
 
     private val warmedUp = AtomicBoolean(false)
+    private val networkWarmedUp = AtomicBoolean(false)
+
+    /** 桌面小组件点击控车时按需异步预热 TLS 连接池（不解码主页大图，零主线程阻塞）。 */
+    fun warmUpControlConnectionAsync() {
+        if (!networkWarmedUp.compareAndSet(false, true)) return
+        appScope.launch {
+            runCatching { cherySdk.warmup() }
+        }
+    }
 
     /**
      * 仅在用户真正打开界面时预热奇瑞 TLS 连接池与实车图缓存。
      * 桌面小组件在后台唤醒进程时不走这里，避免无谓的大图解码和连接预热。
      */
     fun warmUpForForeground() {
+        warmUpControlConnectionAsync()
         if (!warmedUp.compareAndSet(false, true)) return
         appScope.launch {
             runCatching {
@@ -79,9 +89,6 @@ class RuiXingApp : Application() {
                 RuiCarBitmapCache.preload(this@RuiXingApp, model, settings.carPaint, isWidget = false)
                 RuiCarBitmapCache.preload(this@RuiXingApp, model, settings.carPaint, isWidget = true)
             }
-        }
-        appScope.launch {
-            runCatching { cherySdk.warmup() }
         }
     }
 

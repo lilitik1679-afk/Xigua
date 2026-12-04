@@ -2,6 +2,7 @@ package com.example.ruichekong.data
 
 import androidx.compose.runtime.Immutable
 import com.chery.sdk.MessagePage
+import com.chery.sdk.json.StrictJson
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -81,8 +82,9 @@ internal fun mapSdkMessagePage(
         NotificationCategory.OperateLog -> "远程控车"
     }
     val items = page.items.mapIndexed { idx, msg ->
-        val cleanTitle = redactNotificationPii(msg.title ?: msg.content ?: defaultTitle)
-        val cleanContent = redactNotificationPii(msg.content ?: msg.title ?: defaultTitle)
+        val cleanTitle = sanitizeNotificationText(msg.title ?: msg.content ?: defaultTitle, preserveLineBreaks = false)
+        val rawBody = msg.content
+        val cleanContent = cleanNotificationBody(rawBody, fallbackTitle = cleanTitle.ifBlank { defaultTitle })
         val rawId = msg.id?.trim().orEmpty()
         val effectiveId = rawId.ifEmpty { "${category.name.lowercase(Locale.ROOT)}_p${page.pageNum}_$idx" }
         RuiNotificationItem(
@@ -237,6 +239,174 @@ data class AirStatusCabinHints(
 
 private val MASK_VIN_REGEX = Regex("\\b([A-HJ-NPR-Z0-9]{4})[A-HJ-NPR-Z0-9]{9}([A-HJ-NPR-Z0-9]{4})\\b")
 private val MASK_PHONE_REGEX = Regex("(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)")
+private val HTML_DOCTYPE_REGEX = Regex("(?i)<!DOCTYPE[^>]*>")
+private val HTML_COMMENT_REGEX = Regex("<!--[\\s\\S]*?-->")
+private val HTML_NON_TEXT_BLOCK_REGEX = Regex(
+    "(?is)<(style|script|head|title|noscript|svg|iframe|object)\\b[^>]*>[\\s\\S]*?</\\1\\s*>",
+)
+private val HTML_BR_REGEX = Regex("(?i)<br\\s*/?>")
+private val HTML_LI_OPEN_REGEX = Regex("(?i)<li\\b[^>]*>")
+private val HTML_BLOCK_TAG_REGEX = Regex(
+    "(?i)</?(p|div|section|article|header|footer|main|aside|blockquote|pre|tr|table|thead|tbody|h[1-6]|hr|li)\\b[^>]*>",
+)
+private val HTML_TABLE_CELL_END_REGEX = Regex("(?i)</t[dh]\\s*>")
+private val HTML_ANY_TAG_REGEX = Regex("<[a-zA-Z!/][^>]*>")
+private val HTML_TRUNCATED_TAG_REGEX = Regex("<[a-zA-Z!/][^>\\n]*$")
+private val HTML_IMG_TAG_REGEX = Regex("(?i)<img\\b|&lt;img\\b")
+private val HTML_NUMERIC_ENTITY_REGEX = Regex("&#(x[0-9a-fA-F]{1,6}|[0-9]{1,7});")
+private val ZERO_WIDTH_REGEX = Regex("[\\u200B-\\u200D\\uFEFF]")
+private val HORIZONTAL_SPACES_REGEX = Regex("[ \\t]+")
+private val MULTI_NEWLINES_REGEX = Regex("\\n{3,}")
+private val SURROGATE_EMOJI_REGEX = Regex("[\\uD83C-\\uDBFF][\\uDC00-\\uDFFF]")
+
+private val JSON_READABLE_TEXT_KEYS = listOf(
+    "content",
+    "msgContent",
+    "messageContent",
+    "noticeContent",
+    "text",
+    "summary",
+    "desc",
+    "description",
+    "body",
+    "message",
+    "title",
+    "msgTitle",
+    "subTitle",
+)
+
+private fun decodeHtmlEntitiesOnce(input: String): String {
+    if (!input.contains('&')) return input
+    val withNumeric = HTML_NUMERIC_ENTITY_REGEX.replace(input) { match ->
+        val raw = match.groupValues[1]
+        val codePoint = if (raw.startsWith("x", ignoreCase = true)) {
+            raw.substring(1).toIntOrNull(16)
+        } else {
+            raw.toIntOrNull(10)
+        } ?: return@replace ""
+        when {
+            codePoint == 0xA0 -> " "
+            codePoint == 0x09 || codePoint == 0x0A || codePoint == 0x0D -> codePoint.toChar().toString()
+            codePoint in 0x20..0xFFFF -> codePoint.toChar().toString()
+            else -> ""
+        }
+    }
+    return withNumeric
+        .replace("&nbsp;", " ", ignoreCase = true)
+        .replace("&ensp;", " ", ignoreCase = true)
+        .replace("&emsp;", " ", ignoreCase = true)
+        .replace("&lt;", "<", ignoreCase = true)
+        .replace("&gt;", ">", ignoreCase = true)
+        .replace("&quot;", "\"", ignoreCase = true)
+        .replace("&apos;", "'", ignoreCase = true)
+        .replace("&ldquo;", "“", ignoreCase = true)
+        .replace("&rdquo;", "”", ignoreCase = true)
+        .replace("&lsquo;", "‘", ignoreCase = true)
+        .replace("&rsquo;", "’", ignoreCase = true)
+        .replace("&mdash;", "—", ignoreCase = true)
+        .replace("&ndash;", "–", ignoreCase = true)
+        .replace("&hellip;", "…", ignoreCase = true)
+        .replace("&middot;", "·", ignoreCase = true)
+        .replace("&copy;", "©", ignoreCase = true)
+        .replace("&times;", "×", ignoreCase = true)
+        .replace("&amp;", "&", ignoreCase = true)
+}
+
+private fun extractReadableTextFromJsonString(raw: String): String? {
+    val trimmed = raw.trim()
+    val looksLikeJson = (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+        (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    if (!looksLikeJson) return null
+    val parsed = runCatching { StrictJson.parse(trimmed) }.getOrNull() ?: return null
+    val chunks = LinkedHashSet<String>()
+    fun walk(node: Any?, depth: Int) {
+        if (node == null || depth > 5) return
+        when (node) {
+            is Map<*, *> -> {
+                for (key in JSON_READABLE_TEXT_KEYS) {
+                    val v = node[key] ?: continue
+                    if (v is String) {
+                        val t = v.trim()
+                        if (t.isNotEmpty() && !t.equals("null", ignoreCase = true) && !t.startsWith("http://") && !t.startsWith("https://")) {
+                            chunks += t
+                        }
+                    } else if (v is Map<*, *> || v is Iterable<*>) {
+                        walk(v, depth + 1)
+                    }
+                }
+                if (chunks.isEmpty()) {
+                    for ((k, v) in node) {
+                        val kl = k?.toString()?.lowercase(Locale.ROOT).orEmpty()
+                        if (kl in setOf("data", "detail", "item", "items", "list", "children", "nodes", "blocks")) {
+                            walk(v, depth + 1)
+                        }
+                    }
+                }
+            }
+            is Iterable<*> -> {
+                for (entry in node) {
+                    walk(entry, depth + 1)
+                }
+            }
+        }
+    }
+    walk(parsed, 0)
+    return chunks.takeIf { it.isNotEmpty() }?.joinToString("\n")
+}
+
+/**
+ * 清洗奇瑞官方消息中的富文本 HTML、CSS `<style>`、脚本 `<script>`、转义实体与 JSON 封装代码，
+ * 输出干净可读的纯文本，并继续做手机号与 17 位 VIN 脱敏。
+ */
+internal fun sanitizeNotificationText(
+    raw: String,
+    preserveLineBreaks: Boolean = true,
+): String {
+    if (raw.isBlank()) return ""
+    var text = extractReadableTextFromJsonString(raw) ?: raw
+    // 两轮实体解码兼容 CMS 双重转义（如 &amp;lt;p&amp;gt; / &amp;nbsp;）
+    text = decodeHtmlEntitiesOnce(decodeHtmlEntitiesOnce(text))
+    text = HTML_DOCTYPE_REGEX.replace(text, "")
+    text = HTML_COMMENT_REGEX.replace(text, "")
+    text = HTML_NON_TEXT_BLOCK_REGEX.replace(text, "")
+    text = HTML_BR_REGEX.replace(text, "\n")
+    text = HTML_LI_OPEN_REGEX.replace(text, "\n• ")
+    text = HTML_BLOCK_TAG_REGEX.replace(text, "\n")
+    text = HTML_TABLE_CELL_END_REGEX.replace(text, " ")
+    text = HTML_ANY_TAG_REGEX.replace(text, "")
+    text = HTML_TRUNCATED_TAG_REGEX.replace(text, "")
+    text = decodeHtmlEntitiesOnce(text)
+    text = ZERO_WIDTH_REGEX.replace(text, "")
+        .replace('\u00A0', ' ')
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+    text = SURROGATE_EMOJI_REGEX.replace(text, "")
+
+    text = if (preserveLineBreaks) {
+        val cleanedLines = text.split('\n').map { line ->
+            HORIZONTAL_SPACES_REGEX.replace(line, " ").trim()
+        }
+        MULTI_NEWLINES_REGEX.replace(cleanedLines.joinToString("\n"), "\n\n").trim()
+    } else {
+        text.replace('\n', ' ')
+            .let { HORIZONTAL_SPACES_REGEX.replace(it, " ") }
+            .trim()
+    }
+    return redactNotificationPii(text)
+}
+
+internal fun cleanNotificationBody(
+    rawContent: String?,
+    fallbackTitle: String,
+): String {
+    if (rawContent.isNullOrBlank()) return redactNotificationPii(fallbackTitle)
+    val cleaned = sanitizeNotificationText(rawContent, preserveLineBreaks = true)
+    if (cleaned.isNotBlank()) return cleaned
+    if (HTML_IMG_TAG_REGEX.containsMatchIn(rawContent)) {
+        return "图文通知（含图片排版内容）"
+    }
+    return redactNotificationPii(fallbackTitle)
+}
 
 internal fun redactNotificationPii(raw: String): String {
     if (raw.isBlank()) return ""
@@ -451,15 +621,15 @@ fun parseTspMessages(payload: Any?): List<RuiNotificationItem> {
         )
         if (rawTitle == null && rawContent == null) return@mapIndexedNotNull null
         val id = firstString(row, "id", "msgId", "messageId", "tspMsgId", "recordId") ?: "tsp_$idx"
-        val title = redactNotificationPii(rawTitle ?: "车辆提醒")
-        val content = redactNotificationPii(rawContent ?: rawTitle.orEmpty())
+        val title = sanitizeNotificationText(rawTitle ?: "车辆提醒", preserveLineBreaks = false).ifBlank { "车辆提醒" }
+        val content = cleanNotificationBody(rawContent, fallbackTitle = title)
         val time = formatNotificationTime(
             row["createTime"] ?: row["sendTime"] ?: row["pushTime"] ?: row["alarmTime"] ?: row["time"] ?: row["gmtCreate"],
         )
         val isRead = parseReadFlag(row, defaultRead = true)
         val tag = firstString(row, "typeName", "msgTypeName", "levelName", "alarmTypeName")
-            ?.let(::redactNotificationPii)
-            ?.takeIf { it != title && it.length <= 10 }
+            ?.let { sanitizeNotificationText(it, preserveLineBreaks = false) }
+            ?.takeIf { it.isNotBlank() && it != title && it.length <= 10 }
         RuiNotificationItem(
             id = id,
             category = NotificationCategory.VehicleAlert,
@@ -515,15 +685,15 @@ fun parseInboxMessages(payload: Any?): List<RuiNotificationItem> {
         )
         if (rawTitle == null && rawContent == null) return@mapIndexedNotNull null
         val id = firstString(row, "id", "messageId", "msgId", "noticeId", "userMessageId", "messageTypeCode") ?: "inbox_$idx"
-        val title = redactNotificationPii(rawTitle ?: "官方通知")
-        val content = redactNotificationPii(rawContent ?: rawTitle.orEmpty())
+        val title = sanitizeNotificationText(rawTitle ?: "官方通知", preserveLineBreaks = false).ifBlank { "官方通知" }
+        val content = cleanNotificationBody(rawContent, fallbackTitle = title)
         val time = formatNotificationTime(
             row["createTime"] ?: row["sendTime"] ?: row["publishTime"] ?: row["pushTime"] ?: row["time"] ?: row["gmtCreate"],
         )
         val isRead = parseReadFlag(row, defaultRead = true)
         val tag = firstString(row, "messageTypeName", "categoryName", "msgTypeName", "typeName", "senderName", "tag")
-            ?.let(::redactNotificationPii)
-            ?.takeIf { it != title && it.length <= 10 }
+            ?.let { sanitizeNotificationText(it, preserveLineBreaks = false) }
+            ?.takeIf { it.isNotBlank() && it != title && it.length <= 10 }
         RuiNotificationItem(
             id = id,
             category = NotificationCategory.Inbox,
@@ -575,10 +745,10 @@ fun parseCarOperateRecords(payload: Any?): List<RuiNotificationItem> {
             else -> redactNotificationPii(rawResult).take(10)
         }
         val operator = firstString(row, "operator", "userName", "nickName", "mobile", "phone", "operateUser")
-            ?.let(::redactNotificationPii)
+            ?.let { sanitizeNotificationText(it, preserveLineBreaks = false) }
         val detailDesc = firstString(row, "operateDesc", "desc", "remark", "failReason", "message")
-            ?.let(::redactNotificationPii)
-            ?.takeIf { it != opName }
+            ?.let { sanitizeNotificationText(it, preserveLineBreaks = true) }
+            ?.takeIf { it.isNotBlank() && it != opName }
         val content = buildString {
             if (!detailDesc.isNullOrBlank()) append(detailDesc)
             if (!operator.isNullOrBlank()) {

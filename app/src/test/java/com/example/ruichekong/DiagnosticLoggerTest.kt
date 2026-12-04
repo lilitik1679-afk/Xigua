@@ -363,12 +363,13 @@ class DiagnosticLoggerTest {
         assertEquals("rm_secret_999", case3.roomId)
         assertEquals(listOf("webrtc://", "https://"), case3.detectedProtocols)
 
-        // 报告中保留字段名、协议头、脱敏后 VIN 与权限节点
+        // 报告中保留字段名、协议头、脱敏后 VIN 与明确千里眼权限节点（普通哨兵权限不混计为千里眼权限）
         assertTrue(case3.reportText.contains("webrtc://***?keys=[token,sig,key]"))
         assertTrue(case3.reportText.contains("https://***?keys=[token]"))
         assertTrue(case3.reportText.contains("roomId: [PRESENT len=13]"))
         assertTrue(case3.reportText.contains("ctlEagleEye"))
-        assertTrue(case3.reportText.contains("ctlSentinel"))
+        assertTrue(case3.eyePermsSummary.contains("matched=1"))
+        assertTrue(case3.eyePermsSummary.contains("sentinelOnly=1"))
         assertFalse(case3.reportText.contains("ctlDoorLock"))
 
         // 严禁任何明文敏感信息进入可复制报告
@@ -426,7 +427,7 @@ class DiagnosticLoggerTest {
         assertEquals(EagleEyeVerdict.MissingParams, missingTuserReport.verdict)
         assertTrue(missingTuserReport.reportText.contains("tspUserInfo.tuserId(len=12)"))
         assertTrue(missingTuserReport.reportText.contains("A00471"))
-        assertTrue(missingTuserReport.reportText.contains("sentinelStatus"))
+        assertTrue(missingTuserReport.reportText.contains("1) 哨兵状态"))
         assertTrue(missingTuserReport.reportText.contains("rncStatus"))
         assertFalse(missingTuserReport.reportText.contains("TUSER_999000"))
         assertFalse(missingTuserReport.reportText.contains("DTSP_UID_777222"))
@@ -458,5 +459,104 @@ class DiagnosticLoggerTest {
         assertTrue(fallbackSuccessReport.reportText.contains("webrtc://***?keys=[sig]"))
         assertFalse(fallbackSuccessReport.reportText.contains("rm_v2_secret"))
         assertFalse(fallbackSuccessReport.reportText.contains("s999"))
+    }
+
+    @Test
+    fun eagleEyeReadOnlySampleSeparatesFourSectionsAndStaysUnconfirmed() {
+        // 真实脱敏样例回归：风云 A9L (LNNA*********2165, NTSP_V3 raw=0)
+        val thirtyNineReadOnlyPerms = (1..39).map { i ->
+            PermissionNode(code = "V_C_202$i", id = "202$i", pid = "202", text = "只读车况项$i")
+        }
+        val sampleReport = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = emptyList(),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult(
+                    "readonly(sbxDetail)",
+                    Result.failure(BusinessRejectedException("A00567", "渠道ID为空", "/ast/v1/sbx/box/detail")),
+                ),
+            ),
+            permissionsResult = Result.success(thirtyNineReadOnlyPerms),
+            sentinelStatusResult = Result.success(mapOf("vin" to "LNNA*********2165", "switchStatus" to "0")),
+            rncStatusResult = Result.failure(BusinessRejectedException("A00471", "TuserID为空", "/ast/v1/rnc/status")),
+        )
+
+        // 1. 本例总状态必须为「千里眼未确认」，绝不是 Ready 或 MissingParams
+        assertEquals(EagleEyeVerdict.Unconfirmed, sampleReport.verdict)
+        assertEquals("千里眼未确认", sampleReport.verdict.label)
+
+        // 2. 四项分开显示：哨兵状态 / RNC-哨兵盒查询 / 千里眼明确权限 / 视频链路是否验证
+        assertTrue(sampleReport.reportText.contains("1) 哨兵状态 (/asd/v1/sub/sentinel):"))
+        assertTrue(sampleReport.reportText.contains("2) RNC/哨兵盒查询:"))
+        assertTrue(sampleReport.reportText.contains("3) 千里眼明确权限 (权限树筛选):"))
+        assertTrue(sampleReport.reportText.contains("4) 视频链路是否验证:"))
+
+        // 3. 分别保留 A00471（rncStatus）和 A00567（sbxDetail），且未申请房间显示「视频链路未测试」
+        assertTrue(sampleReport.sentinelStatusSummary.contains("switchStatus"))
+        assertTrue(sampleReport.rncAndSbxSummary.contains("A00471"))
+        assertTrue(sampleReport.rncAndSbxSummary.contains("TuserID为空"))
+        assertTrue(sampleReport.rncAndSbxSummary.contains("A00567"))
+        assertTrue(sampleReport.rncAndSbxSummary.contains("渠道ID为空"))
+        assertTrue(sampleReport.verdictDetail.contains("A00471"))
+        assertTrue(sampleReport.verdictDetail.contains("A00567"))
+        assertTrue(sampleReport.eyePermsSummary.contains("totalPerms=39"))
+        assertTrue(sampleReport.eyePermsSummary.contains("matched=0"))
+        assertTrue(sampleReport.videoLinkSummary.contains("视频链路未测试"))
+        assertTrue(sampleReport.reportText.contains("视频链路未测试"))
+
+        // 4. 负向回归 A：仅命中「哨兵」词，不能计入千里眼明确权限，也不能显示 Ready
+        val sentinelKeywordOnly = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = emptyList(),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult(
+                    "readonly(sbxDetail)",
+                    Result.failure(BusinessRejectedException("A00567", "渠道ID为空", "/ast/v1/sbx/box/detail")),
+                ),
+            ),
+            permissionsResult = Result.success(
+                listOf(PermissionNode(code = "ctlSentinel", id = "214", pid = "0", text = "哨兵模式")),
+            ),
+            sentinelStatusResult = Result.success(mapOf("switchStatus" to "1")),
+            rncStatusResult = Result.failure(BusinessRejectedException("A00471", "TuserID为空", "/ast/v1/rnc/status")),
+        )
+        assertEquals(EagleEyeVerdict.Unconfirmed, sentinelKeywordOnly.verdict)
+        assertTrue(sentinelKeywordOnly.eyePermsSummary.contains("matched=0"))
+        assertTrue(sentinelKeywordOnly.videoLinkSummary.contains("视频链路未测试"))
+
+        // 5. 负向回归 B：仅哨兵盒详情 sbxDetail 成功（未申请房间），也不能显示 Ready
+        val sbxOnlyOk = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = emptyList(),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult("readonly(sbxDetail)", Result.success(mapOf("boxOnline" to 1))),
+            ),
+            permissionsResult = Result.success(emptyList()),
+            sentinelStatusResult = Result.success(mapOf("switchStatus" to "0")),
+            rncStatusResult = Result.success(mapOf("rncState" to 1)),
+        )
+        assertEquals(EagleEyeVerdict.Unconfirmed, sbxOnlyOk.verdict)
+        assertTrue(sbxOnlyOk.videoLinkSummary.contains("视频链路未测试"))
+
+        // 6. 负向回归 C：即便命中明确千里眼权限，只要未申请房间，依然必须显示「千里眼未确认」与「视频链路未测试」
+        val explicitPermNoRoom = buildEagleEyeProbeReport(
+            vehicleMasked = "LNNA*********2165",
+            platformLabel = "NTSP_V3(raw=0)",
+            roomAttempts = emptyList(),
+            sbxAttempts = listOf(
+                EagleEyeAttemptResult("readonly(sbxDetail)", Result.success(mapOf("boxOnline" to 1))),
+            ),
+            permissionsResult = Result.success(
+                listOf(PermissionNode(code = "ctlEagleEye", id = "215", pid = "0", text = "千里眼")),
+            ),
+            sentinelStatusResult = Result.success(mapOf("switchStatus" to "0")),
+            rncStatusResult = Result.success(mapOf("rncState" to 1)),
+        )
+        assertEquals(EagleEyeVerdict.Unconfirmed, explicitPermNoRoom.verdict)
+        assertTrue(explicitPermNoRoom.eyePermsSummary.contains("matched=1"))
+        assertTrue(explicitPermNoRoom.videoLinkSummary.contains("视频链路未测试"))
     }
 }

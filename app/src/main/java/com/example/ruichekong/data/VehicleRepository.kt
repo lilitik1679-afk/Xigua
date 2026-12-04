@@ -95,6 +95,11 @@ class VehicleRepository(
     private var activeControlJob: Job? = null
     private var loggingOut = false
     private var widgetUpdateJob: Job? = null
+    private var foregroundAutoRefreshJob: Job? = null
+    @Volatile
+    private var isAppInForeground = false
+    @Volatile
+    private var rateLimitCooldownUntilMs = 0L
     @Volatile
     private var lastCloudRefreshAtMs = 0L
     private val enrichedDetailVinKeys = ConcurrentHashMap.newKeySet<String>()
@@ -459,7 +464,8 @@ class VehicleRepository(
      */
     fun initialize(autoRefreshCloud: Boolean = false) {
         appScope.launch {
-            val settings = preferencesStore.loadSettings()
+            val bundle = preferencesStore.loadColdStartBundle()
+            val settings = bundle.settings
             val session = cherySdk.session
             val loggedIn = session.hasNtspSdk ||
                 session.appAccessToken.isNotBlank() ||
@@ -467,7 +473,7 @@ class VehicleRepository(
                 session.hasZhiyun
 
             if (loggedIn) {
-                val cachedVehicle = preferencesStore.loadSelectedVehicle()
+                val cachedVehicle = bundle.selectedVehicle
                 diagnosticLogger.info(
                     "INIT",
                     "loggedIn=true hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} cached=${cachedVehicle?.let(::describeVehicleForLog)}",
@@ -476,8 +482,8 @@ class VehicleRepository(
                     cherySdk.registerVehicle(cachedVehicle)
                     preloadVehicleArtwork(cachedVehicle, settings)
                 }
-                val cachedState = preferencesStore.loadLastVehicleState()?.let(::sanitizeVehicleState)
-                val cachedPermissions = preferencesStore.loadLastPermissions()
+                val cachedState = bundle.lastState?.let(::sanitizeVehicleState)
+                val cachedPermissions = bundle.lastPermissions
                 val initialSdkCaps = cachedVehicle?.let { cherySdk.resolveCapabilities(it, cachedPermissions, cachedState) }
                 val initialPowertrain = cachedState?.let { detectPowertrain(it, cachedPermissions, cachedVehicle) }
                     ?: inferPowertrainHintFromVehicle(cachedVehicle, PowertrainType.ICE)
@@ -530,8 +536,9 @@ class VehicleRepository(
         }
     }
 
-    /** 应用回到前台：用极速缓存刷新车况，15 秒内不重复；同时自检小组件后台同步链。 */
+    /** 应用回到前台：静默刷新车况并启动前台自适应静默保鲜（充电中 30s / 活动态 45s / 停放态 90s），同时自检小组件同步链。 */
     fun onAppForeground() {
+        isAppInForeground = true
         appScope.launch {
             val ui = _uiState.first { it.isInitialized }
             if (!ui.isLoggedIn || ui.isDemoMode) return@launch
@@ -541,9 +548,51 @@ class VehicleRepository(
                 probeZhiyunControlMenuAsync(v)
                 probeZhiyunUserInfoAsync(v)
             }
-            if (SystemClock.elapsedRealtime() - lastCloudRefreshAtMs < 15_000L) return@launch
-            refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = ui.selectedVehicle == null)
-            RuiWidgetScheduler.syncSchedule(context, _uiState.value.settings)
+            val syncMeta = preferencesStore.loadSyncMeta()
+            if (syncMeta.rateLimitUntilMs > rateLimitCooldownUntilMs) {
+                rateLimitCooldownUntilMs = syncMeta.rateLimitUntilMs
+            }
+            val nowMs = System.currentTimeMillis()
+            if (nowMs >= rateLimitCooldownUntilMs && SystemClock.elapsedRealtime() - lastCloudRefreshAtMs >= 15_000L) {
+                refreshFromCloud(mode = CacheMode.FAST, refreshVehiclesFirst = ui.selectedVehicle == null, silent = true)
+            }
+            val latest = _uiState.value
+            val charging = latest.powertrain != PowertrainType.ICE && latest.vehicleState?.isCharging == true
+            RuiWidgetScheduler.syncSchedule(context, latest.settings, isCharging = charging)
+            if (isAppInForeground) {
+                startForegroundAutoRefresh()
+            }
+        }
+    }
+
+    /** 应用退到后台：立即停止前台静默保鲜轮询，并将充电状态同步到桌面小组件后台闹钟调度。 */
+    fun onAppBackground() {
+        isAppInForeground = false
+        foregroundAutoRefreshJob?.cancel()
+        foregroundAutoRefreshJob = null
+        val snap = _uiState.value
+        if (snap.isInitialized && snap.isLoggedIn && !snap.isDemoMode) {
+            val charging = snap.powertrain != PowertrainType.ICE && snap.vehicleState?.isCharging == true
+            RuiWidgetScheduler.syncSchedule(context, snap.settings, isCharging = charging)
+        }
+    }
+
+    private fun startForegroundAutoRefresh() {
+        foregroundAutoRefreshJob?.cancel()
+        foregroundAutoRefreshJob = appScope.launch {
+            while (isAppInForeground) {
+                val snap = _uiState.value
+                val intervalMs = resolveForegroundSilentRefreshIntervalMs(snap.vehicleState, snap.powertrain)
+                delay(intervalMs)
+                if (!isAppInForeground) break
+                val cur = _uiState.value
+                if (!cur.isLoggedIn || cur.isDemoMode || cur.selectedVehicle == null) continue
+                if (cur.controlProgress.inProgress || cur.isRefreshing) continue
+                val nowMs = System.currentTimeMillis()
+                if (nowMs < rateLimitCooldownUntilMs) continue
+                if (SystemClock.elapsedRealtime() - lastCloudRefreshAtMs < 20_000L) continue
+                refreshFromCloud(mode = CacheMode.LIVE, refreshVehiclesFirst = false, silent = true)
+            }
         }
     }
 
@@ -809,6 +858,9 @@ class VehicleRepository(
                 probedAirStatusVinKeys.clear()
                 airHintsByVin.clear()
                 lastUnreadCheckAtMs = 0L
+                rateLimitCooldownUntilMs = 0L
+                foregroundAutoRefreshJob?.cancel()
+                foregroundAutoRefreshJob = null
                 _notifications.value = NotificationCenterState()
                 activeControlJob?.cancelAndJoin()
                 _uiState.update {
@@ -953,9 +1005,15 @@ class VehicleRepository(
         }
     }
 
-    private suspend fun refreshFromCloud(mode: CacheMode, refreshVehiclesFirst: Boolean): String? {
+    private suspend fun refreshFromCloud(
+        mode: CacheMode,
+        refreshVehiclesFirst: Boolean,
+        silent: Boolean = false,
+    ): String? {
         lastCloudRefreshAtMs = SystemClock.elapsedRealtime()
-        _uiState.update { it.copy(isRefreshing = true, bannerMessage = null) }
+        if (!silent) {
+            _uiState.update { it.copy(isRefreshing = true, bannerMessage = null) }
+        }
         try {
             var vehicles = _uiState.value.vehicles
             var selected = _uiState.value.selectedVehicle
@@ -988,7 +1046,7 @@ class VehicleRepository(
                         isRefreshing = false,
                         vehicles = vehicles,
                         selectedVehicle = null,
-                        bannerMessage = message,
+                        bannerMessage = if (silent) it.bannerMessage else message,
                     )
                 }
                 return message
@@ -996,19 +1054,26 @@ class VehicleRepository(
             enrichVehicleModelFromDetailAsync(target)
             probeZhiyunControlMenuAsync(target)
             probeZhiyunUserInfoAsync(target)
-            diagnosticLogger.info(
-                "SYNC",
-                "getVehicleOverview start mode=${mode.name} ${describeVehicleForLog(target)} includeLoc=${_uiState.value.settings.includeLocation}",
-            )
+            if (!silent) {
+                diagnosticLogger.info(
+                    "SYNC",
+                    "getVehicleOverview start mode=${mode.name} ${describeVehicleForLog(target)} includeLoc=${_uiState.value.settings.includeLocation}",
+                )
+            }
 
-            val settings = _uiState.value.settings
+            val preSnap = _uiState.value
+            val settings = preSnap.settings
+            val sameVehicleBefore = preSnap.selectedVehicle?.vinKey == target.vinKey
+            val supportsPerms = target.platform == PlatformKind.NTSP_V3 ||
+                target.platform == PlatformKind.LEGACY_TSP_V2 ||
+                target.platform == PlatformKind.ZHIYUN_V0300
+            // 静默保鲜且同车已有权限树时仅拉车况快照（减半上游请求），避免无意义的权限树重复请求
+            val shouldFetchPermissions = supportsPerms && (!silent || !sameVehicleBefore || preSnap.permissions.isEmpty())
             val overview = cherySdk.getVehicleOverview(
                 vin = target.vin,
                 mode = mode,
                 includeLocation = settings.includeLocation,
-                includePermissions = target.platform == PlatformKind.NTSP_V3 ||
-                    target.platform == PlatformKind.LEGACY_TSP_V2 ||
-                    target.platform == PlatformKind.ZHIYUN_V0300,
+                includePermissions = shouldFetchPermissions,
                 includeExtensions = emptyList(),
             )
             val stateErr = overview.errors["state"]
@@ -1056,13 +1121,18 @@ class VehicleRepository(
                     effectiveErr is TransportException -> "奇瑞云端响应超时，请切换网络或稍后下拉重试"
                     else -> "暂时无法刷新车况，请稍后再试"
                 }
+                if (effectiveErr is RateLimitException) {
+                    val until = System.currentTimeMillis() + effectiveErr.retryAfterMs.coerceAtLeast(60_000L)
+                    rateLimitCooldownUntilMs = until
+                    preferencesStore.recordRateLimitUntil(until)
+                }
                 diagnosticLogger.warn(
                     "SYNC",
-                    "getVehicleOverview partial/state-failed vin=${target.vinMasked} permsFetched=$permsFetched perms=${effectivePermissions.size} err=${RuiLogSanitizer.describeThrowable(effectiveErr)}",
+                    "getVehicleOverview partial/state-failed silent=$silent vin=${target.vinMasked} permsFetched=$permsFetched perms=${effectivePermissions.size} err=${RuiLogSanitizer.describeThrowable(effectiveErr)}",
                 )
                 _uiState.update {
                     it.copy(
-                        isRefreshing = false,
+                        isRefreshing = if (silent) it.isRefreshing else false,
                         vehicles = vehicles,
                         selectedVehicle = target,
                         permissions = effectivePermissions,
@@ -1081,7 +1151,7 @@ class VehicleRepository(
                         ),
                         rateLimitRemainingSec = (effectiveErr as? RateLimitException)?.retryAfterMs?.div(1000L)
                             ?: it.rateLimitRemainingSec,
-                        bannerMessage = message,
+                        bannerMessage = if (silent) it.bannerMessage else message,
                     )
                 }
                 if (permsFetched && !keepExistingPerms) {
@@ -1150,10 +1220,12 @@ class VehicleRepository(
                     v
                 }
             }
+            val prevCharging = curSnap.powertrain != PowertrainType.ICE && curSnap.vehicleState?.isCharging == true
+            val nowCharging = pt != PowertrainType.ICE && state.isCharging
             val cachedAirHints = airHintsByVin[latestTarget.vinKey]
             _uiState.update {
                 it.copy(
-                    isRefreshing = false,
+                    isRefreshing = if (silent) it.isRefreshing else false,
                     vehicles = latestVehicles,
                     selectedVehicle = latestTarget,
                     vehicleState = state,
@@ -1176,6 +1248,8 @@ class VehicleRepository(
                     controlCapabilities = controlCaps,
                 )
             }
+            rateLimitCooldownUntilMs = 0L
+            preferencesStore.clearRateLimit()
             if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && !permsFetched && effectivePermissions.isEmpty()) {
                 probeLegacyV2PermissionsAsync(latestTarget)
             }
@@ -1189,28 +1263,38 @@ class VehicleRepository(
                 isDemo = false,
                 permissions = effectivePermissions,
             )
-            val errorMapSummary = overview.errors.mapValues { (_, err) -> RuiLogSanitizer.describeThrowable(err) }
-            diagnosticLogger.info(
-                "SYNC",
-                "getVehicleOverview ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} permsFetched=$permsFetched permsErr=${permsErr?.javaClass?.simpleName ?: "ok"} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} overviewErr=${RuiLogSanitizer.sanitizePayload(errorMapSummary, maxChars = 400)}",
-            )
-            diagnosticLogger.info(
-                "SDK_CAPS",
-                "vin=${latestTarget.vinMasked} summary=${RuiLogSanitizer.sanitizePayload(sdkCaps.toSummaryMap(), maxChars = 900)}",
-            )
-            if (effectivePermissions.isNotEmpty()) {
-                val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
-                diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [$permSummary]")
-            } else if (latestTarget.platform == PlatformKind.NTSP_V3 || latestTarget.platform == PlatformKind.LEGACY_TSP_V2) {
-                diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [] (empty)")
+            if (nowCharging != prevCharging) {
+                RuiWidgetScheduler.syncSchedule(context, settings, isCharging = nowCharging)
             }
-            if (state.rawRedacted.isNotEmpty()) {
-                val sanitizedRaw = RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)
-                val prevRaw = lastRawStatePayloadByVin.put(latestTarget.vinKey, sanitizedRaw)
-                if (prevRaw == sanitizedRaw) {
-                    diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} unchanged")
-                } else {
-                    diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} raw=$sanitizedRaw")
+            val errorMapSummary = overview.errors.mapValues { (_, err) -> RuiLogSanitizer.describeThrowable(err) }
+            if (silent) {
+                diagnosticLogger.info(
+                    "SYNC_SILENT",
+                    "ok vin=${latestTarget.vinMasked} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} remMin=${state.remainingChargeMin} lock=${state.doorLocked} dataTime=${state.dataTime}",
+                )
+            } else {
+                diagnosticLogger.info(
+                    "SYNC",
+                    "getVehicleOverview ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} permsFetched=$permsFetched permsErr=${permsErr?.javaClass?.simpleName ?: "ok"} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} overviewErr=${RuiLogSanitizer.sanitizePayload(errorMapSummary, maxChars = 400)}",
+                )
+                diagnosticLogger.info(
+                    "SDK_CAPS",
+                    "vin=${latestTarget.vinMasked} summary=${RuiLogSanitizer.sanitizePayload(sdkCaps.toSummaryMap(), maxChars = 900)}",
+                )
+                if (effectivePermissions.isNotEmpty()) {
+                    val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
+                    diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [$permSummary]")
+                } else if (latestTarget.platform == PlatformKind.NTSP_V3 || latestTarget.platform == PlatformKind.LEGACY_TSP_V2) {
+                    diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [] (empty)")
+                }
+                if (state.rawRedacted.isNotEmpty()) {
+                    val sanitizedRaw = RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)
+                    val prevRaw = lastRawStatePayloadByVin.put(latestTarget.vinKey, sanitizedRaw)
+                    if (prevRaw == sanitizedRaw) {
+                        diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} unchanged")
+                    } else {
+                        diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} raw=$sanitizedRaw")
+                    }
                 }
             }
             RuiCarWidgetUpdater.requestUpdate(context)
@@ -1218,13 +1302,25 @@ class VehicleRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (e is RateLimitException) {
+                val until = System.currentTimeMillis() + e.retryAfterMs.coerceAtLeast(60_000L)
+                rateLimitCooldownUntilMs = until
+                preferencesStore.recordRateLimitUntil(until)
+            }
             val currentTarget = _uiState.value.selectedVehicle
             val isLegacyAuthMissing = e.message?.contains("attachLegacyV2Capture") == true
-            diagnosticLogger.error(
-                "SYNC",
-                "refreshFromCloud failed mode=${mode.name} target=${currentTarget?.let(::describeVehicleForLog)}",
-                e,
-            )
+            if (silent) {
+                diagnosticLogger.warn(
+                    "SYNC_SILENT",
+                    "failed mode=${mode.name} err=${RuiLogSanitizer.describeThrowable(e)}",
+                )
+            } else {
+                diagnosticLogger.error(
+                    "SYNC",
+                    "refreshFromCloud failed mode=${mode.name} target=${currentTarget?.let(::describeVehicleForLog)}",
+                    e,
+                )
+            }
             val message = when {
                 e is RateLimitException -> "刷新过于频繁，请稍后再试"
                 isLegacyAuthMissing -> "二代平台凭证缺失，请在「我的」重新使用奇瑞账号登录"
@@ -1235,9 +1331,9 @@ class VehicleRepository(
             Log.w("RuiSync", "车况刷新失败（${e.javaClass.simpleName}）")
             _uiState.update {
                 it.copy(
-                    isRefreshing = false,
+                    isRefreshing = if (silent) it.isRefreshing else false,
                     rateLimitRemainingSec = (e as? RateLimitException)?.retryAfterMs?.div(1000L) ?: it.rateLimitRemainingSec,
-                    bannerMessage = message,
+                    bannerMessage = if (silent) it.bannerMessage else message,
                 )
             }
             return message
@@ -1259,6 +1355,7 @@ class VehicleRepository(
         actionLabel: String,
         snapshot: RuiUiState,
         previousJob: Job? = activeControlJob,
+        onControlConfirmed: (suspend () -> Unit)? = null,
     ): ControlProgressState? {
         if (snapshot.controlProgress.inProgress) return null
         val vehicle = snapshot.selectedVehicle ?: return null
@@ -1339,7 +1436,7 @@ class VehicleRepository(
                                 ),
                             )
                             appliedOptimistic = true
-                            // 云端受理后立刻同步乐观态到桌面小组件，无需干等 5-15 秒 STATE_SYNCED 才翻转按钮
+                            // 云端受理后立刻异步同步乐观态到桌面小组件，绝不阻塞后续回执轮询
                             val afterAccept = _uiState.value
                             afterAccept.vehicleState?.let { optimistic ->
                                 preferencesStore.saveLastVehicleState(
@@ -1349,7 +1446,7 @@ class VehicleRepository(
                                     isDemo = false,
                                     permissions = afterAccept.permissions,
                                 )
-                                RuiCarWidgetUpdater.requestUpdate(context)
+                                scheduleWidgetRefresh()
                             }
                         }
 
@@ -1387,6 +1484,8 @@ class VehicleRepository(
                                     ),
                                 )
                             }
+                            // 车端确认成功即刻通知小组件结束转圈与展示成功，不必再白等 6.6 秒二次车况回读
+                            onControlConfirmed?.invoke()
                         }
 
                         ControlEventType.STATE_SYNCED -> {
@@ -3313,12 +3412,15 @@ class VehicleRepository(
             return@withContext EagleEyeProbeReport(
                 vehicleMasked = vehicle?.vinMasked ?: "未登录",
                 platformLabel = vehicle?.platform?.name ?: "-",
-                verdict = EagleEyeVerdict.NetworkOrOther,
+                verdict = EagleEyeVerdict.Unconfirmed,
                 verdictDetail = tip,
-                roomApplySummary = "已按只读规范跳过（不申请房间、不唤醒、不推流）",
+                sentinelStatusSummary = "未执行",
+                rncAndSbxSummary = "未执行",
+                roomApplySummary = "视频链路未测试",
                 sbxDetailSummary = "未执行",
                 eyePermsSummary = "未执行",
-                reportText = "=== 西瓜千里眼显式只读检查报告（已自动脱敏） ===\n状态: $tip",
+                videoLinkSummary = "视频链路未测试（未登录实车）",
+                reportText = "=== 西瓜千里眼只读探测报告 v3（已自动脱敏） ===\n总状态: 千里眼未确认\n说明: $tip",
             )
         }
         val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
@@ -3361,9 +3463,10 @@ class VehicleRepository(
 }
 
 enum class EagleEyeVerdict(val label: String) {
-    NotSupported("情况 1 · 云端未开通或无权限"),
-    MissingParams("情况 2 · 接口已通，缺少参数"),
-    Ready("情况 3 · 已拿到房间，支持千里眼"),
+    NotSupported("千里眼未开通或无权限"),
+    Unconfirmed("千里眼未确认"),
+    MissingParams("接口缺少参数（千里眼未确认）"),
+    Ready("已返回千里眼房间字段"),
     NetworkOrOther("探测未通过，请查看下方脱敏日志"),
 }
 
@@ -3375,9 +3478,12 @@ data class EagleEyeProbeReport(
     val verdictDetail: String,
     val roomId: String? = null,
     val detectedProtocols: List<String> = emptyList(),
+    val sentinelStatusSummary: String = "未执行",
+    val rncAndSbxSummary: String = "未执行",
     val roomApplySummary: String,
     val sbxDetailSummary: String,
     val eyePermsSummary: String,
+    val videoLinkSummary: String = "视频链路未测试",
     val reportText: String,
 )
 
@@ -3573,27 +3679,51 @@ internal fun buildEagleEyeProbeReport(
     }
     val boxSummary = if (sbxLines.isEmpty()) "未执行" else sbxLines.joinToString("\n   ")
 
+    val sentinelStatusSummary = sentinelStatusResult?.let {
+        summarizeResult(it, includePayload = true, maxChars = 600).first
+    } ?: "未执行"
+    val rncStatusSummary = rncStatusResult?.let {
+        summarizeResult(it, includePayload = true, maxChars = 400).first
+    } ?: "未执行"
+    val rncAndSbxSummary = buildString {
+        append("rncStatus (/ast/v1/rnc/status): ")
+        appendLine(rncStatusSummary)
+        append("   sbxDetail (/ast/v1/sbx/box/detail): ")
+        append(boxSummary)
+    }
+
     val contextLines = buildList {
         tspUserInfoResult?.let { add("tspUserInfo: ${summarizeResult(it, includePayload = false).first}") }
         bindDataResult?.let { add("bindData: ${summarizeResult(it, includePayload = false).first}") }
         bindListResult?.let { add("bindList: ${summarizeResult(it, includePayload = false).first}") }
-        sentinelStatusResult?.let { add("sentinelStatus: ${summarizeResult(it, includePayload = true, maxChars = 600).first}") }
-        rncStatusResult?.let { add("rncStatus: ${summarizeResult(it, includePayload = true, maxChars = 400).first}") }
     }
 
+    // 仅匹配明确千里眼 / 远程视频影像权限，严禁把普通“哨兵”词混计为千里眼权限
     val eyePerms = permissionsResult.getOrDefault(emptyList()).filter { node ->
         node.code.contains("eagle", ignoreCase = true) ||
             node.code.contains("clairvoy", ignoreCase = true) ||
             node.text.contains("千里眼") ||
-            node.text.contains("影像") ||
-            node.text.contains("哨兵")
+            node.text.contains("远程影像") ||
+            node.text.contains("远程视频") ||
+            node.text.contains("实时影像")
+    }
+    val sentinelPerms = permissionsResult.getOrDefault(emptyList()).filter { node ->
+        node !in eyePerms && (
+            node.code.contains("sentinel", ignoreCase = true) ||
+                node.text.contains("哨兵")
+            )
     }
     val eyePermsSummary = if (permissionsResult.isSuccess) {
         val total = permissionsResult.getOrDefault(emptyList()).size
         val matched = eyePerms.joinToString(", ") {
             "${it.id}:${it.code}:${RuiLogSanitizer.sanitizeText(it.text)}(enabled=${it.enabled})"
         }
-        "OK | totalPerms=$total | matched=${eyePerms.size} [$matched]"
+        val sentinelNote = if (sentinelPerms.isNotEmpty()) {
+            " | sentinelOnly=${sentinelPerms.size}(不计入千里眼权限)"
+        } else {
+            ""
+        }
+        "OK | totalPerms=$total | matched=${eyePerms.size} [$matched]$sentinelNote"
     } else {
         "ERR | ${RuiLogSanitizer.sanitizeStreamText(permissionsResult.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "unknown")}"
     }
@@ -3607,6 +3737,7 @@ internal fun buildEagleEyeProbeReport(
 
     val lastRoomErr = roomAttempts.lastOrNull()?.result?.exceptionOrNull()
     val lastSbxErr = sbxAttempts.lastOrNull()?.result?.exceptionOrNull()
+    val rncErr = rncStatusResult?.exceptionOrNull()
 
     fun isMissingParamErr(err: Throwable?): Boolean {
         if (err !is BusinessRejectedException) return false
@@ -3614,7 +3745,9 @@ internal fun buildEagleEyeProbeReport(
         val combined = "$code ${err.serverMessage}".lowercase(java.util.Locale.ROOT)
         return code == "400" ||
             code == "A00471" ||
+            code == "A00567" ||
             combined.contains("tuserid") ||
+            combined.contains("渠道") ||
             combined.contains("参数") ||
             combined.contains("不能为空") ||
             combined.contains("为空") ||
@@ -3630,6 +3763,7 @@ internal fun buildEagleEyeProbeReport(
         val code = err.code.trim().uppercase(java.util.Locale.ROOT)
         val combined = "$code ${err.serverMessage}".lowercase(java.util.Locale.ROOT)
         return code == "A00084" ||
+            code == "A08980" ||
             combined.contains("无权") ||
             combined.contains("未开通") ||
             combined.contains("不支持") ||
@@ -3638,23 +3772,44 @@ internal fun buildEagleEyeProbeReport(
 
     val succeededRoom = succeededRoomAttempt
     val succeededSbx = succeededSbxAttempt
+    val videoLinkSummary = when {
+        roomAttempts.isEmpty() -> "视频链路未测试（严格只读检查：未申请房间、不猜填 ID、不唤醒、不推流）"
+        succeededRoom != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) ->
+            "已返回房间/流协议字段（${succeededRoom.label}，待实机拉流验证）"
+        succeededRoom != null -> "房间接口已返回数据（${succeededRoom.label}，未检出流地址字段）"
+        else -> "视频链路未通过（$roomSummary）"
+    }
+
+    val preservedErrorCodes = buildList {
+        (rncErr as? BusinessRejectedException)?.let { add("rncStatus=${it.code}(${RuiLogSanitizer.sanitizeText(it.serverMessage)})") }
+        (lastSbxErr as? BusinessRejectedException)?.let { add("sbxDetail=${it.code}(${RuiLogSanitizer.sanitizeText(it.serverMessage)})") }
+    }
+
     val (verdict, detail) = when {
-        succeededRoom != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
-            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoom.label} 返回千里眼字段（仅作只读检查，不代表存在可播放视频流，绝不唤醒或推流）。"
+        // 仅当实际执行过房间申请且返回成功时，才能判定 Ready；未申请房间时绝不判定 Ready
+        roomAttempts.isNotEmpty() && succeededRoom != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
+            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoom.label} 返回千里眼字段（仅作协议验证，不代表存在可播放视频流）。"
         }
-        succeededRoom != null -> {
+        roomAttempts.isNotEmpty() && succeededRoom != null -> {
             EagleEyeVerdict.Ready to "云端已通过 ${succeededRoom.label} 返回数据，请复制下方脱敏报告核对字段。"
         }
-        roomAttempts.isEmpty() && (succeededSbx != null || eyePerms.isNotEmpty()) -> {
-            EagleEyeVerdict.Ready to "只读检查已完成（不唤醒、不申请房间、不推流）；即使命中权限或盒详情也不等于有可播放视频流。"
-        }
-        isNoPermErr(lastRoomErr) || (roomAttempts.isEmpty() && isNoPermErr(lastSbxErr)) -> {
+        isNoPermErr(lastRoomErr) || (roomAttempts.isEmpty() && isNoPermErr(lastSbxErr) && (rncErr == null || isNoPermErr(rncErr))) -> {
             val rej = (if (isNoPermErr(lastRoomErr)) lastRoomErr else lastSbxErr) as BusinessRejectedException
             EagleEyeVerdict.NotSupported to "云端返回无权限或车型不支持（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage).ifBlank { "无权限" }}），该车未开通千里眼。"
         }
+        // 严格只读模式（未申请房间）：仅哨兵状态成功、仅命中哨兵词、仅盒详情成功或 RNC/盒详情缺参，总状态一律为「千里眼未确认」
+        roomAttempts.isEmpty() -> {
+            val codeNote = if (preservedErrorCodes.isNotEmpty()) {
+                "；接口返回 ${preservedErrorCodes.joinToString("、")}"
+            } else {
+                ""
+            }
+            val sbxOkNote = if (succeededSbx != null) "哨兵盒只读查询成功但不等于支持千里眼；" else ""
+            EagleEyeVerdict.Unconfirmed to "${sbxOkNote}视频链路未测试（严格只读，未申请房间、不猜填 ID、不唤醒、不推流）$codeNote。"
+        }
         isMissingParamErr(lastRoomErr) || (succeededSbx == null && isMissingParamErr(lastSbxErr)) -> {
             val rej = (if (isMissingParamErr(lastRoomErr)) lastRoomErr else lastSbxErr) as BusinessRejectedException
-            EagleEyeVerdict.MissingParams to "只读接口已通但提示缺少参数（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage)}），复制脱敏报告即可核对协议。"
+            EagleEyeVerdict.MissingParams to "接口返回缺少参数（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage)}），千里眼未确认。"
         }
         lastRoomErr is BusinessRejectedException -> {
             val sbxNote = if (succeededSbx != null) {
@@ -3665,34 +3820,36 @@ internal fun buildEagleEyeProbeReport(
             EagleEyeVerdict.NetworkOrOther to "${sbxNote}接口返回（${lastRoomErr.code}: ${RuiLogSanitizer.sanitizeText(lastRoomErr.serverMessage).ifBlank { "未通过" }}），可复制下方脱敏报告排查。"
         }
         else -> {
-            val errRef = lastRoomErr ?: lastSbxErr
+            val errRef = lastRoomErr ?: lastSbxErr ?: rncErr
             EagleEyeVerdict.NetworkOrOther to "只读检查未通过（${errRef?.javaClass?.simpleName ?: "未知错误"}），可复制下方脱敏报告排查。"
         }
     }
 
     val reportText = buildString {
-        appendLine("=== 西瓜千里眼只读探测报告 v2（已自动脱敏） ===")
+        appendLine("=== 西瓜千里眼只读探测报告 v3（已自动脱敏） ===")
         appendLine("车辆: $vehicleMasked | 平台: $platformLabel")
-        appendLine("结论: ${verdict.label}")
+        appendLine("总状态: ${verdict.label}")
         if (identityTags.isNotEmpty()) {
             appendLine("候选身份(仅来源与长度): ${identityTags.joinToString(", ")}")
         }
         appendLine("协议头: ${if (allProtocols.isEmpty()) "(none)" else allProtocols.joinToString(", ")}")
         appendLine("roomId: ${if (detectedRoomId != null) "[PRESENT len=${detectedRoomId.length}]" else "(none)"}")
         if (contextLines.isNotEmpty()) {
-            appendLine("0) 身份与绑车只读上下文:")
+            appendLine("0) 账号与绑车只读上下文:")
             contextLines.forEach { appendLine("   - $it") }
         }
-        if (roomAttempts.isNotEmpty()) {
-            appendLine("1) roomApply (/ast/clairvoyance/room/apply):")
-            appendLine("   $roomSummary")
-        } else {
-            appendLine("1) 房间申请/唤醒/推流: 已禁用（严格只读检查）")
-        }
-        appendLine("2) sbxDetail (/ast/v1/sbx/box/detail):")
-        appendLine("   $boxSummary")
-        appendLine("3) eyePerms (权限树筛选):")
+        appendLine("1) 哨兵状态 (/asd/v1/sub/sentinel):")
+        appendLine("   $sentinelStatusSummary")
+        appendLine("2) RNC/哨兵盒查询:")
+        appendLine("   - rncStatus (/ast/v1/rnc/status): $rncStatusSummary")
+        appendLine("   - sbxDetail (/ast/v1/sbx/box/detail): $boxSummary")
+        appendLine("3) 千里眼明确权限 (权限树筛选):")
         appendLine("   $eyePermsSummary")
+        appendLine("4) 视频链路是否验证:")
+        appendLine("   $videoLinkSummary")
+        if (roomAttempts.isNotEmpty()) {
+            appendLine("   roomApply (/ast/clairvoyance/room/apply): $roomSummary")
+        }
     }.trimEnd()
 
     return EagleEyeProbeReport(
@@ -3702,9 +3859,12 @@ internal fun buildEagleEyeProbeReport(
         verdictDetail = detail,
         roomId = detectedRoomId,
         detectedProtocols = allProtocols.toList(),
+        sentinelStatusSummary = sentinelStatusSummary,
+        rncAndSbxSummary = rncAndSbxSummary,
         roomApplySummary = roomSummary,
         sbxDetailSummary = boxSummary,
         eyePermsSummary = eyePermsSummary,
+        videoLinkSummary = videoLinkSummary,
         reportText = reportText,
     )
 }
@@ -3720,6 +3880,22 @@ private data class NotifyFetchBundle(
     val tspUnread: Result<Int>,
     val inboxUnread: Result<Int>,
 )
+
+internal fun resolveForegroundSilentRefreshIntervalMs(
+    state: VehicleState?,
+    powertrain: PowertrainType,
+): Long {
+    val isCharging = powertrain != PowertrainType.ICE && state?.isCharging == true
+    if (isCharging) return 30_000L
+    val isActiveSession = state != null && (
+        (powertrain != PowertrainType.ICE && (state.dcGunConnected || state.acGunConnected)) ||
+            state.acOn == true ||
+            state.engineRunning == true ||
+            state.powerOn == true
+        )
+    if (isActiveSession) return 45_000L
+    return 90_000L
+}
 
 /**
  * SDK 1.6.0 已原生修复三代哨兵（整数 controlType）、二代哨兵（switchState）、

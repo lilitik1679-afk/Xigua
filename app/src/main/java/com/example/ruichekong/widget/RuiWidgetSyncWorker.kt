@@ -41,12 +41,15 @@ private const val MANUAL_COOLDOWN_MS = 15_000L
 private const val AUTO_COLLISION_WINDOW_MS = 60_000L
 private const val QUICK_FRESH_MS = 5 * 60_000L
 private const val MIN_FRESH_MS = 10 * 60_000L
+private const val CHARGING_FRESH_MS = 4 * 60_000L
+private const val CHARGING_ALARM_INTERVAL_MINUTES = 5
 
 /**
  * 同步闸门（纯函数，便于单元测试）：
  * - 云端限流冷却期内，手动与自动一律不请求，尊重上游 429；
  * - 手动刷新 15 秒内只受理一次；
- * - 自动通道要求已开启后台同步、桌面上确有小组件，并用 60 秒防撞与数据新鲜度避免重复请求。
+ * - 自动通道要求已开启后台同步、桌面上确有小组件，并用 60 秒防撞与数据新鲜度避免重复请求；
+ * - 充电中自动通道新鲜度阈值缩至 4 分钟，充完电立即回落至常规间隔。
  */
 internal fun evaluateWidgetSyncDecision(
     source: WidgetSyncSource,
@@ -57,6 +60,7 @@ internal fun evaluateWidgetSyncDecision(
     lastAttemptMs: Long,
     rateLimitUntilMs: Long,
     nowMs: Long,
+    isCharging: Boolean = false,
 ): WidgetSyncDecision {
     if (nowMs < rateLimitUntilMs) return WidgetSyncDecision.SkipRateLimited
     if (source == WidgetSyncSource.Manual) {
@@ -65,8 +69,9 @@ internal fun evaluateWidgetSyncDecision(
     if (!autoSyncEnabled) return WidgetSyncDecision.SkipDisabled
     if (!hasActiveWidgets) return WidgetSyncDecision.SkipNoWidgets
     if (nowMs - lastAttemptMs < AUTO_COLLISION_WINDOW_MS) return WidgetSyncDecision.SkipFresh
-    val threshold = when (source) {
-        WidgetSyncSource.Boot, WidgetSyncSource.WidgetUpdate -> QUICK_FRESH_MS
+    val threshold = when {
+        source == WidgetSyncSource.Boot || source == WidgetSyncSource.WidgetUpdate -> QUICK_FRESH_MS
+        isCharging -> CHARGING_FRESH_MS
         else -> (intervalMinutes * 60_000L * 4 / 5).coerceAtLeast(MIN_FRESH_MS)
     }
     if (fetchedAtMs > 0 && nowMs - fetchedAtMs < threshold) return WidgetSyncDecision.SkipFresh
@@ -106,8 +111,9 @@ class RuiWidgetSyncWorker(
             return Result.success()
         }
 
+        val snapshotCharging = !snapshot.isDemo && snapshot.powertrain != com.example.ruichekong.data.PowertrainType.ICE && snapshot.isCharging
         // 自检后台同步链（不重置已有周期计时），随后按闸门决定是否真正请求云端。
-        RuiWidgetScheduler.syncSchedule(context, settings)
+        RuiWidgetScheduler.syncSchedule(context, settings, isCharging = snapshotCharging)
         val meta = store.loadSyncMeta()
         val now = System.currentTimeMillis()
         val decision = evaluateWidgetSyncDecision(
@@ -119,6 +125,7 @@ class RuiWidgetSyncWorker(
             lastAttemptMs = meta.lastAttemptMs,
             rateLimitUntilMs = meta.rateLimitUntilMs,
             nowMs = now,
+            isCharging = snapshotCharging,
         )
         when (decision) {
             WidgetSyncDecision.SkipDisabled, WidgetSyncDecision.SkipNoWidgets -> {
@@ -163,11 +170,18 @@ class RuiWidgetSyncWorker(
                 store.clearRateLimit()
                 store.saveLastVehicleState(vehicle, fresh, settings, isDemo = false)
                 app.vehicleRepository.applyBackgroundState(vehicle, fresh)
+                if (settings.widgetAutoSyncActive && hasWidgets) {
+                    RuiWidgetScheduler.scheduleNextAlarm(
+                        context = context,
+                        intervalMinutes = settings.widgetRefreshMinutes,
+                        isCharging = fresh.isCharging,
+                    )
+                }
                 if (manual) notify(app, vehicle.vinKey, false, "车况已更新", 4_000L, refresh = false)
                 RuiCarWidgetUpdater.requestUpdate(context)
                 app.diagnosticLogger.info(
                     "WIDGET_SYNC",
-                    "ok source=${source.name} vin=${vehicle.vinMasked} elapsedMs=${SystemClock.elapsedRealtime() - startMs} soc=${fresh.socPercent} fuel=${fresh.fuelPercent} lock=${fresh.doorLocked}",
+                    "ok source=${source.name} vin=${vehicle.vinMasked} elapsedMs=${SystemClock.elapsedRealtime() - startMs} soc=${fresh.socPercent} fuel=${fresh.fuelPercent} chg=${fresh.isCharging} lock=${fresh.doorLocked}",
                 )
             } else {
                 app.diagnosticLogger.warn("WIDGET_SYNC", "emptyState source=${source.name} vin=${vehicle.vinMasked} elapsedMs=${SystemClock.elapsedRealtime() - startMs}")
@@ -235,8 +249,11 @@ class RuiWidgetAlarmReceiver : BroadcastReceiver() {
         val pending = goAsync()
         RuiXingApp.from(app).appScope.launch {
             try {
-                val settings = RuiXingApp.from(app).preferencesStore.loadSettings()
-                RuiWidgetScheduler.syncSchedule(app, settings)
+                val ruiApp = RuiXingApp.from(app)
+                val settings = ruiApp.preferencesStore.loadSettings()
+                val snap = ruiApp.preferencesStore.loadWidgetSnapshot()
+                val charging = !snap.isDemo && snap.powertrain != com.example.ruichekong.data.PowertrainType.ICE && snap.isCharging
+                RuiWidgetScheduler.syncSchedule(app, settings, isCharging = charging)
                 RuiWidgetScheduler.triggerImmediateSync(app, WidgetSyncSource.Alarm, expedited = false)
             } finally {
                 pending.finish()
@@ -298,7 +315,12 @@ object RuiWidgetScheduler {
      * 统一维护后台同步链：已登录、开启后台同步且桌面确有小组件时，保证周期任务与闹钟都在；否则全部撤掉。
      * 常规调用保留已有周期计时，只有用户改了间隔、开机恢复等才强制重建。
      */
-    internal fun syncSchedule(context: Context, settings: RuiUserSettings, forceUpdate: Boolean = false) {
+    internal fun syncSchedule(
+        context: Context,
+        settings: RuiUserSettings,
+        forceUpdate: Boolean = false,
+        isCharging: Boolean = false,
+    ) {
         val app = context.applicationContext
         val session = RuiXingApp.from(app).cherySdk.session
         val loggedIn = session.hasNtspSdk ||
@@ -314,7 +336,7 @@ object RuiWidgetScheduler {
             app, settings.widgetRefreshMinutes,
             if (forceUpdate) ExistingPeriodicWorkPolicy.UPDATE else ExistingPeriodicWorkPolicy.KEEP,
         )
-        scheduleNextAlarm(app, settings.widgetRefreshMinutes)
+        scheduleNextAlarm(app, settings.widgetRefreshMinutes, isCharging = isCharging)
     }
 
     /** 桌面新增或重新加载小组件：入队一次同步，由 Worker 自检调度链并按新鲜度决定是否请求网络。 */
@@ -342,10 +364,20 @@ object RuiWidgetScheduler {
      * 预约下一次 Doze 维护窗唤醒（不需要精确闹钟权限）。
      * [notBeforeMs] 为绝对时间，用于把唤醒顺延到云端限流冷却之后。
      */
-    internal fun scheduleNextAlarm(context: Context, intervalMinutes: Int, notBeforeMs: Long = 0L) {
+    internal fun scheduleNextAlarm(
+        context: Context,
+        intervalMinutes: Int,
+        notBeforeMs: Long = 0L,
+        isCharging: Boolean = false,
+    ) {
         val app = context.applicationContext
         val alarmManager = app.getSystemService(AlarmManager::class.java) ?: return
-        var delayMs = intervalMinutes.coerceAtLeast(15) * 60_000L
+        val effectiveMinutes = if (isCharging) {
+            minOf(intervalMinutes.coerceAtLeast(15), CHARGING_ALARM_INTERVAL_MINUTES)
+        } else {
+            intervalMinutes.coerceAtLeast(15)
+        }
+        var delayMs = effectiveMinutes * 60_000L
         if (notBeforeMs > 0L) {
             delayMs = maxOf(delayMs, notBeforeMs - System.currentTimeMillis() + 5_000L)
         }

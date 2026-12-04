@@ -1002,10 +1002,10 @@ private fun EagleEyeTestDialog(
                     color = scheme.onSurface,
                 )
                 Text(
-                    text = "1) getPermissions（筛选千里眼/影像/哨兵权限节点）\n" +
-                        "2) /asd/v1/sub/sentinel 与 /ast/v1/rnc/status（三代只读状态）\n" +
-                        "3) /ast/v1/sbx/box/detail（三代哨兵盒只读详情）\n" +
-                        "报告自动隐藏真实 VIN、用户 ID 及敏感字段；绝不唤醒或推流。",
+                    text = "1) 哨兵状态：/asd/v1/sub/sentinel\n" +
+                        "2) RNC/哨兵盒查询：/ast/v1/rnc/status 与 /ast/v1/sbx/box/detail\n" +
+                        "3) 千里眼明确权限：getPermissions（不把普通哨兵词算作千里眼权限）\n" +
+                        "4) 视频链路：严格只读，不申请房间、不猜填 ID、不唤醒、不推流。",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -1019,7 +1019,9 @@ private fun EagleEyeTestDialog(
         if (currentReport != null && !probing) {
             val (verdictBg, verdictFg) = when (currentReport.verdict) {
                 EagleEyeVerdict.Ready -> scheme.primaryContainer to scheme.onPrimaryContainer
-                EagleEyeVerdict.MissingParams -> scheme.secondaryContainer to scheme.onSecondaryContainer
+                EagleEyeVerdict.Unconfirmed,
+                EagleEyeVerdict.MissingParams,
+                -> scheme.secondaryContainer to scheme.onSecondaryContainer
                 EagleEyeVerdict.NotSupported,
                 EagleEyeVerdict.NetworkOrOther,
                 -> scheme.errorContainer to scheme.onErrorContainer

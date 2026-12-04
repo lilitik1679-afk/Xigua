@@ -16,11 +16,14 @@ import com.chery.sdk.TyreSnapshot
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private val Context.ruiDataStore: DataStore<Preferences> by preferencesDataStore(
@@ -70,6 +73,8 @@ data class CachedWidgetSnapshot(
     val tyreAlertLabel: String = "",
     val frontDefrostOn: Boolean? = null,
     val steeringHeatOn: Boolean? = null,
+    val seatHeatOn: Boolean = false,
+    val seatVentOn: Boolean = false,
     val engineRunning: Boolean? = null,
     /** 当前车辆真实支持的快捷控车槽位（用于按实车硬件裁剪桌面小组件按钮）。 */
     val supportedSlots: List<QuickControlSlot> = QuickControlSlot.entries,
@@ -160,6 +165,35 @@ internal fun resolveDashboardMetrics(
     }
 }
 
+internal fun resolveStripSlotLimit(widthDp: Float, largeText: Boolean): Int = when {
+    largeText || widthDp < 276f -> 2
+    else -> 3
+}
+
+/** 提炼当前激活的充电、加热/通风、空调、启停或哨兵状态标签，用于小组件状态行直观展示。 */
+internal fun resolveWidgetActiveThermalTag(snapshot: CachedWidgetSnapshot): Pair<String, Boolean>? {
+    if (snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging) {
+        val label = when {
+            snapshot.chargingPowerKw != null && snapshot.chargingPowerKw.isFinite() && snapshot.chargingPowerKw >= 1.0 ->
+                String.format(Locale.ROOT, "充电 %.0fkW", snapshot.chargingPowerKw)
+            snapshot.socPercent != null -> "充电 ${snapshot.socPercent}%"
+            else -> "充电中"
+        }
+        return label to true
+    }
+    return when {
+        snapshot.seatHeatOn && snapshot.steeringHeatOn == true -> "座椅·方向盘加热" to false
+        snapshot.seatHeatOn -> "座椅加热" to false
+        snapshot.steeringHeatOn == true -> "方向盘加热" to false
+        snapshot.seatVentOn -> "座椅通风" to false
+        snapshot.frontDefrostOn == true -> "前除霜中" to false
+        snapshot.acOn == true -> (snapshot.acTargetTempC?.let { String.format(Locale.ROOT, "空调 %.0f°", it) } ?: "空调已开") to false
+        snapshot.engineRunning == true -> "引擎运行" to false
+        snapshot.sentinelMode == true -> "哨兵开启" to false
+        else -> null
+    }
+}
+
 internal fun widgetSnapshotOf(
     vehicle: VehicleInfo?,
     state: VehicleState?,
@@ -219,6 +253,8 @@ internal fun widgetSnapshotOf(
         tyreAlertLabel = tyres?.alertLabel.orEmpty(),
         frontDefrostOn = if (caps.frontDefrost) cleanState?.frontDefrostOn else null,
         steeringHeatOn = if (caps.steeringHeat) cleanState?.steeringHeatOn else null,
+        seatHeatOn = cleanState?.seatHeating?.values?.any { it > 0 } == true,
+        seatVentOn = cleanState?.seatVentilating?.values?.any { it > 0 } == true,
         engineRunning = if (caps.engineStart) cleanState?.engineRunning else null,
         supportedSlots = caps.supportedSlots,
     )
@@ -228,9 +264,27 @@ internal data class WidgetContentState(val snapshot: CachedWidgetSnapshot, val s
 
 internal data class WidgetSyncMeta(val lastAttemptMs: Long = 0L, val rateLimitUntilMs: Long = 0L)
 
+internal data class ColdStartCacheBundle(
+    val settings: RuiUserSettings,
+    val selectedVehicle: VehicleInfo?,
+    val lastState: VehicleState?,
+    val lastPermissions: List<PermissionNode>,
+)
+
+internal data class WidgetLiveOverlay(
+    val vehicleKey: String,
+    val isDemo: Boolean,
+    val notice: String,
+    val expiresAtMs: Long,
+    val busy: Boolean,
+    val busySlotId: String,
+)
+
 class RuiPreferencesStore(context: Context) {
 
     private val dataStore = context.applicationContext.ruiDataStore
+    private val liveOverlay = MutableStateFlow<WidgetLiveOverlay?>(null)
+    private val liveOverlayLock = Any()
 
     private object Keys {
         val SelectedVehicleJson = stringPreferencesKey("selected_vehicle_json")
@@ -429,6 +483,87 @@ class RuiPreferencesStore(context: Context) {
     suspend fun loadLastPermissions(): List<PermissionNode> =
         decodePermissionsJson(dataStore.data.first()[Keys.LastPermissionsJson])
 
+    /** 单次读取完成冷启动全部本地缓存解码（设置、车辆、车况、权限树），避免 4 次串行读取拖慢小组件冷启动。 */
+    internal suspend fun loadColdStartBundle(): ColdStartCacheBundle {
+        val prefs = dataStore.data.first()
+        return ColdStartCacheBundle(
+            settings = decodeSettings(prefs),
+            selectedVehicle = selectedVehicle(prefs),
+            lastState = prefs[Keys.LastStateJson]?.let { raw -> runCatching { decodeVehicleState(raw) }.getOrNull() },
+            lastPermissions = decodePermissionsJson(prefs[Keys.LastPermissionsJson]),
+        )
+    }
+
+    /**
+     * 0ms 内存态点击占位：点击小组件瞬间直接写入内存覆盖层供 Glance 立刻渲染转圈，
+     * 不等待磁盘 fsync；同时防并发重复点击，严守物理车控单发不重试红线。
+     */
+    internal fun tryBeginInMemoryWidgetTap(
+        vehicleKey: String,
+        isDemo: Boolean,
+        notice: String,
+        busySlotId: String,
+        durationMs: Long = 60_000L,
+    ): Boolean {
+        val now = System.currentTimeMillis()
+        synchronized(liveOverlayLock) {
+            val cur = liveOverlay.value
+            if (cur != null && cur.vehicleKey == vehicleKey && cur.isDemo == isDemo &&
+                cur.busy && cur.notice.isNotEmpty() && now < cur.expiresAtMs
+            ) {
+                return false
+            }
+            liveOverlay.value = WidgetLiveOverlay(
+                vehicleKey = vehicleKey,
+                isDemo = isDemo,
+                notice = notice,
+                expiresAtMs = now + durationMs,
+                busy = true,
+                busySlotId = busySlotId,
+            )
+            return true
+        }
+    }
+
+    internal fun setInMemoryWidgetOverlay(
+        vehicleKey: String,
+        isDemo: Boolean,
+        notice: String,
+        durationMs: Long,
+        busy: Boolean,
+        busySlotId: String = "",
+    ) {
+        val now = System.currentTimeMillis()
+        synchronized(liveOverlayLock) {
+            liveOverlay.value = WidgetLiveOverlay(
+                vehicleKey = vehicleKey,
+                isDemo = isDemo,
+                notice = notice,
+                expiresAtMs = now + durationMs,
+                busy = busy,
+                busySlotId = if (busy) busySlotId else "",
+            )
+        }
+    }
+
+    internal fun clearInMemoryWidgetOverlayIfMatching(
+        vehicleKey: String,
+        isDemo: Boolean,
+        expectedNotice: String,
+        allowWhileBusy: Boolean = false,
+    ) {
+        synchronized(liveOverlayLock) {
+            val cur = liveOverlay.value ?: return
+            if (cur.vehicleKey == vehicleKey &&
+                cur.isDemo == isDemo &&
+                (allowWhileBusy || !cur.busy) &&
+                cur.notice == expectedNotice
+            ) {
+                liveOverlay.value = null
+            }
+        }
+    }
+
     private fun decodePermissionsJson(raw: String?): List<PermissionNode> {
         if (raw.isNullOrBlank()) return emptyList()
         return runCatching {
@@ -455,16 +590,20 @@ class RuiPreferencesStore(context: Context) {
         busy: Boolean = false, onlyIfIdle: Boolean = false, busySlotId: String = "",
     ): Boolean {
         var written = false
+        val expiresAt = System.currentTimeMillis() + durationMs
         dataStore.edit { prefs ->
             val current = readWidgetSnapshot(prefs, decodeSettings(prefs))
             if (current.vehicleKey != vehicleKey || current.isDemo != isDemo) return@edit
             if (onlyIfIdle && prefs[Keys.WidgetBusy] == true && current.statusNotice.isNotEmpty()) return@edit
             prefs[Keys.WidgetNotice] = notice
-            prefs[Keys.WidgetNoticeExpiresAt] = System.currentTimeMillis() + durationMs
+            prefs[Keys.WidgetNoticeExpiresAt] = expiresAt
             prefs[Keys.WidgetBusy] = busy
             if (busy && busySlotId.isNotBlank()) prefs[Keys.WidgetBusySlot] = busySlotId
             else prefs.remove(Keys.WidgetBusySlot)
             written = true
+        }
+        if (written) {
+            setInMemoryWidgetOverlay(vehicleKey, isDemo, notice, durationMs, busy, busySlotId)
         }
         return written
     }
@@ -474,6 +613,7 @@ class RuiPreferencesStore(context: Context) {
         isDemo: Boolean,
         expectedNotice: String,
     ): Boolean {
+        clearInMemoryWidgetOverlayIfMatching(vehicleKey, isDemo, expectedNotice)
         var cleared = false
         dataStore.edit { prefs ->
             val current = readWidgetSnapshot(prefs, decodeSettings(prefs))
@@ -489,6 +629,47 @@ class RuiPreferencesStore(context: Context) {
         return cleared
     }
 
+    internal enum class WidgetTapBeginResult { Accepted, AlreadyBusy, Mismatch }
+
+    /**
+     * 桌面点击控车原子入口：单次 DataStore 事务完成车辆校验、忙碌占位与单发去重登记，
+     * 消除原先 3 次串行磁盘读写造成的点击延迟。
+     */
+    internal suspend fun beginWidgetControlTap(
+        vehicleKey: String,
+        isDemo: Boolean,
+        notice: String,
+        busySlotId: String,
+        requestId: String,
+        durationMs: Long = 60_000L,
+    ): WidgetTapBeginResult {
+        var outcome = WidgetTapBeginResult.Mismatch
+        val lastRequest = stringPreferencesKey("widget_control_request_$vehicleKey")
+        dataStore.edit { prefs ->
+            val current = readWidgetSnapshot(prefs, decodeSettings(prefs))
+            if (current.vehicleKey != vehicleKey || current.isDemo != isDemo) {
+                outcome = WidgetTapBeginResult.Mismatch
+                return@edit
+            }
+            if (prefs[Keys.WidgetBusy] == true && current.statusNotice.isNotEmpty()) {
+                outcome = WidgetTapBeginResult.AlreadyBusy
+                return@edit
+            }
+            if (prefs[lastRequest] == requestId) {
+                outcome = WidgetTapBeginResult.AlreadyBusy
+                return@edit
+            }
+            prefs[Keys.WidgetNotice] = notice
+            prefs[Keys.WidgetNoticeExpiresAt] = System.currentTimeMillis() + durationMs
+            prefs[Keys.WidgetBusy] = true
+            if (busySlotId.isNotBlank()) prefs[Keys.WidgetBusySlot] = busySlotId
+            else prefs.remove(Keys.WidgetBusySlot)
+            prefs[lastRequest] = requestId
+            outcome = WidgetTapBeginResult.Accepted
+        }
+        return outcome
+    }
+
     internal suspend fun claimWidgetCommand(vehicleKey: String, isDemo: Boolean, requestId: String): Boolean {
         val lastRequest = stringPreferencesKey("widget_control_request_$vehicleKey")
         var claimed = false
@@ -502,9 +683,30 @@ class RuiPreferencesStore(context: Context) {
         return claimed
     }
 
-    internal val widgetContent = dataStore.data.map { prefs ->
+    internal val widgetContent = combine(dataStore.data, liveOverlay) { prefs, overlay ->
         val settings = decodeSettings(prefs)
-        WidgetContentState(readWidgetSnapshot(prefs, settings), settings)
+        val base = readWidgetSnapshot(prefs, settings)
+        val nowMs = System.currentTimeMillis()
+        val effective = if (overlay != null &&
+            overlay.vehicleKey == base.vehicleKey &&
+            overlay.isDemo == base.isDemo &&
+            nowMs < overlay.expiresAtMs
+        ) {
+            base.copy(
+                statusNotice = overlay.notice,
+                noticeExpiresAtMs = overlay.expiresAtMs,
+                busySlotId = resolveWidgetBusySlot(
+                    notice = overlay.notice,
+                    busy = overlay.busy,
+                    busySlotId = overlay.busySlotId,
+                    expiresAtMs = overlay.expiresAtMs,
+                    nowMs = nowMs,
+                ),
+            )
+        } else {
+            base
+        }
+        WidgetContentState(effective, settings)
     }.distinctUntilChanged()
 
     suspend fun loadWidgetSnapshot(): CachedWidgetSnapshot = widgetContent.first().snapshot
@@ -549,6 +751,7 @@ class RuiPreferencesStore(context: Context) {
     }
 
     suspend fun clearSessionCaches() {
+        synchronized(liveOverlayLock) { liveOverlay.value = null }
         dataStore.edit { prefs ->
             prefs.remove(Keys.SelectedVehicleJson)
             prefs.remove(Keys.LastStateJson)
@@ -931,6 +1134,8 @@ class RuiPreferencesStore(context: Context) {
         if (s.tyreAlertLabel.isNotEmpty()) o.put("tyreAlertLabel", s.tyreAlertLabel)
         s.frontDefrostOn?.let { o.put("frontDefrostOn", it) }
         s.steeringHeatOn?.let { o.put("steeringHeatOn", it) }
+        if (s.seatHeatOn) o.put("seatHeatOn", true)
+        if (s.seatVentOn) o.put("seatVentOn", true)
         s.engineRunning?.let { o.put("engineRunning", it) }
         o.put("supportedSlots", s.supportedSlots.joinToString(",") { it.id })
         return o.toString()
@@ -997,6 +1202,8 @@ class RuiPreferencesStore(context: Context) {
             tyreAlertLabel = o.optString("tyreAlertLabel"),
             frontDefrostOn = optBool("frontDefrostOn"),
             steeringHeatOn = optBool("steeringHeatOn"),
+            seatHeatOn = o.optBoolean("seatHeatOn", false),
+            seatVentOn = o.optBoolean("seatVentOn", false),
             engineRunning = optBool("engineRunning"),
             supportedSlots = parsedSlots,
         )

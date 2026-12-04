@@ -18,8 +18,10 @@ import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
 import com.example.ruichekong.data.SeatThermalState
 import com.example.ruichekong.data.applyMarkReadOutcome
+import com.example.ruichekong.data.cleanNotificationBody
 import com.example.ruichekong.data.mapSdkMessagePage
 import com.example.ruichekong.data.mergeNotificationCategoryResult
+import com.example.ruichekong.data.sanitizeNotificationText
 import com.example.ruichekong.data.parseAirStatusCabinSnapshot
 import com.example.ruichekong.data.parseCarOperateRecords
 import com.example.ruichekong.data.parseInboxMessageTypeCodes
@@ -610,5 +612,73 @@ class CabinAndNotificationTest {
         assertEquals(0, succeededMarkRead.inboxUnreadCount)
         assertEquals(0, succeededMarkRead.unreadCount)
         assertNull(succeededMarkRead.errorFor(NotificationCategory.Inbox))
+    }
+
+    @Test
+    fun sanitizesHtmlCssDoubleEscapedAndJsonNotificationBodiesWithoutLeakingPii() {
+        // 1. 完整 HTML + <style> CSS + <script> + 实体 + 手机号/VIN 脱敏
+        val htmlNotice = """
+            <!DOCTYPE html>
+            <html>
+            <head><style>body { color: #333; font-size: 14px; } .btn { display: block; }</style><script>alert(1)</script></head>
+            <body>
+                <!-- comment -->
+                <div class="wrap">
+                    <p style="font-weight:bold">尊敬的风云车主&nbsp;您好：</p>
+                    <p>车辆&nbsp;LVVDB11B0PD123456&nbsp;已完成&ldquo;OTA 升级&rdquo;，客服热线 13812345678。<br/>感谢支持！</p>
+                    <ul><li>优化充电功率显示</li><li>提升系统稳定性</li></ul>
+                    <img src="https://cdn.chery.cn/banner.png" style="width:100%" />
+                </div>
+            </body>
+            </html>
+        """.trimIndent()
+        val cleaned = sanitizeNotificationText(htmlNotice, preserveLineBreaks = true)
+        assertFalse(cleaned.contains("<"))
+        assertFalse(cleaned.contains("font-size"))
+        assertFalse(cleaned.contains("alert(1)"))
+        assertFalse(cleaned.contains("&nbsp;"))
+        assertFalse(cleaned.contains("LVVDB11B0PD123456"))
+        assertFalse(cleaned.contains("13812345678"))
+        assertTrue(cleaned.contains("尊敬的风云车主 您好："))
+        assertTrue(cleaned.contains("LVVD*********3456"))
+        assertTrue(cleaned.contains("138****5678"))
+        assertTrue(cleaned.contains("“OTA 升级”"))
+        assertTrue(cleaned.contains("• 优化充电功率显示"))
+
+        // 2. 双重转义 HTML（&amp;lt;p&amp;gt;）与截断标签碎片
+        val doubleEscaped = "&amp;lt;p style=&amp;quot;color:red&amp;quot;&amp;gt;今晚 22:00 系统维护&amp;lt;/p&amp;gt;<span style=\"font"
+        val cleanedEscaped = sanitizeNotificationText(doubleEscaped, preserveLineBreaks = false)
+        assertEquals("今晚 22:00 系统维护", cleanedEscaped)
+
+        // 3. JSON 封装正文提取人类可读文案（丢弃技术字段）
+        val jsonBody = """{"type":"ACTIVITY","jumpUrl":"https://chery.cn/a","title":"春季保养礼遇","content":"<p>进站享免费检测</p>"}"""
+        val cleanedJson = sanitizeNotificationText(jsonBody, preserveLineBreaks = true)
+        assertFalse(cleanedJson.contains("jumpUrl"))
+        assertFalse(cleanedJson.contains("{"))
+        assertTrue(cleanedJson.contains("进站享免费检测"))
+        assertTrue(cleanedJson.contains("春季保养礼遇"))
+
+        // 4. 纯图 HTML 通知优雅兜底，绝不残留 <img 代码
+        val imageOnly = """<p><img src="https://cdn.chery.cn/promo.jpg" width="750"/></p>"""
+        val imgBody = cleanNotificationBody(imageOnly, fallbackTitle = "会员活动")
+        assertEquals("图文通知（含图片排版内容）", imgBody)
+
+        // 5. mapSdkMessagePage 端到端自动清洗 HTML 正文与标题
+        val sdkPage = MessagePage(
+            items = listOf(
+                CheryMessage(
+                    id = "html_1",
+                    title = "<span>服务提醒&nbsp;</span>",
+                    content = "<style>.a{color:red}</style><p>您的爱车已预约首保</p>",
+                    time = "2026-12-04 13:00:00",
+                    read = false,
+                ),
+            ),
+            pageNum = 1,
+            hasNext = false,
+        )
+        val mapped = mapSdkMessagePage(sdkPage, NotificationCategory.Inbox).items.single()
+        assertEquals("服务提醒", mapped.title)
+        assertEquals("您的爱车已预约首保", mapped.content)
     }
 }

@@ -2,7 +2,6 @@ package com.example.ruichekong.ui.screens
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -51,7 +50,6 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -83,14 +81,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.chery.sdk.CacheMode
-import com.chery.sdk.CommandTicket
 import com.chery.sdk.ControlAction
-import com.chery.sdk.ControlEventType
 import com.example.ruichekong.R
 import com.example.ruichekong.data.CabinCapabilities
 import com.example.ruichekong.data.CabinComfortState
-import com.example.ruichekong.data.ControlProgressState
 import com.example.ruichekong.data.RuiUiState
 import com.example.ruichekong.data.SeatLayoutOverride
 import com.example.ruichekong.data.SeatPosition
@@ -254,7 +248,7 @@ fun CabinComfortBottomSheet(
                 },
             )
 
-            // 内容区与顶部浮层回执共享同一容器：回执弹出/消失绝不挤压下方座椅俯视图，彻底消除画面缩放跳动
+            // 座椅/空调内容区：操作回执统一由首页顶部浮层展示，抽屉内不再叠加执行弹窗，避免遮挡座舱图
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -371,25 +365,6 @@ fun CabinComfortBottomSheet(
                         }
                     }
                 }
-
-                // 顶部悬浮临时控车回执条（纯淡入淡出浮层，绝不改变下方座舱布局尺寸）
-                CabinControlFeedbackStrip(
-                    progress = uiState.controlProgress,
-                    bannerMessage = uiState.bannerMessage,
-                    onPollReceipt = { ticket ->
-                        RuiHaptics.click(view)
-                        repository?.pollUncertainReceipt(ticket)
-                    },
-                    onRefreshState = {
-                        RuiHaptics.click(view)
-                        repository?.refreshState(CacheMode.LIVE)
-                    },
-                    onDismiss = {
-                        repository?.dismissControlBanner(uiState.controlProgress)
-                        repository?.clearBannerError(uiState.bannerMessage)
-                    },
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
             }
         }
     }
@@ -452,116 +427,6 @@ private fun CabinSheetTabHeader(
                         .clip(CircleShape)
                         .background(scheme.primary),
                 )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun CabinControlFeedbackStrip(
-    progress: ControlProgressState,
-    bannerMessage: String?,
-    onPollReceipt: (CommandTicket) -> Unit,
-    onRefreshState: () -> Unit,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val visible = progress.isVisible || !bannerMessage.isNullOrBlank()
-    AnimatedVisibility(
-        visible = visible,
-        enter = fadeIn(tween(150)),
-        exit = fadeOut(tween(120)),
-        modifier = modifier.fillMaxWidth(),
-    ) {
-        val isError = progress.uncertain ||
-            progress.phase == ControlEventType.FAILED ||
-            (!progress.isVisible && !bannerMessage.isNullOrBlank())
-        val containerColor = if (isError) scheme.errorContainer else scheme.surfaceContainerHigh
-        val contentColor = if (isError) scheme.onErrorContainer else scheme.onSurface
-        val text = when {
-            progress.isVisible -> {
-                val msg = progress.message.ifBlank { progress.actionLabel }
-                if (progress.actionLabel.isNotBlank() && !msg.contains(progress.actionLabel)) {
-                    "${progress.actionLabel} · $msg"
-                } else msg
-            }
-            else -> bannerMessage.orEmpty()
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp, vertical = 4.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .background(containerColor)
-                .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (progress.inProgress) {
-                LoadingIndicator(
-                    modifier = Modifier.size(18.dp),
-                    color = contentColor,
-                )
-            }
-            Text(
-                text = text,
-                style = MaterialTheme.typography.bodySmall,
-                color = contentColor,
-                modifier = Modifier.weight(1f),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            val ticket = progress.ticket
-            if (progress.canQueryReceipt && ticket != null) {
-                TextButton(
-                    onClick = { onPollReceipt(ticket) },
-                    modifier = Modifier.heightIn(min = 36.dp),
-                ) {
-                    Text(
-                        text = "仅查回执",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = contentColor,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            } else if (progress.uncertain) {
-                TextButton(
-                    onClick = onRefreshState,
-                    modifier = Modifier.heightIn(min = 36.dp),
-                ) {
-                    Text(
-                        text = "刷新车况",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = contentColor,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            } else if (!progress.inProgress) {
-                val closeInteraction = remember { MutableInteractionSource() }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .clickable(
-                            interactionSource = closeInteraction,
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onDismiss,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = RuiIcons.Close,
-                        contentDescription = "关闭提示",
-                        tint = contentColor.copy(alpha = 0.78f),
-                        modifier = Modifier.size(15.dp),
-                    )
-                }
             }
         }
     }

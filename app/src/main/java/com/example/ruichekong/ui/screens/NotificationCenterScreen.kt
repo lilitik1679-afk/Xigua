@@ -22,8 +22,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
@@ -403,11 +405,18 @@ fun NotificationCenterScreen(
             dismissText = "关闭",
             onDismissAction = { inspectingItem = null },
         ) {
-            Text(
-                text = detail.content,
-                style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurface,
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 360.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                Text(
+                    text = detail.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurface,
+                )
+            }
         }
     }
 }
@@ -475,8 +484,11 @@ private fun NotificationItemCard(
         }
 
         if (item.content.isNotBlank()) {
+            val previewText = remember(item.content) {
+                item.content.replace(Regex("\\n+"), " ").trim()
+            }
             Text(
-                text = item.content,
+                text = previewText,
                 style = MaterialTheme.typography.bodySmall,
                 color = scheme.onSurfaceVariant,
                 maxLines = 3,

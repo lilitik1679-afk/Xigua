@@ -11,6 +11,9 @@ import com.example.ruichekong.data.RuiUserSettings
 import com.example.ruichekong.data.summarizeDoorsState
 import com.example.ruichekong.data.summarizeTyresState
 import com.example.ruichekong.data.resolveDashboardMetrics
+import com.example.ruichekong.data.resolveForegroundSilentRefreshIntervalMs
+import com.example.ruichekong.data.resolveStripSlotLimit
+import com.example.ruichekong.data.resolveWidgetActiveThermalTag
 import com.example.ruichekong.data.resolveWidgetBusySlot
 import com.example.ruichekong.data.widgetSnapshotOf
 import com.example.ruichekong.widget.WidgetCommand
@@ -194,6 +197,7 @@ class WidgetSnapshotAndSyncTest {
         fetchedAgo: Long? = null,
         lastAttemptAgo: Long = 24 * 60 * minute,
         rateLimitRemaining: Long = 0L,
+        isCharging: Boolean = false,
     ) = evaluateWidgetSyncDecision(
         source = source,
         autoSyncEnabled = autoSync,
@@ -203,6 +207,7 @@ class WidgetSnapshotAndSyncTest {
         lastAttemptMs = now - lastAttemptAgo,
         rateLimitUntilMs = now + rateLimitRemaining,
         nowMs = now,
+        isCharging = isCharging,
     )
 
     @Test
@@ -242,6 +247,69 @@ class WidgetSnapshotAndSyncTest {
         assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Boot, fetchedAgo = 6 * minute))
         // 从未同步过一定放行
         assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.WidgetUpdate, fetchedAgo = null))
+        // 充电中闹钟新鲜度缩至 4 分钟，充完电恢复常规阈值，且限流优先拦截
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.Alarm, interval = 30, fetchedAgo = 3 * minute, isCharging = true))
+        assertEquals(WidgetSyncDecision.Proceed, decide(WidgetSyncSource.Alarm, interval = 30, fetchedAgo = 5 * minute, isCharging = true))
+        assertEquals(WidgetSyncDecision.SkipFresh, decide(WidgetSyncSource.Alarm, interval = 30, fetchedAgo = 5 * minute, isCharging = false))
+        assertEquals(
+            WidgetSyncDecision.SkipRateLimited,
+            decide(WidgetSyncSource.Alarm, interval = 30, fetchedAgo = 5 * minute, rateLimitRemaining = 5 * minute, isCharging = true),
+        )
+    }
+
+    @Test
+    fun foregroundSilentRefreshAdaptsToChargingActiveAndParkedStates() {
+        val baseState = DemoVehicleFactory.stateFor(PowertrainType.PHEV)
+        // 充电中（插混/纯电）：30 秒静默刷一次
+        assertEquals(30_000L, resolveForegroundSilentRefreshIntervalMs(baseState.copy(isCharging = true), PowertrainType.PHEV))
+        assertEquals(30_000L, resolveForegroundSilentRefreshIntervalMs(baseState.copy(isCharging = true), PowertrainType.BEV))
+        // 纯油车绝不误判充电
+        assertEquals(90_000L, resolveForegroundSilentRefreshIntervalMs(baseState.copy(isCharging = true, acOn = false, engineRunning = false, powerOn = false), PowertrainType.ICE))
+        // 插枪待充或空调/发动机运行：45 秒
+        assertEquals(45_000L, resolveForegroundSilentRefreshIntervalMs(baseState.copy(isCharging = false, dcGunConnected = true, acOn = false, engineRunning = false), PowertrainType.PHEV))
+        assertEquals(45_000L, resolveForegroundSilentRefreshIntervalMs(baseState.copy(isCharging = false, dcGunConnected = false, acGunConnected = false, acOn = true), PowertrainType.PHEV))
+        // 正常停放前台停留：90 秒
+        assertEquals(
+            90_000L,
+            resolveForegroundSilentRefreshIntervalMs(
+                baseState.copy(isCharging = false, dcGunConnected = false, acGunConnected = false, acOn = false, engineRunning = false, powerOn = false),
+                PowertrainType.PHEV,
+            ),
+        )
+    }
+
+    @Test
+    fun stripSupportsThreeQuickControlsOnStandardWidthAndShowsActiveThermalStatus() {
+        // 4×1 宽度适配：常规宽度恢复为 3 个快捷控车，窄屏与超大字号退为 2 个
+        assertEquals(3, resolveStripSlotLimit(345f, largeText = false))
+        assertEquals(3, resolveStripSlotLimit(330f, largeText = false))
+        assertEquals(3, resolveStripSlotLimit(296f, largeText = false))
+        assertEquals(2, resolveStripSlotLimit(248f, largeText = false))
+        assertEquals(2, resolveStripSlotLimit(345f, largeText = true))
+
+        // 小组件状态行：携带座椅加热/通风、方向盘加热与充电状态
+        val base = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.PHEV),
+            DemoVehicleFactory.stateFor(PowertrainType.PHEV).copy(
+                isCharging = false,
+                acOn = false,
+                steeringHeatOn = false,
+                sentinelMode = false,
+                seatHeating = mapOf("driver" to 2),
+                seatVentilating = emptyMap(),
+            ),
+            RuiUserSettings(),
+            isDemo = true,
+        )
+        assertTrue(base.seatHeatOn)
+        assertFalse(base.seatVentOn)
+        assertEquals("座椅加热" to false, resolveWidgetActiveThermalTag(base))
+        assertEquals("座椅·方向盘加热" to false, resolveWidgetActiveThermalTag(base.copy(steeringHeatOn = true)))
+        assertEquals("方向盘加热" to false, resolveWidgetActiveThermalTag(base.copy(seatHeatOn = false, steeringHeatOn = true)))
+        assertEquals("座椅通风" to false, resolveWidgetActiveThermalTag(base.copy(seatHeatOn = false, seatVentOn = true)))
+        assertEquals("充电 46kW" to true, resolveWidgetActiveThermalTag(base.copy(isCharging = true, chargingPowerKw = 45.8)))
+        assertEquals("空调 24°" to false, resolveWidgetActiveThermalTag(base.copy(seatHeatOn = false, acOn = true, acTargetTempC = 24.0)))
+        assertNull(resolveWidgetActiveThermalTag(base.copy(seatHeatOn = false, acOn = false, sentinelMode = false)))
     }
 
     @Test

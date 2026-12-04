@@ -12,6 +12,7 @@ import com.chery.sdk.ControlEventType
 import com.example.ruichekong.RuiXingApp
 import com.example.ruichekong.data.CachedWidgetSnapshot
 import com.example.ruichekong.data.QuickControlSlot
+import com.example.ruichekong.data.RuiPreferencesStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -75,39 +76,58 @@ class RuiWidgetControlAction : ActionCallback {
         val store = app.preferencesStore
         val command = WidgetCommand.entries.find { it.name == parameters[CommandKey] }
         val key = parameters[VehicleKey]
-        val snapshot = store.loadWidgetSnapshot()
-        if (key.isNullOrEmpty() || command == null || key != snapshot.vehicleKey || parameters[DemoKey] != snapshot.isDemo) {
-            RuiCarWidgetUpdater.requestUpdate(context, priorityGlanceId = glanceId)
+        val demo = parameters[DemoKey] ?: false
+        if (key.isNullOrEmpty() || command == null) {
+            RuiCarWidgetUpdater.requestUpdatePriorityFast(context, priorityGlanceId = glanceId)
             return
         }
-        val accepted = store.setWidgetNotice(
-            vehicleKey = key,
-            isDemo = snapshot.isDemo,
-            notice = "正在${command.label}…",
-            durationMs = 60_000L,
-            busy = true,
-            onlyIfIdle = true,
-            busySlotId = command.slot.id,
-        )
-        if (!accepted) return
-
-        // 优先更新用户刚点到的这块小组件，让转圈反馈立即可见
-        RuiCarWidgetUpdater.requestUpdate(context, priorityGlanceId = glanceId)
-        app.diagnosticLogger.info("WIDGET_CTRL", "tap command=${command.name} slot=${command.slot.id} demo=${snapshot.isDemo}")
+        val busyNotice = "正在${command.label}…"
+        // 1. 0ms 内存态防重入占位，不等待 DataStore 磁盘 fsync，点击瞬间即进入忙碌反馈
+        if (!store.tryBeginInMemoryWidgetTap(
+                vehicleKey = key,
+                isDemo = demo,
+                notice = busyNotice,
+                busySlotId = command.slot.id,
+                durationMs = 60_000L,
+            )
+        ) {
+            return
+        }
+        app.warmUpControlConnectionAsync()
 
         val requestId = UUID.randomUUID().toString()
         val tapElapsedMs = SystemClock.elapsedRealtime()
+        // 2. 并行落盘 + 发起单发控车；主路径立即仅刷当前被点中的 1 块精确尺寸小组件（SizeMode.Exact）
         val job = app.appScope.launch {
+            val tapState = store.beginWidgetControlTap(
+                vehicleKey = key,
+                isDemo = demo,
+                notice = busyNotice,
+                busySlotId = command.slot.id,
+                requestId = requestId,
+                durationMs = 60_000L,
+            )
+            if (tapState != RuiPreferencesStore.WidgetTapBeginResult.Accepted) {
+                store.clearInMemoryWidgetOverlayIfMatching(key, demo, busyNotice, allowWhileBusy = true)
+                if (tapState == RuiPreferencesStore.WidgetTapBeginResult.Mismatch) {
+                    RuiCarWidgetUpdater.requestUpdatePriorityFast(app, priorityGlanceId = glanceId)
+                }
+                return@launch
+            }
             executeWidgetControlSingleShot(
                 app = app,
                 key = key,
                 command = command,
-                demo = snapshot.isDemo,
+                demo = demo,
                 requestId = requestId,
                 tapElapsedMs = tapElapsedMs,
                 priorityGlanceId = glanceId,
+                alreadyClaimed = true,
             )
         }
+        RuiCarWidgetUpdater.requestUpdatePriorityFast(context, priorityGlanceId = glanceId)
+        app.diagnosticLogger.info("WIDGET_CTRL", "tap command=${command.name} slot=${command.slot.id} demo=$demo")
+
         // 在系统 10 秒广播上限内安全等待，既保活执行高优先级，又不阻塞超长唤醒
         withTimeoutOrNull(ACTION_LEASE_WAIT_MS) { job.join() }
     }
@@ -121,10 +141,18 @@ private suspend fun executeWidgetControlSingleShot(
     requestId: String,
     tapElapsedMs: Long,
     priorityGlanceId: GlanceId? = null,
+    alreadyClaimed: Boolean = false,
 ) {
+    var reportedFinal = false
     suspend fun reportFinal(text: String, durationMs: Long) {
-        app.preferencesStore.setWidgetNotice(key, demo, text, durationMs, busy = false, busySlotId = "")
-        RuiCarWidgetUpdater.requestUpdate(app, priorityGlanceId = priorityGlanceId)
+        if (reportedFinal) return
+        reportedFinal = true
+        // 先 0ms 写入内存态再刷桌面与异步落盘，避免 SUCCESS 后还要等磁盘 fsync 才停止转圈
+        app.preferencesStore.setInMemoryWidgetOverlay(key, demo, text, durationMs, busy = false, busySlotId = "")
+        app.appScope.launch {
+            app.preferencesStore.setWidgetNotice(key, demo, text, durationMs, busy = false, busySlotId = "")
+        }
+        RuiCarWidgetUpdater.requestUpdatePriorityFast(app, priorityGlanceId = priorityGlanceId)
         // 主动按时清理提示并刷新桌面，避免 Glance 会话休眠后桌面长期残留旧提示
         app.appScope.launch {
             delay(durationMs + 150L)
@@ -150,11 +178,20 @@ private suspend fun executeWidgetControlSingleShot(
             reportFinal("请到车控页确认${command.label}", ERROR_NOTICE_MS)
             return
         }
-        if (!app.preferencesStore.claimWidgetCommand(key, demo, requestId)) {
+        if (!alreadyClaimed && !app.preferencesStore.claimWidgetCommand(key, demo, requestId)) {
             reportFinal("操作中断，请核对车况", ERROR_NOTICE_MS)
             return
         }
-        val result = repo.runControl(command.action, command.label, current)
+        val successText = (if (demo) "演示 · " else "") + "${command.label}成功"
+        val result = repo.runControl(
+            action = command.action,
+            actionLabel = command.label,
+            snapshot = current,
+            onControlConfirmed = {
+                // 车端回执 SUCCESS 立即结束转圈，不再白等 6.6 秒 postControlSyncDelaysMs 二次回读
+                reportFinal(successText, SUCCESS_NOTICE_MS)
+            },
+        )
         val (message, duration) = when {
             result == null -> "未发送，请查看车控" to ERROR_NOTICE_MS
             result.uncertain -> if (result.ticket?.canQueryReceipt == true) {
@@ -163,7 +200,7 @@ private suspend fun executeWidgetControlSingleShot(
                 "缺少流水号，请刷新车况" to 8_000L
             }
             result.phase == ControlEventType.STATE_SYNCED || result.phase == ControlEventType.SUCCESS ->
-                ((if (demo) "演示 · " else "") + "${command.label}成功") to SUCCESS_NOTICE_MS
+                successText to SUCCESS_NOTICE_MS
             repo.uiState.value.rateLimitRemainingSec > 0 -> "操作频繁，请稍后再试" to ERROR_NOTICE_MS
             else -> formatWidgetControlFailureNotice(command.label, result.message) to ERROR_NOTICE_MS
         }

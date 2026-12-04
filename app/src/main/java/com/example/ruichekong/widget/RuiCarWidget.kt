@@ -40,7 +40,6 @@ import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.appWidgetBackground
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.provideContent
-import androidx.glance.appwidget.updateAll
 import androidx.glance.background
 import androidx.glance.layout.Alignment
 import androidx.glance.layout.Box
@@ -69,10 +68,11 @@ import com.example.ruichekong.data.CachedWidgetSnapshot
 import com.example.ruichekong.data.ColorPaletteMode
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.QuickControlSlot
-import com.example.ruichekong.data.RuiPreferencesStore
 import com.example.ruichekong.data.WidgetContentState
 import com.example.ruichekong.data.effectiveWidgetSlots
 import com.example.ruichekong.data.resolveDashboardMetrics
+import com.example.ruichekong.data.resolveStripSlotLimit
+import com.example.ruichekong.data.resolveWidgetActiveThermalTag
 import com.example.ruichekong.data.summarizeDoorsState
 import com.example.ruichekong.data.summarizeWindowsState
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
@@ -80,9 +80,12 @@ import com.example.ruichekong.ui.components.widgetDrawableRes
 import com.example.ruichekong.ui.theme.RuiDarkColorScheme
 import com.example.ruichekong.ui.theme.RuiLightColorScheme
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -93,29 +96,24 @@ private val updateTime = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 private val updateDate = DateTimeFormatter.ofPattern("M/d HH:mm", Locale.ROOT)
 
 class RuiCarWidget : GlanceAppWidget() {
-    // 精简为 10 个真正存在布局差异的响应式尺寸断点，降低每次刷新 RemoteViews 合成与 IPC 耗时
-    override val sizeMode = if (Build.VERSION.SDK_INT < 31) SizeMode.Exact else SizeMode.Responsive(
-        setOf(
-            DpSize(110.dp, 48.dp), DpSize(128.dp, 124.dp), DpSize(164.dp, 160.dp),
-            DpSize(248.dp, 56.dp), DpSize(296.dp, 58.dp), DpSize(360.dp, 58.dp),
-            DpSize(248.dp, 124.dp), DpSize(264.dp, 152.dp), DpSize(320.dp, 164.dp), DpSize(360.dp, 168.dp),
-        ),
-    )
+    // 统一采用 SizeMode.Exact：按桌面实际报告的精确宽高仅合成 1 套 RemoteViews，
+    // 相比 10 断点 Responsive 降低 5–10 倍组合与 Binder IPC 耗时，显著消除点击响应延迟。
+    override val sizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId): Unit = coroutineScope {
-        // 一个桌面实例的各个尺寸共享一次快照解码，Glance 会话结束时一同取消。
-        val content = RuiPreferencesStore(context).widgetContent.stateIn(this)
-        val defaultSize = if (Build.VERSION.SDK_INT < 31) {
+        // 复用全局单例 PreferencesStore（含 0ms 内存态点击覆盖层），避免冷启动重复解码。
+        val content = RuiXingApp.from(context).preferencesStore.widgetContent.stateIn(this)
+        val defaultSize = runCatching {
             val widgetId = GlanceAppWidgetManager(context).getAppWidgetId(id)
             val density = context.resources.displayMetrics.density
             AppWidgetManager.getInstance(context).getAppWidgetInfo(widgetId)?.let {
                 DpSize((it.minWidth / density).dp, (it.minHeight / density).dp)
             }
-        } else null
+        }.getOrNull()
         provideContent {
             val state by content.collectAsState()
             val notice = currentWidgetNotice(state.snapshot)
-            // 旧桌面首次绑定可能没有尺寸；此时使用所选入口的默认大小，直到桌面上报实际边界。
+            // 首次绑定若桌面尚未上报尺寸，回退使用所选规格默认边界。
             if (defaultSize != null && !LocalAppWidgetOptions.current.hasWidgetBounds()) {
                 CompositionLocalProvider(LocalSize provides defaultSize) { WidgetCard(state, notice) }
             } else {
@@ -193,7 +191,15 @@ internal fun WidgetCard(
                 Range(snapshot, 18)
                 Label(notice.ifEmpty { snapshot.shortStatus }, 11)
             }
-            size.height < 96.dp -> Strip(snapshot, slots.take(if (size.width < 292.dp || largeText) 2 else 3), card, notice, interactive, busySlotId)
+            size.height < 96.dp -> Strip(
+                snapshot = snapshot,
+                slots = slots.take(resolveStripSlotLimit(size.width.value, largeText)),
+                card = card,
+                notice = notice,
+                interactive = interactive,
+                oled = oled,
+                busySlotId = busySlotId,
+            )
             size.width < 220.dp -> Compact(snapshot, card, notice, largeText)
             else -> Dashboard(
                 snapshot = snapshot,
@@ -211,7 +217,7 @@ internal fun WidgetCard(
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4×1 快捷条（保持原设计）
+// 4×1 快捷条（保留原卡片质感，最多 3 键与 4×2 统一高亮，双行清晰呈现续航/车图与车辆状态）
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -221,38 +227,73 @@ private fun Strip(
     card: GlanceModifier,
     notice: String,
     interactive: Boolean,
+    oled: Boolean,
     busySlotId: String,
 ) {
+    val colors = GlanceTheme.colors
     val width = LocalSize.current.width
-    val wideStrip = width >= 336.dp
-    val carWidth = if (wideStrip) 80.dp else 58.dp
-    val carHeight = if (wideStrip) 42.dp else 38.dp
-    Row(card.padding(start = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(GlanceModifier.defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
-            Range(snapshot, if (wideStrip) 22 else 20)
-            Label(
-                text = notice.ifEmpty { snapshot.shortStatus },
-                size = 11,
-                color = if (notice.isNotEmpty()) GlanceTheme.colors.onSurface else GlanceTheme.colors.onSurfaceVariant,
-            )
+    val wideStrip = width >= 320.dp
+    val park = parkState(snapshot)
+    val windows = summarizeWindowsState(snapshot.windowsState)
+    val activeTag = resolveWidgetActiveThermalTag(snapshot)
+    val statusText: String
+    val statusColor: ColorProvider
+    when {
+        notice.isNotEmpty() -> { statusText = notice; statusColor = colors.onSurface }
+        park.lockAlert -> { statusText = park.lock; statusColor = colors.error }
+        park.windowAlert -> { statusText = park.window; statusColor = colors.error }
+        windows.isVentOnly -> { statusText = "${park.lock} · ${park.window}"; statusColor = colors.onSurface }
+        activeTag != null -> {
+            statusText = "${park.lock} · ${activeTag.first}"
+            statusColor = if (activeTag.second) colors.tertiary else colors.onSurface
         }
-        Spacer(GlanceModifier.width(4.dp))
-        // 4×1 固定给实车图预留独立槽位，无论是否显示控车提示或长文本状态都绝不消失或被挤压为 0
-        Box(GlanceModifier.width(carWidth).fillMaxHeight(), contentAlignment = Alignment.Center) {
-            Car(snapshot, GlanceModifier.width(carWidth).height(carHeight))
+        else -> { statusText = "${park.lock} · ${park.window}"; statusColor = colors.onSurfaceVariant }
+    }
+    val btnWidth = 42.dp
+    val btnHeight = 42.dp
+    val btnGap = if (wideStrip) 6.dp else 5.dp
+
+    Row(
+        card.padding(start = 13.dp, end = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(GlanceModifier.defaultWeight(), verticalAlignment = Alignment.CenterVertically) {
+            Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Range(snapshot, if (wideStrip) 21 else 19)
+                Spacer(GlanceModifier.width(6.dp))
+                Box(
+                    GlanceModifier.defaultWeight().height(if (wideStrip) 32.dp else 28.dp),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Car(snapshot, GlanceModifier.width(if (wideStrip) 60.dp else 50.dp).height(if (wideStrip) 32.dp else 28.dp))
+                }
+            }
+            Spacer(GlanceModifier.height(2.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(dotColor(snapshot, park))
+                Spacer(GlanceModifier.width(4.dp))
+                Label(text = statusText, size = 11, color = statusColor)
+            }
         }
         if (slots.isNotEmpty()) {
-            Spacer(GlanceModifier.width(2.dp))
-            Spacer(GlanceModifier.width(1.dp).height(22.dp).background(GlanceTheme.colors.surfaceVariant))
-        }
-        slots.forEach { slot ->
-            DockButton(snapshot, slot, GlanceModifier.size(48.dp), interactive, busy = busySlotId == slot.id)
+            Spacer(GlanceModifier.width(10.dp))
+            slots.forEachIndexed { index, slot ->
+                if (index > 0) Spacer(GlanceModifier.width(btnGap))
+                DockButton(
+                    snapshot = snapshot,
+                    slot = slot,
+                    modifier = GlanceModifier.width(btnWidth).height(btnHeight),
+                    interactive = interactive,
+                    oled = oled,
+                    busy = busySlotId == slot.id,
+                )
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// 2×2 实车卡：留白、整车、一行停车状态
+// 2×2 实车卡：留白、整车、一行停车与热舒适状态
 // ---------------------------------------------------------------------------------------------
 
 @Composable
@@ -262,14 +303,18 @@ private fun Compact(snapshot: CachedWidgetSnapshot, card: GlanceModifier, notice
     val narrow = size.width < 145.dp || largeText
     val park = parkState(snapshot)
     val windows = summarizeWindowsState(snapshot.windowsState)
+    val activeTag = resolveWidgetActiveThermalTag(snapshot)
     val statusText: String
     val statusColor: ColorProvider
     when {
         notice.isNotEmpty() -> { statusText = notice; statusColor = colors.onSurface }
         park.lockAlert -> { statusText = park.lock; statusColor = colors.error }
         park.windowAlert -> { statusText = park.window; statusColor = colors.error }
-        windows.isVentOnly -> { statusText = "车窗通风中"; statusColor = colors.onSurfaceVariant }
-        snapshot.powertrain != PowertrainType.ICE && snapshot.isCharging -> { statusText = "${park.lock} · 充电中"; statusColor = colors.tertiary }
+        windows.isVentOnly -> { statusText = "车窗通风中"; statusColor = colors.onSurface }
+        activeTag != null -> {
+            statusText = "${park.lock} · ${activeTag.first}"
+            statusColor = if (activeTag.second) colors.tertiary else colors.onSurface
+        }
         else -> { statusText = park.lock; statusColor = colors.onSurfaceVariant }
     }
     Column(card.padding(horizontal = if (narrow) 12.dp else 15.dp, vertical = if (narrow) 10.dp else 13.dp)) {
@@ -407,12 +452,34 @@ private fun StatusDot(color: ColorProvider) {
 @Composable
 private fun ParkLine(snapshot: CachedWidgetSnapshot, park: ParkState, textSize: Int) {
     val colors = GlanceTheme.colors
+    val windows = summarizeWindowsState(snapshot.windowsState)
+    val activeTag = resolveWidgetActiveThermalTag(snapshot)
+    val secondText: String
+    val secondColor: ColorProvider
+    when {
+        park.windowAlert -> {
+            secondText = park.window
+            secondColor = colors.error
+        }
+        windows.isVentOnly -> {
+            secondText = park.window
+            secondColor = colors.onSurface
+        }
+        activeTag != null -> {
+            secondText = activeTag.first
+            secondColor = if (activeTag.second) colors.tertiary else colors.onSurface
+        }
+        else -> {
+            secondText = park.window
+            secondColor = colors.onSurfaceVariant
+        }
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
         StatusDot(dotColor(snapshot, park))
         Spacer(GlanceModifier.width(5.dp))
         Label(park.lock, textSize, color = if (park.lockAlert) colors.error else colors.onSurfaceVariant)
-        Spacer(GlanceModifier.width(8.dp))
-        Label(park.window, textSize, color = if (park.windowAlert) colors.error else colors.onSurfaceVariant)
+        Spacer(GlanceModifier.width(7.dp))
+        Label(secondText, textSize, color = secondColor)
     }
 }
 
@@ -504,27 +571,28 @@ private fun isSlotActive(slot: QuickControlSlot, snapshot: CachedWidgetSnapshot)
         QuickControlSlot.Windows, QuickControlSlot.FindCar -> false
     }
 
-/** 4×1 长条沿用的圆形图标键。 */
+/** 4×1 长条控车键：与 4×2 统一激活态视觉（开启态主色实心高对比、静置为浅瓷砖、执行中内联转圈）。 */
 @Composable
 private fun DockButton(
     snapshot: CachedWidgetSnapshot,
     slot: QuickControlSlot,
     modifier: GlanceModifier,
     interactive: Boolean,
+    oled: Boolean,
     busy: Boolean = false,
 ) {
     val colors = GlanceTheme.colors
     val command = WidgetCommand.forSlot(slot, snapshot)
     val active = isSlotActive(slot, snapshot)
     val label = if (busy) "正在${command.label}" else command.label
-    val foreground = if (active) colors.onPrimaryContainer else colors.onSurface
-    val tile = modifier.widgetCommand(command, snapshot, interactive)
+    val background = if (active) colors.primary else tileColor(oled)
+    val foreground = if (active) colors.onPrimary else colors.onSurface
+    val tile = modifier.tileBackground(background).widgetCommand(command, snapshot, interactive)
     Box(tile.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        if (active) Spacer(GlanceModifier.size(34.dp).background(ImageProvider(R.drawable.rui_widget_btn_circle), colorFilter = ColorFilter.tint(colors.primaryContainer)))
         if (busy) {
-            CircularProgressIndicator(GlanceModifier.size(20.dp), color = foreground)
+            CircularProgressIndicator(GlanceModifier.size(18.dp), color = foreground)
         } else {
-            Image(ImageProvider(slotIcon(slot, snapshot)), null, GlanceModifier.size(22.dp), colorFilter = ColorFilter.tint(foreground))
+            Image(ImageProvider(slotIcon(slot, snapshot)), null, GlanceModifier.size(20.dp), colorFilter = ColorFilter.tint(foreground))
         }
     }
 }
@@ -637,18 +705,61 @@ object RuiCarWidgetUpdater {
         return allReceiverClasses.any { manager.getAppWidgetIds(ComponentName(app, it)).isNotEmpty() }
     }
 
+    /**
+     * 极速优先刷新被点中的单块小组件（< 50ms 显示反馈），其余桌面组件异步并发更新，
+     * 避免桌面上放置多块小组件时串行 RemoteViews IPC 造成点击卡顿感。
+     */
+    suspend fun requestUpdatePriorityFast(context: Context, priorityGlanceId: GlanceId?) {
+        val app = context.applicationContext
+        if (priorityGlanceId == null) {
+            requestUpdate(app)
+            return
+        }
+        try {
+            val widget = RuiCarWidget()
+            widget.update(app, priorityGlanceId)
+            RuiXingApp.from(app).appScope.launch {
+                runCatching {
+                    val allIds = GlanceAppWidgetManager(app).getGlanceIds(RuiCarWidget::class.java)
+                    val others = allIds.filter { it != priorityGlanceId }
+                    if (others.isNotEmpty()) {
+                        coroutineScope {
+                            others.map { otherId ->
+                                async { runCatching { widget.update(app, otherId) } }
+                            }.awaitAll()
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("RuiWidget", "桌面极速更新失败（${e.javaClass.simpleName}）")
+        }
+    }
+
     suspend fun requestUpdate(context: Context, priorityGlanceId: GlanceId? = null) {
         val app = context.applicationContext
         try {
             val widget = RuiCarWidget()
+            val allIds = GlanceAppWidgetManager(app).getGlanceIds(RuiCarWidget::class.java)
+            if (allIds.isEmpty()) return
             if (priorityGlanceId != null) {
                 widget.update(app, priorityGlanceId)
-                val allIds = GlanceAppWidgetManager(app).getGlanceIds(RuiCarWidget::class.java)
-                for (otherId in allIds) {
-                    if (otherId != priorityGlanceId) widget.update(app, otherId)
+                val others = allIds.filter { it != priorityGlanceId }
+                if (others.isNotEmpty()) {
+                    coroutineScope {
+                        others.map { otherId ->
+                            async { runCatching { widget.update(app, otherId) } }
+                        }.awaitAll()
+                    }
                 }
             } else {
-                widget.updateAll(app)
+                coroutineScope {
+                    allIds.map { id ->
+                        async { runCatching { widget.update(app, id) } }
+                    }.awaitAll()
+                }
             }
         } catch (e: CancellationException) {
             throw e
