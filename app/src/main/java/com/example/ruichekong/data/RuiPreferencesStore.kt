@@ -97,19 +97,19 @@ internal data class DashboardLayoutMetrics(
     val bottomWithDockDp: Int,
     val bottomNoDockDp: Int,
     val nameSp: Int,
+    val energySp: Int,
     val nameRangeGapDp: Int,
     val rangeSp: Int,
     val rangeParkGapDp: Int,
     val parkSp: Int,
     val dockGapDp: Int,
     val dockHeightDp: Int,
-    val showUpdatedAt: Boolean,
 )
 
 /**
  * 结合卡片真实高度与系统字体缩放系数计算 4×2 主控卡的垂直尺寸，
  * 保证在 Flyme Aicy / HyperOS / OriginOS / ColorOS 等 126–184dp 卡片及大字体下，
- * 左侧「车名 + 续航 + 已锁车/车窗状态」始终完整显示、零裁切。
+ * 「顶栏车名与油电量 + 续航 + 已锁车/车窗状态 + 控车坞」始终完整显示、零裁切。
  */
 internal fun resolveDashboardMetrics(
     widthDp: Float,
@@ -126,27 +126,27 @@ internal fun resolveDashboardMetrics(
             bottomWithDockDp = 11,
             bottomNoDockDp = 13,
             nameSp = if (wide) 13 else 12,
-            nameRangeGapDp = 2,
+            energySp = if (wide) 12 else 11,
+            nameRangeGapDp = 4,
             rangeSp = if (wide) 29 else 26,
             rangeParkGapDp = 3,
             parkSp = 12,
             dockGapDp = 8,
             dockHeightDp = 46,
-            showUpdatedAt = true,
         )
         effectiveHeight >= 146f -> DashboardLayoutMetrics(
             insetDp = if (wide) 15 else 13,
-            topDp = 9,
+            topDp = 10,
             bottomWithDockDp = 9,
             bottomNoDockDp = 12,
             nameSp = 12,
-            nameRangeGapDp = 1,
-            rangeSp = if (wide) 24 else 22,
+            energySp = 11,
+            nameRangeGapDp = 2,
+            rangeSp = if (wide) 25 else 22,
             rangeParkGapDp = 2,
             parkSp = 11,
             dockGapDp = 6,
             dockHeightDp = 42,
-            showUpdatedAt = true,
         )
         else -> DashboardLayoutMetrics(
             insetDp = if (wide) 14 else 12,
@@ -154,13 +154,13 @@ internal fun resolveDashboardMetrics(
             bottomWithDockDp = 7,
             bottomNoDockDp = 9,
             nameSp = 11,
+            energySp = 10,
             nameRangeGapDp = 0,
             rangeSp = 20,
             rangeParkGapDp = 1,
             parkSp = 10,
             dockGapDp = 4,
             dockHeightDp = 38,
-            showUpdatedAt = effectiveHeight >= 124f,
         )
     }
 }
@@ -168,6 +168,30 @@ internal fun resolveDashboardMetrics(
 internal fun resolveStripSlotLimit(widthDp: Float, largeText: Boolean): Int = when {
     largeText || widthDp < 276f -> 2
     else -> 3
+}
+
+/**
+ * 按实车动力类型生成桌面小组件使用的直观中文油量/电量文本（零图标、零 Emoji）：
+ * - 纯燃油（ICE）：`油量 46%`
+ * - 纯电（BEV）：`电量 84%`
+ * - 插混（PHEV）：常规 `电量 84% · 油量 62%`、紧凑 `电 84% · 油 62%`，单项缺失时自动降级为单项。
+ */
+internal fun formatWidgetEnergyLabel(
+    snapshot: CachedWidgetSnapshot,
+    compact: Boolean = false,
+): String {
+    val soc = snapshot.socPercent?.takeIf { it in 0..100 }
+    val fuel = snapshot.fuelPercent?.takeIf { it in 0..100 }
+    return when (snapshot.powertrain) {
+        PowertrainType.ICE -> fuel?.let { "油量 $it%" }.orEmpty()
+        PowertrainType.BEV -> soc?.let { "电量 $it%" }.orEmpty()
+        PowertrainType.PHEV -> when {
+            soc != null && fuel != null -> if (compact) "电 $soc% · 油 $fuel%" else "电量 $soc% · 油量 $fuel%"
+            soc != null -> "电量 $soc%"
+            fuel != null -> "油量 $fuel%"
+            else -> ""
+        }
+    }
 }
 
 /** 提炼当前激活的充电、加热/通风、空调、启停或哨兵状态标签，用于小组件状态行直观展示。 */

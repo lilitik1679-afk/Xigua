@@ -32,14 +32,24 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:maxLines="1"
-        android:text="1182"
+        android:text="1182 km"
         android:textColor="@color/widget_preview_text"
-        android:textSize="26sp"
+        android:textSize="24sp"
         android:textStyle="bold" />
 
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginTop="1dp"
+        android:maxLines="1"
+        android:text="电 84% · 油 62%"
+        android:textColor="@color/widget_preview_muted"
+        android:textSize="11sp" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="1dp"
         android:maxLines="1"
         android:text="已锁车"
         android:textColor="@color/widget_preview_muted"

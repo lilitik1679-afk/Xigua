@@ -848,4 +848,17 @@ class DiagnosticLoggerTest {
         assertTrue(report.contains("vehicleCommand/airState"))
         assertTrue(report.contains("vehicleCommand/seatHeating"))
     }
+
+    @Test
+    fun sanitizerRedactsEncryptedBffQueryParams() {
+        val url = "https://mobile-consumer-sapp.chery.cn/web/chery/car-service/v2/car-manage/detail-simple?encryptParam=hZ2HwSXp-/Ej49g57z9tDSIb7pR114ZBmDfZUIHK7xhQHyv0&page=1"
+        val cleanUrl = RuiLogSanitizer.sanitizeHttpUrl(url)
+        assertFalse(cleanUrl.contains("hZ2HwSXp"))
+        assertTrue(cleanUrl.contains("encryptParam=[REDACTED]"))
+        assertTrue(cleanUrl.contains("page=1"))
+
+        val cleanText = RuiLogSanitizer.sanitizeText("GET detail-simple?encryptParam=JJu9PiQnxpQXOEADhmhcY2McjTVQdon2jOtjXRg-JGh21kR8")
+        assertFalse(cleanText.contains("JJu9PiQnxpQXOEAD"))
+        assertTrue(cleanText.contains("encryptParam=[REDACTED]"))
+    }
 }

@@ -498,6 +498,12 @@ fun VehicleControlScreen(
                                     showTyres = showTyresSection,
                                     onOpenWindows = {
                                         RuiHaptics.click(view)
+                                        if (vehicle?.platform == PlatformKind.LEGACY_TSP_V2 && !uiState.isDemoMode) {
+                                            repository?.diagnosticLogger?.info(
+                                                "GEN2_ADAPT",
+                                                "open-window-dialog platform=${vehicle.platform} lock=$doorLocked win=${state.windowsState} caps=(close=${controlCaps.windows},vent=${controlCaps.windowVent},open=${controlCaps.windowOpen})",
+                                            )
+                                        }
                                         showWindowDialog = true
                                     },
                                     modifier = Modifier.padding(horizontal = 18.dp),
@@ -670,6 +676,13 @@ fun VehicleControlScreen(
                 ) {
                     Text("一键降下车窗", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                 }
+            } else if (vehicle?.platform == PlatformKind.LEGACY_TSP_V2 && !uiState.isDemoMode) {
+                Text(
+                    text = "二代平台当前开放一键全关与留缝透气，暂未确认全降所有车窗协议。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
         }
     }

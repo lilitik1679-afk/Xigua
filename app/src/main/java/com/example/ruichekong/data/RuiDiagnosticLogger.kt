@@ -41,6 +41,7 @@ object RuiLogSanitizer {
             "id_?card(?:_?no|_?num)?|cert_?no|cert_?num|buyer_?cert_?no|invoice_?no|order_?no|contract_?no|" +
             "union_?id|open_?id|email|owner_?name|real_?name|user_?name|nick_?name|buyer_?name|dealer_?name|dealer_?code|shop_?name|store_?name|" +
             "sig|sign|signature|user_?sig|private_?map_?key|stream_?key|play_?key|auth_?key|access_?key|secret_?key|app_?key|tx_?secret|tx_?time|" +
+            "encrypt_?param|encrypted_?param|encrypt_?data|" +
             "room_?id|room_?no|room_?code|trtc_?room_?id|" +
             "tuser_?id|tsp_?user_?id|dtsp_?user_?id|stsp_?user_?id|hu_?user_?id|master_?user_?id|user_?id|user_?code|account_?id|member_?id|bind_?id|owner_?id|vehicle_?id|car_?id|client_?id|session_?id"
 
@@ -130,6 +131,7 @@ object RuiLogSanitizer {
         "plate", "plateno", "platenum", "platenumber", "license", "licenseno", "licensenum", "licenseplate", "carplate", "carno", "carnumber",
         "cookie", "authorization", "signature", "sign", "sig", "usersig", "secret", "sessionid",
         "key", "appkey", "accesskey", "secretkey", "streamkey", "playkey", "authkey", "txsecret", "txtime",
+        "encryptparam", "encryptedparam", "encryptdata",
         "roomid", "roomno", "roomcode", "trtcroomid", "privatemapkey",
     )
 
@@ -137,6 +139,7 @@ object RuiLogSanitizer {
     private val sensitiveKeyFragments = listOf(
         "token", "passwd", "password", "secret", "authorization", "authtoken",
         "usersig", "accesskey", "secretkey", "streamkey", "playkey", "authkey", "txsecret",
+        "encryptparam", "encryptedparam",
         "globalid", "cookie", "mobile", "phone", "idcard", "certno", "certnum",
         "latitude", "longitude", "gcj02", "wgs84", "address",
         "startplace", "endplace", "startaddr", "endaddr", "homeaddr", "companyaddr", "owneraddr", "parkaddr", "parklocation",

@@ -12,6 +12,7 @@ import com.example.ruichekong.data.WidgetSurfaceStyle
 import com.example.ruichekong.data.WidgetTextTone
 import com.example.ruichekong.data.summarizeDoorsState
 import com.example.ruichekong.data.summarizeTyresState
+import com.example.ruichekong.data.formatWidgetEnergyLabel
 import com.example.ruichekong.data.resolveDashboardMetrics
 import com.example.ruichekong.data.resolveForegroundSilentRefreshIntervalMs
 import com.example.ruichekong.data.resolveStripSlotLimit
@@ -487,5 +488,45 @@ class WidgetSnapshotAndSyncTest {
         )
         assertTrue(RuiWidgetVisualMath.tileSurfaceAlpha(WidgetSurfaceStyle.PureTransparent, 0, darkInk = false) >= 0.18f)
         assertTrue(RuiWidgetVisualMath.tileSurfaceAlpha(WidgetSurfaceStyle.LiquidGlass, 0, darkInk = true) >= 0.34f)
+    }
+
+    @Test
+    fun widgetEnergyLabelAdaptsToIceBevAndPhevPowertrains() {
+        val ice = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.ICE),
+            DemoVehicleFactory.stateFor(PowertrainType.ICE).copy(fuelPercent = 46),
+            RuiUserSettings(),
+            isDemo = true,
+        )
+        assertEquals("油量 46%", formatWidgetEnergyLabel(ice, compact = false))
+        assertEquals("油量 46%", formatWidgetEnergyLabel(ice, compact = true))
+        assertEquals("", formatWidgetEnergyLabel(ice.copy(fuelPercent = null), compact = true))
+
+        val bev = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.BEV),
+            DemoVehicleFactory.stateFor(PowertrainType.BEV).copy(socPercent = 84),
+            RuiUserSettings(),
+            isDemo = true,
+        )
+        assertEquals("电量 84%", formatWidgetEnergyLabel(bev, compact = false))
+        assertEquals("电量 84%", formatWidgetEnergyLabel(bev, compact = true))
+        assertEquals("", formatWidgetEnergyLabel(bev.copy(socPercent = null), compact = false))
+
+        val phev = widgetSnapshotOf(
+            DemoVehicleFactory.vehicleFor(PowertrainType.PHEV),
+            DemoVehicleFactory.stateFor(PowertrainType.PHEV).copy(socPercent = 84, fuelPercent = 62),
+            RuiUserSettings(),
+            isDemo = true,
+        )
+        assertEquals("电量 84% · 油量 62%", formatWidgetEnergyLabel(phev, compact = false))
+        assertEquals("电 84% · 油 62%", formatWidgetEnergyLabel(phev, compact = true))
+        assertEquals("电量 84%", formatWidgetEnergyLabel(phev.copy(fuelPercent = null), compact = true))
+        assertEquals("油量 62%", formatWidgetEnergyLabel(phev.copy(socPercent = null), compact = true))
+        assertEquals("", formatWidgetEnergyLabel(phev.copy(socPercent = null, fuelPercent = null), compact = true))
+        assertEquals("", formatWidgetEnergyLabel(phev.copy(socPercent = 105, fuelPercent = -1), compact = false))
+
+        // 4×2 顶栏能源字号与车名协调且不突破垂直预算
+        val metrics = resolveDashboardMetrics(340f, 168f, 1.0f)
+        assertTrue(metrics.energySp in 10..metrics.nameSp)
     }
 }
