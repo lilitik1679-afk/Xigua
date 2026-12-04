@@ -261,6 +261,7 @@ class RuiPreferencesStore(context: Context) {
         val HomeMapStyleKey = stringPreferencesKey("home_map_style")
         val CustomVehicleNamesJson = stringPreferencesKey("custom_vehicle_names_json")
         val SeatLayoutOverridesJson = stringPreferencesKey("seat_layout_overrides_json")
+        val DeniedSeatChannelsJson = stringPreferencesKey("denied_seat_channels_json")
         val CarModelOverridesJson = stringPreferencesKey("car_model_overrides_json")
         val StartupPermissionPrompted = booleanPreferencesKey("startup_permission_prompted")
     }
@@ -311,6 +312,24 @@ class RuiPreferencesStore(context: Context) {
                     prefs.remove(Keys.SeatLayoutOverridesJson)
                 } else {
                     prefs[Keys.SeatLayoutOverridesJson] = obj.toString()
+                }
+            }
+            if (updated.deniedSeatChannels.isEmpty()) {
+                prefs.remove(Keys.DeniedSeatChannelsJson)
+            } else {
+                val obj = JSONObject()
+                updated.deniedSeatChannels.forEach { (k, set) ->
+                    val cleaned = set.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                    if (k.isNotBlank() && cleaned.isNotEmpty()) {
+                        val arr = JSONArray()
+                        cleaned.forEach(arr::put)
+                        obj.put(k, arr)
+                    }
+                }
+                if (obj.length() == 0) {
+                    prefs.remove(Keys.DeniedSeatChannelsJson)
+                } else {
+                    prefs[Keys.DeniedSeatChannelsJson] = obj.toString()
                 }
             }
             if (updated.carModelOverrides.isEmpty()) {
@@ -399,6 +418,7 @@ class RuiPreferencesStore(context: Context) {
                     o.put("id", node.id)
                     o.put("pid", node.pid)
                     o.put("text", node.text)
+                    o.put("enabled", node.enabled)
                     arr.put(o)
                 }
                 prefs[Keys.LastPermissionsJson] = arr.toString()
@@ -422,6 +442,7 @@ class RuiPreferencesStore(context: Context) {
                             id = o.optString("id"),
                             pid = o.optString("pid"),
                             text = o.optString("text"),
+                            enabled = o.optBoolean("enabled", true),
                         ),
                     )
                 }
@@ -616,6 +637,23 @@ class RuiPreferencesStore(context: Context) {
                 }
             }.getOrDefault(emptyMap())
         } ?: emptyMap()
+        val deniedSeatChannels = prefs[Keys.DeniedSeatChannelsJson]?.let { raw ->
+            runCatching {
+                val obj = JSONObject(raw)
+                buildMap {
+                    obj.keys().forEach { key ->
+                        val arr = obj.optJSONArray(key) ?: return@forEach
+                        val items = buildSet {
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optString(i).trim()
+                                if (item.isNotEmpty()) add(item)
+                            }
+                        }
+                        if (key.isNotBlank() && items.isNotEmpty()) put(key, items)
+                    }
+                }
+            }.getOrDefault(emptyMap())
+        } ?: emptyMap()
         val carModelOverrides = prefs[Keys.CarModelOverridesJson]?.let { raw ->
             runCatching {
                 val obj = JSONObject(raw)
@@ -644,6 +682,7 @@ class RuiPreferencesStore(context: Context) {
             homeMapStyle = homeMapStyle,
             customVehicleNames = customVehicleNames,
             seatLayoutOverrides = seatLayoutOverrides,
+            deniedSeatChannels = deniedSeatChannels,
             carModelOverrides = carModelOverrides,
             startupPermissionPrompted = prefs[Keys.StartupPermissionPrompted] ?: false,
         )

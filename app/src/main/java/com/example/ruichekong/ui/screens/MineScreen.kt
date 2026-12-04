@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -36,7 +37,6 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -105,6 +105,8 @@ import com.example.ruichekong.ui.components.icons.RuiIcons
 import com.example.ruichekong.ui.theme.RuiHaptics
 import com.example.ruichekong.ui.theme.RuiRadius
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** 账号、车辆和个人偏好。 */
@@ -117,6 +119,7 @@ fun MineScreen(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     isTabActive: Boolean = true,
+    onOpenNotifications: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -144,12 +147,25 @@ fun MineScreen(
     } else {
         remember { mutableIntStateOf(0) }
     }
+    val unreadCountFlow = remember(repository) {
+        repository?.notifications
+            ?.map { it.unreadCount }
+            ?.distinctUntilChanged()
+    }
+    val unreadNotificationCount by if (unreadCountFlow != null) {
+        unreadCountFlow.collectAsState(initial = 0)
+    } else {
+        remember { mutableIntStateOf(0) }
+    }
     val themeLabels = remember { ThemeMode.entries.map { it.label } }
     val powertrainLabels = remember { PowertrainType.entries.map { it.label } }
     val rangeStandardLabels = remember { RangeStandard.entries.map { it.label } }
 
     LaunchedEffect(repository, isTabActive, uiState.isLoggedIn, uiState.accountRevision) {
-        if (isTabActive && uiState.isLoggedIn) repository?.loadAccountProfile()
+        if (isTabActive && uiState.isLoggedIn) {
+            repository?.loadAccountProfile()
+            repository?.refreshNotificationUnreadCount()
+        }
     }
 
     LazyColumn(
@@ -160,7 +176,71 @@ fun MineScreen(
         contentPadding = PaddingValues(bottom = bottomClearance),
     ) {
         item(key = "mineHeader") {
-            RuiPageTitle("我的", Modifier.statusBarsPadding().padding(horizontal = 20.dp, vertical = 14.dp))
+            val bellInteraction = remember { MutableInteractionSource() }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(start = 20.dp, end = 14.dp, top = 14.dp, bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RuiPageTitle("我的")
+                Spacer(modifier = Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .ruiPressScale(bellInteraction, pressedScale = 0.88f)
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = bellInteraction,
+                            indication = null,
+                            role = Role.Button,
+                            onClick = {
+                                RuiHaptics.click(view)
+                                onOpenNotifications()
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = RuiIcons.Bell,
+                        contentDescription = if (unreadNotificationCount > 0) {
+                            "消息通知，$unreadNotificationCount 条未读"
+                        } else {
+                            "消息通知"
+                        },
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(23.dp),
+                    )
+                    if (unreadNotificationCount > 0) {
+                        val badgeText = if (unreadNotificationCount > 99) "99+" else unreadNotificationCount.toString()
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 6.dp, end = 6.dp)
+                                .heightIn(min = 16.dp)
+                                .widthIn(min = 16.dp)
+                                .clip(CircleShape)
+                                .background(scheme.error)
+                                .padding(horizontal = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = scheme.onError,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         item(key = "accountVehicleHub") {
@@ -232,7 +312,7 @@ fun MineScreen(
                             .clip(RoundedCornerShape(16.dp))
                             .clickable(
                                 interactionSource = authInteraction,
-                                indication = ripple(),
+                                indication = null,
                                 role = Role.Button,
                                 onClick = {
                                     RuiHaptics.click(view)

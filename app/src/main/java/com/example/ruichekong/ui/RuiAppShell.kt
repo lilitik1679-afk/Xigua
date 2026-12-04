@@ -58,7 +58,10 @@ import com.example.ruichekong.ui.components.glass.RuiOverlayHostState
 import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
 import com.example.ruichekong.ui.components.requestIgnoreBatteryOptimizations
 import com.example.ruichekong.ui.navigation.RuiTab
+import com.example.ruichekong.ui.screens.CabinComfortBottomSheet
+import com.example.ruichekong.ui.screens.CabinComfortTab
 import com.example.ruichekong.ui.screens.MineScreen
+import com.example.ruichekong.ui.screens.NotificationCenterScreen
 import com.example.ruichekong.ui.screens.VehicleControlScreen
 import com.example.ruichekong.ui.screens.WidgetCenterScreen
 import com.example.ruichekong.ui.theme.RuiHaptics
@@ -67,6 +70,10 @@ import com.example.ruichekong.ui.theme.RuiSpacing
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+
+private enum class RuiSubPage {
+    Notifications,
+}
 
 @Composable
 fun RuiAppShell(
@@ -80,6 +87,8 @@ fun RuiAppShell(
     val surfaceColor = MaterialTheme.colorScheme.surface
     val overlayHostState = remember { RuiOverlayHostState() }
     var selectedTab by rememberSaveable { mutableStateOf(RuiTab.Control) }
+    var activeSubPage by rememberSaveable { mutableStateOf<RuiSubPage?>(null) }
+    var activeCabinSheetTab by rememberSaveable { mutableStateOf<CabinComfortTab?>(null) }
     var visitedTabs by remember { mutableStateOf(setOf(selectedTab)) }
     var ignoringBattery by remember(context) { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
@@ -112,9 +121,19 @@ fun RuiAppShell(
     val mineListState = rememberLazyListState()
     var widgetResetSignal by remember { mutableIntStateOf(0) }
     val openControlTab: () -> Unit = {
+        activeSubPage = null
+        activeCabinSheetTab = null
         if (RuiTab.Control !in visitedTabs) visitedTabs = visitedTabs + RuiTab.Control
         selectedTab = RuiTab.Control
         widgetResetSignal += 1
+    }
+    val openCabinPage: (CabinComfortTab) -> Unit = { tab ->
+        repository?.diagnosticLogger?.info("NAV", "openCabinSheet tab=${tab.name}")
+        activeCabinSheetTab = tab
+    }
+    val openNotificationsPage: () -> Unit = {
+        repository?.diagnosticLogger?.info("NAV", "openNotifications")
+        activeSubPage = RuiSubPage.Notifications
     }
     LaunchedEffect(widgetOpens) {
         widgetOpens?.collect {
@@ -160,27 +179,51 @@ fun RuiAppShell(
                     mineListState = mineListState,
                     widgetResetSignal = widgetResetSignal,
                     onOpenControl = openControlTab,
+                    onOpenCabin = openCabinPage,
+                    onOpenNotifications = openNotificationsPage,
                 )
             }
 
-            // 底部居中悬浮胶囊导航栏（与高频车况隔离，零着色器折射开销）
-            RuiLiquidBottomTabs(
-                items = tabItems,
-                selectedIndex = selectedTab.ordinal,
-                onSelect = { index ->
-                    val tab = RuiTab.entries[index]
-                    if (tab != selectedTab) {
-                        repository?.diagnosticLogger?.info("NAV", "switchTab from=${selectedTab.name} to=${tab.name}")
-                    }
-                    if (tab !in visitedTabs) visitedTabs = visitedTabs + tab
-                    selectedTab = tab
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = RuiSpacing.md)
-                    .width(RuiGlassSpec.BottomTabs.BarWidth),
-            )
+            // 底部居中悬浮胶囊导航栏（子页面全屏展开时隐藏，避免遮挡底部操作栏）
+            if (activeSubPage == null) {
+                RuiLiquidBottomTabs(
+                    items = tabItems,
+                    selectedIndex = selectedTab.ordinal,
+                    onSelect = { index ->
+                        val tab = RuiTab.entries[index]
+                        if (tab != selectedTab) {
+                            repository?.diagnosticLogger?.info("NAV", "switchTab from=${selectedTab.name} to=${tab.name}")
+                        }
+                        if (tab !in visitedTabs) visitedTabs = visitedTabs + tab
+                        selectedTab = tab
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = RuiSpacing.md)
+                        .width(RuiGlassSpec.BottomTabs.BarWidth),
+                )
+            }
+
+            // 二级全屏页面层（消息通知中心）
+            activeSubPage?.let { subPage ->
+                RuiSubPageHost(
+                    subPage = subPage,
+                    repository = repository,
+                    fallbackUiState = uiState,
+                    onBack = { activeSubPage = null },
+                )
+            }
+
+            // 空调 | 座椅 底部可拖拽抽屉（不跳转新页面，下拉即关闭）
+            activeCabinSheetTab?.let { initialCabinTab ->
+                RuiCabinSheetHost(
+                    initialTab = initialCabinTab,
+                    repository = repository,
+                    fallbackUiState = uiState,
+                    onDismiss = { activeCabinSheetTab = null },
+                )
+            }
 
             // 同窗口顶层弹窗宿主
             RuiOverlayHost(state = overlayHostState)
@@ -284,6 +327,55 @@ private fun StartupPermissionItem(
     }
 }
 
+@Composable
+private fun RuiSubPageHost(
+    subPage: RuiSubPage,
+    repository: VehicleRepository?,
+    fallbackUiState: RuiUiState,
+    onBack: () -> Unit,
+) {
+    val activeUiState by if (repository != null) {
+        repository.uiState.collectAsState()
+    } else {
+        rememberUpdatedState(fallbackUiState)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(5f),
+    ) {
+        when (subPage) {
+            RuiSubPage.Notifications -> NotificationCenterScreen(
+                isDemoMode = activeUiState.isDemoMode,
+                repository = repository,
+                onBack = onBack,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RuiCabinSheetHost(
+    initialTab: CabinComfortTab,
+    repository: VehicleRepository?,
+    fallbackUiState: RuiUiState,
+    onDismiss: () -> Unit,
+) {
+    val activeUiState by if (repository != null) {
+        repository.uiState.collectAsState()
+    } else {
+        rememberUpdatedState(fallbackUiState)
+    }
+
+    CabinComfortBottomSheet(
+        uiState = activeUiState,
+        repository = repository,
+        initialTab = initialTab,
+        onDismiss = onDismiss,
+    )
+}
+
 /** 标签页首次访问时创建，返回时沿用页面状态和滚动位置。 */
 @Composable
 private fun RuiKeepAliveTabHost(
@@ -297,6 +389,8 @@ private fun RuiKeepAliveTabHost(
     mineListState: LazyListState,
     widgetResetSignal: Int,
     onOpenControl: () -> Unit,
+    onOpenCabin: (CabinComfortTab) -> Unit,
+    onOpenNotifications: () -> Unit,
 ) {
     val activeUiState = repository?.uiState?.collectAsState() ?: rememberUpdatedState(fallbackUiState)
 
@@ -313,6 +407,7 @@ private fun RuiKeepAliveTabHost(
                     isTabActive = selectedTab == RuiTab.Control,
                     listState = controlListState,
                     resetSignal = widgetResetSignal,
+                    onOpenCabin = onOpenCabin,
                 )
             }
         }
@@ -342,6 +437,7 @@ private fun RuiKeepAliveTabHost(
                     bottomClearance = bottomClearance,
                     listState = mineListState,
                     isTabActive = selectedTab == RuiTab.Mine,
+                    onOpenNotifications = onOpenNotifications,
                 )
             }
         }

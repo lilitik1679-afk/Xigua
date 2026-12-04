@@ -1,0 +1,674 @@
+package com.example.ruichekong.data
+
+import androidx.compose.runtime.Immutable
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val NOTIFICATION_ZONE: ZoneId = ZoneId.of("Asia/Shanghai")
+private val NOTIFICATION_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
+private val NOTIFICATION_FULL_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+/**
+ * 「我的」消息通知中心分组。
+ */
+enum class NotificationCategory(val label: String) {
+    VehicleAlert("车辆告警"),
+    Inbox("官方消息"),
+    OperateLog("控车记录"),
+}
+
+@Immutable
+data class RuiNotificationItem(
+    val id: String,
+    val category: NotificationCategory,
+    val title: String,
+    val content: String,
+    val timeText: String,
+    val isRead: Boolean,
+    val statusTag: String? = null,
+    val canMarkRead: Boolean = false,
+)
+
+@Immutable
+data class NotificationCenterState(
+    val unreadCount: Int = 0,
+    val tspUnreadCount: Int = 0,
+    val inboxUnreadCount: Int = 0,
+    val isLoading: Boolean = false,
+    val lastLoadedAtMs: Long = 0L,
+    val errorMessage: String? = null,
+    val categoryErrors: Map<NotificationCategory, String> = emptyMap(),
+    val vehicleAlerts: List<RuiNotificationItem> = emptyList(),
+    val inboxMessages: List<RuiNotificationItem> = emptyList(),
+    val operateRecords: List<RuiNotificationItem> = emptyList(),
+) {
+    fun itemsFor(category: NotificationCategory): List<RuiNotificationItem> = when (category) {
+        NotificationCategory.VehicleAlert -> vehicleAlerts
+        NotificationCategory.Inbox -> inboxMessages
+        NotificationCategory.OperateLog -> operateRecords
+    }
+
+    fun errorFor(category: NotificationCategory): String? = categoryErrors[category] ?: errorMessage
+}
+
+/**
+ * 从奇瑞 `/asd/v1/vehicle/air` 响应中提取的座舱硬件与热舒适辅助提示（用于与权限树/rtData 交叉校验）。
+ */
+@Immutable
+data class AirStatusCabinHints(
+    val seatHeatPresent: Set<SeatPosition> = emptySet(),
+    val seatVentPresent: Set<SeatPosition> = emptySet(),
+    val seatHeatLevels: Map<SeatPosition, Int> = emptyMap(),
+    val seatVentLevels: Map<SeatPosition, Int> = emptyMap(),
+    val steeringHeatPresent: Boolean = false,
+    val steeringHeatOn: Boolean? = null,
+    val frontDefrostPresent: Boolean = false,
+    val frontDefrostOn: Boolean? = null,
+    val rearDefrostPresent: Boolean = false,
+    val rearDefrostOn: Boolean? = null,
+    val airPurifyPresent: Boolean = false,
+    val airPurifyOn: Boolean? = null,
+) {
+    val hasAnySeatHint: Boolean get() = seatHeatPresent.isNotEmpty() || seatVentPresent.isNotEmpty()
+}
+
+private val MASK_VIN_REGEX = Regex("\\b([A-HJ-NPR-Z0-9]{4})[A-HJ-NPR-Z0-9]{9}([A-HJ-NPR-Z0-9]{4})\\b")
+private val MASK_PHONE_REGEX = Regex("(?<!\\d)(1[3-9]\\d)\\d{4}(\\d{4})(?!\\d)")
+
+internal fun redactNotificationPii(raw: String): String {
+    if (raw.isBlank()) return ""
+    return raw
+        .replace(MASK_PHONE_REGEX, "$1****$2")
+        .replace(MASK_VIN_REGEX, "$1*********$2")
+        .trim()
+}
+
+/**
+ * 兼容奇瑞多个未读数接口返回形态（布尔值 `tsp-message/getUnread`、整数、数字字符串、
+ * 或官方 `UnreadCountModel` `{ totalUnreadCount / unreadCount / ... / data }` 嵌套结构）。
+ */
+fun parseNotificationUnreadCount(payload: Any?): Int {
+    if (payload == null) return 0
+    when (payload) {
+        is Boolean -> return if (payload) 1 else 0
+        is Number -> return payload.toInt().coerceAtLeast(0)
+        is String -> {
+            val trimmed = payload.trim()
+            if (trimmed.equals("true", ignoreCase = true)) return 1
+            if (trimmed.equals("false", ignoreCase = true)) return 0
+            return trimmed.toIntOrNull()?.coerceAtLeast(0) ?: 0
+        }
+        is Map<*, *> -> {
+            val priorityKeys = listOf(
+                "totalUnreadCount",
+                "unreadCount",
+                "unReadCount",
+                "unreadNum",
+                "unReadNum",
+                "noReadCount",
+                "notReadCount",
+                "count",
+                "total",
+                "num",
+                "data",
+                "result",
+            )
+            for (k in priorityKeys) {
+                val v = payload[k] ?: continue
+                val parsed = parseNotificationUnreadCount(v)
+                val isScalar = v is Boolean || v is Number || (
+                    v is String && (
+                        v.trim().toIntOrNull() != null ||
+                            v.trim().equals("true", ignoreCase = true) ||
+                            v.trim().equals("false", ignoreCase = true)
+                        )
+                    )
+                if (parsed > 0 || isScalar) {
+                    return parsed
+                }
+            }
+            // 若是多分类计数对象（如 { vehicleUnread: 1, systemUnread: 2 }），累加所有非负整型子项
+            var sum = 0
+            var foundNumeric = false
+            for ((k, v) in payload) {
+                val key = k?.toString()?.lowercase(Locale.ROOT).orEmpty()
+                if (key in setOf("code", "status", "page", "pageno", "pagesize", "pagenum", "size")) continue
+                val n = when (v) {
+                    is Boolean -> if (v) 1 else 0
+                    is Number -> v.toInt()
+                    is String -> v.trim().toIntOrNull()
+                    else -> null
+                }
+                if (n != null && n >= 0) {
+                    sum += n
+                    foundNumeric = true
+                }
+            }
+            if (foundNumeric) return sum
+        }
+    }
+    return 0
+}
+
+private fun extractMapList(payload: Any?, depth: Int = 0): List<Map<*, *>> {
+    if (payload == null || depth > 5) return emptyList()
+    return when (payload) {
+        is Iterable<*> -> {
+            val maps = payload.filterIsInstance<Map<*, *>>()
+            if (maps.isNotEmpty()) maps else emptyList()
+        }
+        is Map<*, *> -> {
+            val listKeys = listOf(
+                "list",
+                "records",
+                "rows",
+                "items",
+                "messages",
+                "messageList",
+                "msgList",
+                "operateRecordList",
+                "recordList",
+                "content",
+                "data",
+                "result",
+            )
+            for (k in listKeys) {
+                val v = payload[k] ?: continue
+                val found = extractMapList(v, depth + 1)
+                if (found.isNotEmpty()) return found
+            }
+            for ((_, v) in payload) {
+                if (v is Iterable<*> || v is Map<*, *>) {
+                    val found = extractMapList(v, depth + 1)
+                    if (found.isNotEmpty()) return found
+                }
+            }
+            emptyList()
+        }
+        else -> emptyList()
+    }
+}
+
+private fun firstString(map: Map<*, *>, vararg keys: String): String? {
+    for (k in keys) {
+        val raw = map[k] ?: continue
+        val text = raw.toString().trim()
+        if (text.isNotEmpty() && !text.equals("null", ignoreCase = true)) {
+            return text
+        }
+    }
+    return null
+}
+
+private fun parseReadFlag(map: Map<*, *>, defaultRead: Boolean): Boolean {
+    for (k in listOf("isRead", "readFlag", "readStatus", "readState", "hasRead", "read")) {
+        val raw = map[k] ?: continue
+        when (raw) {
+            is Boolean -> return raw
+            is Number -> return raw.toInt() == 1
+            is String -> {
+                val low = raw.trim().lowercase(Locale.ROOT)
+                if (low in setOf("1", "true", "yes", "read", "已读")) return true
+                if (low in setOf("0", "false", "no", "unread", "未读")) return false
+            }
+        }
+    }
+    // 奇瑞官方 `MessageDetailsBean` / `MessageListBean` 反向字段 `unread`（1/true 表示未读，0/false 表示已读）
+    val unreadRaw = map["unread"] ?: map["unRead"]
+    if (unreadRaw != null) {
+        when (unreadRaw) {
+            is Boolean -> return !unreadRaw
+            is Number -> return unreadRaw.toInt() == 0
+            is String -> {
+                val low = unreadRaw.trim().lowercase(Locale.ROOT)
+                if (low in setOf("0", "false", "no")) return true
+                if (low in setOf("1", "true", "yes")) return false
+            }
+        }
+    }
+    return defaultRead
+}
+
+internal fun formatNotificationTime(raw: Any?): String {
+    if (raw == null) return ""
+    val num = when (raw) {
+        is Number -> raw.toLong()
+        is String -> raw.trim().toLongOrNull()
+        else -> null
+    }
+    if (num != null && num > 1_000_000_000L) {
+        val epochMs = if (num < 10_000_000_000L) num * 1000L else num
+        return runCatching {
+            val zdt = Instant.ofEpochMilli(epochMs).atZone(NOTIFICATION_ZONE)
+            val nowYear = Instant.now().atZone(NOTIFICATION_ZONE).year
+            if (zdt.year == nowYear) NOTIFICATION_TIME_FMT.format(zdt) else NOTIFICATION_FULL_FMT.format(zdt)
+        }.getOrDefault("")
+    }
+    val text = raw.toString().trim()
+    if (text.isEmpty() || text.equals("null", ignoreCase = true)) return ""
+    val match = Regex("(\\d{4})[-/](\\d{2})[-/](\\d{2})[T\\s](\\d{2}:\\d{2})").find(text)
+    if (match != null) {
+        val year = match.groupValues[1].toIntOrNull()
+        val mmDd = "${match.groupValues[2]}-${match.groupValues[3]}"
+        val hhMm = match.groupValues[4]
+        val nowYear = Instant.now().atZone(NOTIFICATION_ZONE).year
+        return if (year == nowYear) "$mmDd $hhMm" else "${match.groupValues[1]}-$mmDd $hhMm"
+    }
+    return text.take(16)
+}
+
+/**
+ * 解析车辆告警与 TSP 车控推送消息（`getTspMessages`）。
+ */
+fun parseTspMessages(payload: Any?): List<RuiNotificationItem> {
+    val rows = extractMapList(payload)
+    return rows.mapIndexedNotNull { idx, row ->
+        val rawTitle = firstString(
+            row,
+            "title",
+            "msgTitle",
+            "messageTitle",
+            "alarmName",
+            "warnName",
+            "typeName",
+            "msgTypeName",
+            "businessName",
+        )
+        val rawContent = firstString(
+            row,
+            "content",
+            "msgContent",
+            "messageContent",
+            "message",
+            "alarmDesc",
+            "warnDesc",
+            "desc",
+            "remark",
+            "body",
+        )
+        if (rawTitle == null && rawContent == null) return@mapIndexedNotNull null
+        val id = firstString(row, "id", "msgId", "messageId", "tspMsgId", "recordId") ?: "tsp_$idx"
+        val title = redactNotificationPii(rawTitle ?: "车辆提醒")
+        val content = redactNotificationPii(rawContent ?: rawTitle.orEmpty())
+        val time = formatNotificationTime(
+            row["createTime"] ?: row["sendTime"] ?: row["pushTime"] ?: row["alarmTime"] ?: row["time"] ?: row["gmtCreate"],
+        )
+        val isRead = parseReadFlag(row, defaultRead = true)
+        val tag = firstString(row, "typeName", "msgTypeName", "levelName", "alarmTypeName")
+            ?.let(::redactNotificationPii)
+            ?.takeIf { it != title && it.length <= 10 }
+        RuiNotificationItem(
+            id = id,
+            category = NotificationCategory.VehicleAlert,
+            title = title,
+            content = content,
+            timeText = time,
+            isRead = isRead,
+            statusTag = tag,
+            canMarkRead = false,
+        )
+    }
+}
+
+/**
+ * 从官方 `web/message/getMessage`（`List<MessageListBean>`）中提取当前账号活跃的 `messageTypeCode` 列表。
+ */
+fun parseInboxMessageTypeCodes(payload: Any?): List<String> {
+    val rows = extractMapList(payload)
+    val codes = LinkedHashSet<String>()
+    for (row in rows) {
+        val code = firstString(row, "messageTypeCode", "msgTypeCode", "typeCode") ?: continue
+        if (code.isNotBlank()) codes += code
+    }
+    return codes.toList()
+}
+
+/**
+ * 解析奇瑞官方 App 收件箱消息（`web/message/inbox/pagingToC` 与 `web/message/getMessage` 摘要兜底）。
+ */
+fun parseInboxMessages(payload: Any?): List<RuiNotificationItem> {
+    val rows = extractMapList(payload)
+    return rows.mapIndexedNotNull { idx, row ->
+        val rawTitle = firstString(
+            row,
+            "title",
+            "msgTitle",
+            "messageTitle",
+            "noticeTitle",
+            "subject",
+            "messageTypeName",
+            "typeName",
+        )
+        val rawContent = firstString(
+            row,
+            "content",
+            "msgContent",
+            "messageContent",
+            "summary",
+            "noticeContent",
+            "desc",
+            "body",
+            "title",
+        )
+        if (rawTitle == null && rawContent == null) return@mapIndexedNotNull null
+        val id = firstString(row, "id", "messageId", "msgId", "noticeId", "userMessageId", "messageTypeCode") ?: "inbox_$idx"
+        val title = redactNotificationPii(rawTitle ?: "官方通知")
+        val content = redactNotificationPii(rawContent ?: rawTitle.orEmpty())
+        val time = formatNotificationTime(
+            row["createTime"] ?: row["sendTime"] ?: row["publishTime"] ?: row["pushTime"] ?: row["time"] ?: row["gmtCreate"],
+        )
+        val isRead = parseReadFlag(row, defaultRead = true)
+        val tag = firstString(row, "messageTypeName", "categoryName", "msgTypeName", "typeName", "senderName", "tag")
+            ?.let(::redactNotificationPii)
+            ?.takeIf { it != title && it.length <= 10 }
+        RuiNotificationItem(
+            id = id,
+            category = NotificationCategory.Inbox,
+            title = title,
+            content = content,
+            timeText = time,
+            isRead = isRead,
+            statusTag = tag,
+            canMarkRead = id.isNotBlank() && !id.startsWith("inbox_"),
+        )
+    }
+}
+
+/**
+ * 解析云端控车操作审计记录（`getCarOperateRecords`）。
+ */
+fun parseCarOperateRecords(payload: Any?): List<RuiNotificationItem> {
+    val rows = extractMapList(payload)
+    return rows.mapIndexedNotNull { idx, row ->
+        val opName = firstString(
+            row,
+            "operateName",
+            "commandName",
+            "controlName",
+            "funcName",
+            "actionName",
+            "operationName",
+            "operateTypeName",
+            "title",
+            "content",
+        )
+        val rawResult = firstString(
+            row,
+            "operateResult",
+            "resultDesc",
+            "statusDesc",
+            "result",
+            "status",
+            "operateStatus",
+            "execStatus",
+        )
+        if (opName == null && rawResult == null) return@mapIndexedNotNull null
+        val id = firstString(row, "id", "recordId", "operateId", "commandId") ?: "op_$idx"
+        val statusTag = when (rawResult?.trim()?.lowercase(Locale.ROOT)) {
+            null, "" -> null
+            "1", "0", "success", "ok", "true", "成功", "执行成功" -> if (rawResult == "0" && row["statusDesc"] == null) "已执行" else "成功"
+            "2", "fail", "failed", "error", "false", "失败", "执行失败" -> "失败"
+            "timeout", "超时" -> "超时"
+            else -> redactNotificationPii(rawResult).take(10)
+        }
+        val operator = firstString(row, "operator", "userName", "nickName", "mobile", "phone", "operateUser")
+            ?.let(::redactNotificationPii)
+        val detailDesc = firstString(row, "operateDesc", "desc", "remark", "failReason", "message")
+            ?.let(::redactNotificationPii)
+            ?.takeIf { it != opName }
+        val content = buildString {
+            if (!detailDesc.isNullOrBlank()) append(detailDesc)
+            if (!operator.isNullOrBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append("操作人 ")
+                append(operator)
+            }
+            if (isEmpty()) {
+                append(statusTag?.let { "远程控车指令$it" } ?: "云端控车操作记录")
+            }
+        }
+        val time = formatNotificationTime(
+            row["operateTime"] ?: row["createTime"] ?: row["execTime"] ?: row["commandTime"] ?: row["time"],
+        )
+        RuiNotificationItem(
+            id = id,
+            category = NotificationCategory.OperateLog,
+            title = redactNotificationPii(opName ?: "远程控车"),
+            content = content,
+            timeText = time,
+            isRead = true,
+            statusTag = statusTag,
+            canMarkRead = false,
+        )
+    }
+}
+
+/**
+ * 解析 `/asd/v1/vehicle/air` 载荷中的座椅加热/通风、方向盘加热、前后除霜与空气净化能力及当前状态，
+ * 自动过滤 CAN 哨兵值（null / 255 / 65535 / 0xFF / -1）。
+ */
+fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
+    if (payload == null) return AirStatusCabinHints()
+    val flat = LinkedHashMap<String, Any?>()
+    fun collect(node: Any?, depth: Int) {
+        if (node == null || depth > 5) return
+        when (node) {
+            is Map<*, *> -> {
+                for ((k, v) in node) {
+                    val key = k?.toString()?.trim().orEmpty()
+                    if (key.isEmpty()) continue
+                    if (v is Map<*, *> || v is Iterable<*>) {
+                        collect(v, depth + 1)
+                    } else if (!flat.containsKey(key)) {
+                        flat[key] = v
+                    }
+                }
+            }
+            is Iterable<*> -> {
+                for (item in node) collect(item, depth + 1)
+            }
+        }
+    }
+    collect(payload, 0)
+    if (flat.isEmpty()) return AirStatusCabinHints()
+
+    fun parseValidLevel(raw: Any?): Int? {
+        if (raw == null) return null
+        val text = raw.toString().trim().lowercase(Locale.ROOT)
+        if (text.isEmpty() || text in setOf("null", "none", "ff", "0xff", "ffff", "0xffff", "255", "65535", "-1")) {
+            return null
+        }
+        if (text == "true" || text == "on") return 1
+        if (text == "false" || text == "off") return 0
+        val n = when (raw) {
+            is Number -> raw.toInt()
+            else -> text.toIntOrNull()
+        } ?: return null
+        return if (n in 0..3) n else null
+    }
+
+    fun parseValidBool(raw: Any?): Boolean? {
+        if (raw == null) return null
+        val text = raw.toString().trim().lowercase(Locale.ROOT)
+        if (text.isEmpty() || text in setOf("null", "none", "ff", "0xff", "ffff", "255", "65535", "-1")) return null
+        return when (text) {
+            "true", "1", "on", "open" -> true
+            "false", "0", "off", "close", "closed" -> false
+            else -> null
+        }
+    }
+
+    val heatPresent = linkedSetOf<SeatPosition>()
+    val ventPresent = linkedSetOf<SeatPosition>()
+    val heatLevels = linkedMapOf<SeatPosition, Int>()
+    val ventLevels = linkedMapOf<SeatPosition, Int>()
+    var steerPresent = false
+    var steerOn: Boolean? = null
+    var frontDefrostPresent = false
+    var frontDefrostOn: Boolean? = null
+    var rearDefrostPresent = false
+    var rearDefrostOn: Boolean? = null
+    var airPurifyPresent = false
+    var airPurifyOn: Boolean? = null
+
+    val seatHeatKeyMap = mapOf(
+        SeatPosition.Driver to listOf("mseatheating", "driverseatheat", "driverheating", "flseatheat", "mainseatheat", "leftfrontseatheat"),
+        SeatPosition.Passenger to listOf("pseatheating", "passengerseatheat", "passengerheating", "frseatheat", "copilotsseatheat", "rightfrontseatheat"),
+        SeatPosition.RearLeft to listOf("blseatheating", "rlseatheat", "rearleftseatheat", "secondleftseatheat"),
+        SeatPosition.RearCenter to listOf("bmseatheating", "rmseatheat", "rearmidseatheat", "rearcenterseatheat"),
+        SeatPosition.RearRight to listOf("brseatheating", "rrseatheat", "rearrightseatheat", "secondrightseatheat"),
+        SeatPosition.ThirdLeft to listOf("thrleftseatheating", "thirdleftseatheat"),
+        SeatPosition.ThirdRight to listOf("thrrightseatheating", "thirdrightseatheat"),
+    )
+    val seatVentKeyMap = mapOf(
+        SeatPosition.Driver to listOf("mseatairy", "mseatvent", "driverseatvent", "drivervent", "flseatvent", "mainseatvent", "leftfrontseatvent"),
+        SeatPosition.Passenger to listOf("pseatairy", "pseatvent", "passengerseatvent", "passengervent", "frseatvent", "rightfrontseatvent"),
+        SeatPosition.RearLeft to listOf("blseatairy", "blseatvent", "rlseatvent", "rearleftseatvent", "secondleftseatvent"),
+        SeatPosition.RearCenter to listOf("bmseatairy", "bmseatvent", "rmseatvent", "rearmidseatvent"),
+        SeatPosition.RearRight to listOf("brseatairy", "brseatvent", "rrseatvent", "rearrightseatvent", "secondrightseatvent"),
+        SeatPosition.ThirdLeft to listOf("thrleftseatairy", "thrleftseatvent", "thirdleftseatvent"),
+        SeatPosition.ThirdRight to listOf("thrrightseatairy", "thrrightseatvent", "thirdrightseatvent"),
+    )
+
+    for ((rawKey, rawVal) in flat) {
+        val normKey = rawKey.lowercase(Locale.ROOT).replace("_", "").replace("-", "")
+        var matchedSeat = false
+        for ((pos, aliases) in seatHeatKeyMap) {
+            if (aliases.any { normKey == it || normKey.startsWith(it) }) {
+                val lv = parseValidLevel(rawVal)
+                if (lv != null) {
+                    heatPresent += pos
+                    heatLevels[pos] = lv
+                }
+                matchedSeat = true
+                break
+            }
+        }
+        if (matchedSeat) continue
+        for ((pos, aliases) in seatVentKeyMap) {
+            if (aliases.any { normKey == it || normKey.startsWith(it) }) {
+                val lv = parseValidLevel(rawVal)
+                if (lv != null) {
+                    ventPresent += pos
+                    ventLevels[pos] = lv
+                }
+                matchedSeat = true
+                break
+            }
+        }
+        if (matchedSeat) continue
+
+        when {
+            normKey.contains("steeringwheelheat") || normKey.contains("steeringheat") || normKey == "swheat" -> {
+                parseValidBool(rawVal)?.let {
+                    steerPresent = true
+                    steerOn = it
+                }
+            }
+            normKey.contains("frontdefrost") || normKey.contains("frontwindshield") -> {
+                parseValidBool(rawVal)?.let {
+                    frontDefrostPresent = true
+                    frontDefrostOn = it
+                }
+            }
+            normKey.contains("backdefrost") || normKey.contains("reardefrost") || normKey.contains("rearwindowdefrost") -> {
+                parseValidBool(rawVal)?.let {
+                    rearDefrostPresent = true
+                    rearDefrostOn = it
+                }
+            }
+            normKey.contains("airpurif") || normKey.contains("ionizer") || normKey.contains("anion") -> {
+                parseValidBool(rawVal)?.let {
+                    airPurifyPresent = true
+                    airPurifyOn = it
+                }
+            }
+        }
+    }
+
+    return AirStatusCabinHints(
+        seatHeatPresent = heatPresent,
+        seatVentPresent = ventPresent,
+        seatHeatLevels = heatLevels,
+        seatVentLevels = ventLevels,
+        steeringHeatPresent = steerPresent,
+        steeringHeatOn = steerOn,
+        frontDefrostPresent = frontDefrostPresent,
+        frontDefrostOn = frontDefrostOn,
+        rearDefrostPresent = rearDefrostPresent,
+        rearDefrostOn = rearDefrostOn,
+        airPurifyPresent = airPurifyPresent,
+        airPurifyOn = airPurifyOn,
+    )
+}
+
+fun demoNotificationCenterState(vehicleName: String = "风云 A9L"): NotificationCenterState {
+    val alerts = listOf(
+        RuiNotificationItem(
+            id = "demo_alert_1",
+            category = NotificationCategory.VehicleAlert,
+            title = "车辆充电即将完成",
+            content = "$vehicleName 当前电量 84%，预计 18 分钟后充满，拔枪前请先解锁车辆。",
+            timeText = "10 分钟前",
+            isRead = false,
+            statusTag = "充电提醒",
+            canMarkRead = false,
+        ),
+        RuiNotificationItem(
+            id = "demo_alert_2",
+            category = NotificationCategory.VehicleAlert,
+            title = "四门车窗已确认关闭",
+            content = "离车锁车后系统已完成全车门锁与四窗闭合状态核验。",
+            timeText = "今天 08:42",
+            isRead = true,
+            statusTag = "安防",
+            canMarkRead = false,
+        ),
+    )
+    val inbox = listOf(
+        RuiNotificationItem(
+            id = "demo_inbox_1",
+            category = NotificationCategory.Inbox,
+            title = "演示模式消息预览",
+            content = "登录奇瑞账号后，这里会自动同步车辆告警、奇瑞官方收件箱与云端控车记录。",
+            timeText = "刚刚",
+            isRead = false,
+            statusTag = "系统",
+            canMarkRead = true,
+        ),
+    )
+    val ops = listOf(
+        RuiNotificationItem(
+            id = "demo_op_1",
+            category = NotificationCategory.OperateLog,
+            title = "远程锁车",
+            content = "云端回执已确认四门闭锁 · 演示预览",
+            timeText = "今天 08:40",
+            isRead = true,
+            statusTag = "成功",
+            canMarkRead = false,
+        ),
+        RuiNotificationItem(
+            id = "demo_op_2",
+            category = NotificationCategory.OperateLog,
+            title = "开启空调 24.0°C",
+            content = "远程座舱预温 15 分钟 · 演示预览",
+            timeText = "昨天 18:15",
+            isRead = true,
+            statusTag = "成功",
+            canMarkRead = false,
+        ),
+    )
+    return NotificationCenterState(
+        unreadCount = 2,
+        tspUnreadCount = 1,
+        inboxUnreadCount = 1,
+        isLoading = false,
+        lastLoadedAtMs = System.currentTimeMillis(),
+        vehicleAlerts = alerts,
+        inboxMessages = inbox,
+        operateRecords = ops,
+    )
+}

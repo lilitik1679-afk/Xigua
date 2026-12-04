@@ -718,4 +718,138 @@ object RuiIcons {
             }
         }
     }
+
+    val Bell: ImageVector by lazy {
+        linearIcon("RuiBell") {
+            strokePath {
+                moveTo(6.4f, 10.2f)
+                curveTo(6.4f, 7.0f, 8.9f, 4.5f, 12.0f, 4.5f)
+                curveTo(15.1f, 4.5f, 17.6f, 7.0f, 17.6f, 10.2f)
+                verticalLineTo(13.6f)
+                curveTo(17.6f, 14.8f, 18.1f, 15.9f, 19.1f, 16.6f)
+                horizontalLineTo(4.9f)
+                curveTo(5.9f, 15.9f, 6.4f, 14.8f, 6.4f, 13.6f)
+                verticalLineTo(10.2f)
+                close()
+                moveTo(9.8f, 19.2f)
+                curveTo(10.4f, 20.1f, 11.2f, 20.5f, 12.0f, 20.5f)
+                curveTo(12.8f, 20.5f, 13.6f, 20.1f, 14.2f, 19.2f)
+            }
+        }
+    }
+
+    /** 座椅加热三道热浪（与奇瑞官方座舱俯视图圆形按键一致） */
+    val HeatWaves: ImageVector by lazy {
+        linearIcon("RuiHeatWaves") {
+            strokePath {
+                moveTo(7.8f, 17.2f)
+                curveTo(6.6f, 14.8f, 9.0f, 12.4f, 7.8f, 9.8f)
+                curveTo(7.2f, 8.6f, 7.4f, 7.4f, 8.1f, 6.6f)
+                moveTo(12.0f, 17.2f)
+                curveTo(10.8f, 14.8f, 13.2f, 12.4f, 12.0f, 9.8f)
+                curveTo(11.4f, 8.6f, 11.6f, 7.4f, 12.3f, 6.6f)
+                moveTo(16.2f, 17.2f)
+                curveTo(15.0f, 14.8f, 17.4f, 12.4f, 16.2f, 9.8f)
+                curveTo(15.6f, 8.6f, 15.8f, 7.4f, 16.5f, 6.6f)
+            }
+        }
+    }
+
+    /** 座椅通风三叶清风风扇（与奇瑞官方座舱俯视图圆形按键一致） */
+    val FanBlades: ImageVector by lazy {
+        linearIcon("RuiFanBlades") {
+            strokePath {
+                moveTo(12.0f, 12.0f)
+                curveTo(10.4f, 9.6f, 10.6f, 5.8f, 12.6f, 5.2f)
+                curveTo(14.6f, 4.6f, 15.6f, 7.8f, 12.0f, 12.0f)
+                close()
+            }
+            strokePath {
+                moveTo(12.0f, 12.0f)
+                curveTo(14.8f, 11.6f, 18.2f, 13.4f, 17.9f, 15.5f)
+                curveTo(17.6f, 17.6f, 14.2f, 17.2f, 12.0f, 12.0f)
+                close()
+            }
+            strokePath {
+                moveTo(12.0f, 12.0f)
+                curveTo(10.8f, 14.6f, 7.4f, 16.8f, 5.9f, 15.3f)
+                curveTo(4.4f, 13.8f, 6.8f, 11.0f, 12.0f, 12.0f)
+                close()
+            }
+        }
+    }
+
+    /** 方向盘加热（方向盘轮廓 + 右上角三道微热浪，对标官方座舱图标） */
+    val SteeringHeat: ImageVector by lazy {
+        linearIcon("RuiSteeringHeat") {
+            strokePath {
+                moveTo(18.8f, 13.2f)
+                curveTo(18.5f, 16.9f, 15.4f, 19.8f, 11.6f, 19.8f)
+                curveTo(7.6f, 19.8f, 4.4f, 16.6f, 4.4f, 12.6f)
+                curveTo(4.4f, 8.7f, 7.4f, 5.6f, 11.2f, 5.4f)
+                moveTo(5.0f, 12.0f)
+                horizontalLineTo(9.4f)
+                moveTo(13.8f, 12.0f)
+                horizontalLineTo(18.4f)
+                moveTo(11.6f, 14.6f)
+                verticalLineTo(19.5f)
+            }
+            strokePath {
+                moveTo(11.6f, 10.6f)
+                curveTo(12.7f, 10.6f, 13.6f, 11.5f, 13.6f, 12.6f)
+                curveTo(13.6f, 13.7f, 12.7f, 14.6f, 11.6f, 14.6f)
+                curveTo(10.5f, 14.6f, 9.6f, 13.7f, 9.6f, 12.6f)
+                curveTo(9.6f, 11.5f, 10.5f, 10.6f, 11.6f, 10.6f)
+                close()
+            }
+            strokePath {
+                moveTo(14.5f, 9.0f)
+                curveTo(13.9f, 7.6f, 15.1f, 6.2f, 14.5f, 4.6f)
+                moveTo(17.2f, 9.0f)
+                curveTo(16.6f, 7.6f, 17.8f, 6.2f, 17.2f, 4.6f)
+                moveTo(19.9f, 9.0f)
+                curveTo(19.3f, 7.6f, 20.5f, 6.2f, 19.9f, 4.6f)
+            }
+        }
+    }
+
+    /** 校准/参数调节三滑杆图标 */
+    val Sliders: ImageVector by lazy {
+        linearIcon("RuiSliders") {
+            strokePath {
+                moveTo(4.5f, 7.0f)
+                horizontalLineTo(8.5f)
+                moveTo(12.5f, 7.0f)
+                horizontalLineTo(19.5f)
+                moveTo(4.5f, 12.0f)
+                horizontalLineTo(13.5f)
+                moveTo(17.5f, 12.0f)
+                horizontalLineTo(19.5f)
+                moveTo(4.5f, 17.0f)
+                horizontalLineTo(7.5f)
+                moveTo(11.5f, 17.0f)
+                horizontalLineTo(19.5f)
+            }
+            strokePath {
+                moveTo(10.5f, 5.2f)
+                curveTo(11.5f, 5.2f, 12.3f, 6.0f, 12.3f, 7.0f)
+                curveTo(12.3f, 8.0f, 11.5f, 8.8f, 10.5f, 8.8f)
+                curveTo(9.5f, 8.8f, 8.7f, 8.0f, 8.7f, 7.0f)
+                curveTo(8.7f, 6.0f, 9.5f, 5.2f, 10.5f, 5.2f)
+                close()
+                moveTo(15.5f, 10.2f)
+                curveTo(16.5f, 10.2f, 17.3f, 11.0f, 17.3f, 12.0f)
+                curveTo(17.3f, 13.0f, 16.5f, 13.8f, 15.5f, 13.8f)
+                curveTo(14.5f, 13.8f, 13.7f, 13.0f, 13.7f, 12.0f)
+                curveTo(13.7f, 11.0f, 14.5f, 10.2f, 15.5f, 10.2f)
+                close()
+                moveTo(9.5f, 15.2f)
+                curveTo(10.5f, 15.2f, 11.3f, 16.0f, 11.3f, 17.0f)
+                curveTo(11.3f, 18.0f, 10.5f, 18.8f, 9.5f, 18.8f)
+                curveTo(8.5f, 18.8f, 7.7f, 18.0f, 7.7f, 17.0f)
+                curveTo(7.7f, 16.0f, 8.5f, 15.2f, 9.5f, 15.2f)
+                close()
+            }
+        }
+    }
 }

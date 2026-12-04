@@ -35,13 +35,16 @@ class RuiXingApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // 放宽连接/读超时（10s/22s/12s），避免奇瑞二代网关或弱网场景在默认 5s/12s 被过早截断
+        // 放宽连接/读超时（10s/22s/12s），开启 v1.5.0 车型能力自动适配（座椅双路由直发 & 一键升/降温防 A00084），
+        // 本地拦截保持关闭以尊重用户的单车座椅校准设置与二代网关协议覆写
         cherySdk = CherySdk.create(
             context = this,
             config = CheryConfig(
                 connectTimeoutMs = 10_000L,
                 readTimeoutMs = 22_000L,
                 writeTimeoutMs = 12_000L,
+                autoAdaptControlToCapabilities = true,
+                enforceCapabilityCheck = false,
             ),
         )
         preferencesStore = RuiPreferencesStore(this)

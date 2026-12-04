@@ -32,7 +32,6 @@ import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -740,7 +739,7 @@ fun RuiShowroomRow(
                         .ruiPressScale(interaction, pressedScale = 0.985f)
                         .clickable(
                             interactionSource = interaction,
-                            indication = ripple(),
+                            indication = null,
                             role = Role.Button,
                             onClick = {
                                 RuiHaptics.click(view)
@@ -830,7 +829,7 @@ fun RuiShowroomToggleRow(
             .alpha(if (enabled) 1f else 0.48f)
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(),
+                indication = null,
                 enabled = enabled,
                 role = Role.Switch,
                 onClick = {

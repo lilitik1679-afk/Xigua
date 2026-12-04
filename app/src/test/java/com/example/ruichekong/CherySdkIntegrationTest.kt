@@ -1,12 +1,23 @@
 package com.example.ruichekong
 
+import com.chery.sdk.CapabilitySource
 import com.chery.sdk.CheryConfig
 import com.chery.sdk.CherySdk
 import com.chery.sdk.ControlAction
+import com.chery.sdk.PermissionNode
+import com.chery.sdk.PlatformKind
+import com.chery.sdk.PowertrainKind
 import com.chery.sdk.SeatPosition as SdkSeatPosition
+import com.chery.sdk.SeatRouteMode
 import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
+import com.chery.sdk.VehicleInfo
+import com.chery.sdk.VehicleState
 import com.chery.sdk.crypto.CheryCrypto
 import com.chery.sdk.storage.InMemorySessionStore
+import com.example.ruichekong.data.PowertrainType
+import com.example.ruichekong.data.SeatPosition
+import com.example.ruichekong.data.resolveCabinCapabilities
+import com.example.ruichekong.data.resolveVehicleControlCapabilities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -60,6 +71,90 @@ class CherySdkIntegrationTest {
             assertNotNull(ControlAction.OpenAirState(turnOn = true))
             assertNotNull(ControlAction.TripSwitch(enabled = true))
             assertNotNull(ControlAction.ChargeAppoint(mainSwitch = true, plans = emptyList()))
+
+            // SDK 1.5.0：能力矩阵、权限树显式禁用态与空调合并座椅直发适配
+            assertTrue(config.autoAdaptControlToCapabilities)
+            assertFalse(config.enforceCapabilityCheck)
+            val vehicle = VehicleInfo(
+                vin = sampleVin,
+                vinKey = CheryCrypto.vinHash(sampleVin),
+                vinMasked = CheryCrypto.maskVin(sampleVin),
+                vehicleName = "风云 A9L",
+                platformRaw = "0",
+                platform = PlatformKind.NTSP_V3,
+                supportControl = true,
+            )
+            val perms = listOf(
+                PermissionNode("ctlLock", "201", "0", "门锁", enabled = true),
+                PermissionNode("ctlAir", "206", "0", "空调", enabled = true),
+                PermissionNode("ctlAirDSeatHeating", "20609", "206", "主驾座椅加热", enabled = true),
+                PermissionNode("ctlAirFSeatHeating", "20610", "206", "副驾座椅加热", enabled = true),
+                PermissionNode("ctlAirDSeatVentilate", "20611", "206", "主驾座椅通风", enabled = true),
+                PermissionNode("ctlAirFSeatVentilate", "20612", "206", "副驾座椅通风", enabled = true),
+                PermissionNode("ctlBLSeatHeating", "21305", "213", "二排左加热", enabled = true),
+                PermissionNode("ctlBRSeatHeating", "21306", "213", "二排右加热", enabled = true),
+                PermissionNode("ctlBLSeatVentilate", "21307", "213", "二排左通风", enabled = false),
+                PermissionNode("ctlBRSeatVentilate", "21308", "213", "二排右通风", enabled = false),
+                PermissionNode("ctlSteeringWheelHeatingOn", "20081", "200", "方向盘加热", enabled = true),
+            )
+            val state = VehicleState(
+                vinKey = vehicle.vinKey,
+                vinMasked = vehicle.vinMasked,
+                platform = PlatformKind.NTSP_V3,
+                dataTime = "2026-12-04 09:40:00",
+                fetchedAtMs = 1_796_310_000_000L,
+                socPercent = 78,
+                fuelPercent = 64,
+                seatHeating = mapOf("driver" to 0, "passenger" to 0, "rear_left" to 0, "rear_right" to 0),
+                seatVentilating = mapOf("driver" to 0, "passenger" to 0, "rear_left" to 0, "rear_right" to 0),
+            )
+            val sdkCaps = sdk.resolveCapabilities(vehicle, perms, state)
+            assertEquals(CapabilitySource.PERMISSION_TREE, sdkCaps.source)
+            assertEquals(PowertrainKind.PHEV, sdkCaps.powertrain)
+            assertTrue(sdkCaps.seats.hasFrontHeating)
+            assertTrue(sdkCaps.seats.hasFrontVentilation)
+            assertTrue(sdkCaps.seats.hasRearHeating)
+            assertFalse(sdkCaps.seats.hasRearVentilation)
+            assertTrue(sdkCaps.steeringWheelHeat)
+            assertFalse(sdkCaps.fridge)
+
+            val adaptedDriverHeat = sdkCaps.adaptAction(seatHeat) as ControlAction.SeatThermal
+            assertEquals(SeatRouteMode.BUNDLED_AIR_API, sdkCaps.seats.get(SdkSeatPosition.DRIVER)?.routeMode)
+            assertTrue(adaptedDriverHeat.routeViaAir)
+
+            // 脱敏摘要不含明文 VIN
+            val summary = sdkCaps.toSummaryMap()
+            assertEquals(vehicle.vinMasked, summary["vinMasked"])
+            assertFalse(summary.toString().contains(sampleVin))
+
+            // 接入 App 侧 resolveCabinCapabilities / resolveVehicleControlCapabilities
+            val appCabinCaps = resolveCabinCapabilities(
+                state = state,
+                permissions = perms,
+                isDemoMode = false,
+                vehiclePlatform = PlatformKind.NTSP_V3,
+                sdkCapabilities = sdkCaps,
+            )
+            assertEquals("实车权限树", appCabinCaps.sourceLabel)
+            assertTrue(appCabinCaps.seat(SeatPosition.Driver).heat)
+            assertTrue(appCabinCaps.seat(SeatPosition.Driver).vent)
+            assertTrue(appCabinCaps.seat(SeatPosition.RearLeft).heat)
+            assertFalse(appCabinCaps.seat(SeatPosition.RearLeft).vent)
+            assertFalse(appCabinCaps.seat(SeatPosition.RearRight).vent)
+            assertTrue(appCabinCaps.steeringHeat)
+
+            val appControlCaps = resolveVehicleControlCapabilities(
+                state = state,
+                permissions = perms,
+                powertrain = PowertrainType.PHEV,
+                isDemoMode = false,
+                vehiclePlatform = PlatformKind.NTSP_V3,
+                sdkCapabilities = sdkCaps,
+            )
+            assertTrue(appControlCaps.lock)
+            assertTrue(appControlCaps.climate)
+            assertTrue(appControlCaps.steeringHeat)
+            assertFalse(appControlCaps.sentinel)
         } finally {
             sdk.close()
         }

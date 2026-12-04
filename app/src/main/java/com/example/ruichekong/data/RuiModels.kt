@@ -1,6 +1,7 @@
 package com.example.ruichekong.data
 
 import androidx.compose.runtime.Immutable
+import com.chery.sdk.CapabilitySource
 import com.chery.sdk.CommandTicket
 import com.chery.sdk.ControlEventType
 import com.chery.sdk.PermissionNode
@@ -8,6 +9,7 @@ import com.chery.sdk.PlatformKind
 import com.chery.sdk.SeatPosition as SdkSeatPosition
 import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
 import com.chery.sdk.TyreSnapshot
+import com.chery.sdk.VehicleCapabilities
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import java.time.LocalDateTime
@@ -560,6 +562,7 @@ enum class SeatLayoutOverride(val label: String) {
     Auto("自动识别"),
     FrontOnly("仅前排"),
     FourSeats("前后四座"),
+    SixSeats("六座三排"),
 }
 
 @Immutable
@@ -591,17 +594,28 @@ data class CabinCapabilities(
     val quickCool: Boolean = true,
     val quickHeat: Boolean = true,
     val knownFromVehicle: Boolean = false,
+    val sourceLabel: String = "自动识别",
 ) {
     fun seat(position: SeatPosition): SeatCapability = seats[position] ?: SeatCapability()
     val hasAnySeatThermal: Boolean get() = seats.values.any { it.any }
     val hasFrontSeatThermal: Boolean get() = seat(SeatPosition.Driver).any || seat(SeatPosition.Passenger).any
     val hasRearSeatThermal: Boolean get() = seat(SeatPosition.RearLeft).any || seat(SeatPosition.RearRight).any
+    val hasThirdRowSeatThermal: Boolean get() = seat(SeatPosition.ThirdLeft).any || seat(SeatPosition.ThirdRight).any
     val extraEquippedSeats: List<SeatPosition>
         get() = SeatPosition.ExtraSeats.filter { seat(it).any }
     val equippedHeatSdkSeats: Set<SdkSeatPosition>
         get() = seats.filterValues { it.heat }.keys.mapTo(linkedSetOf()) { it.sdkPosition }
     val equippedVentSdkSeats: Set<SdkSeatPosition>
         get() = seats.filterValues { it.vent }.keys.mapTo(linkedSetOf()) { it.sdkPosition }
+
+    fun prefersSixSeatCanvas(
+        modelPreset: CarModelPreset,
+        seatOverride: SeatLayoutOverride,
+    ): Boolean = when (seatOverride) {
+        SeatLayoutOverride.SixSeats -> true
+        SeatLayoutOverride.FrontOnly, SeatLayoutOverride.FourSeats -> false
+        SeatLayoutOverride.Auto -> hasThirdRowSeatThermal || modelPreset == CarModelPreset.FulwinT11
+    }
 }
 
 @Immutable
@@ -628,18 +642,90 @@ data class CabinComfortState(
  *    （VehicleStateParser 已自动剔除 null/255/65535/FFFF 等未配备占位值）；
  * 3. 若用户为当前车辆设置了单车覆写（仅前排 / 前后四座），按用户设定精准裁切或补齐。
  */
+/**
+ * 座椅单通道禁用键（如 `"rl:heat"` / `"fr:vent"`），用于记录云端返回无权限的未配备座椅通道并自动隐藏。
+ */
+const val STEERING_HEAT_DENIED_KEY = "steering:heat"
+
+private val OFFICIAL_SEAT_HEAT_CODE_MAP: Map<String, SeatPosition> = mapOf(
+    "20609" to SeatPosition.Driver,
+    "21301" to SeatPosition.Driver,
+    "00800" to SeatPosition.Driver,
+    "00821" to SeatPosition.Driver,
+    "101009" to SeatPosition.Driver,
+    "20610" to SeatPosition.Passenger,
+    "21302" to SeatPosition.Passenger,
+    "00801" to SeatPosition.Passenger,
+    "00822" to SeatPosition.Passenger,
+    "101010" to SeatPosition.Passenger,
+    "21305" to SeatPosition.RearLeft,
+    "00823" to SeatPosition.RearLeft,
+    "21309" to SeatPosition.RearCenter,
+    "00824" to SeatPosition.RearCenter,
+    "21306" to SeatPosition.RearRight,
+    "00825" to SeatPosition.RearRight,
+    "21312" to SeatPosition.ThirdRight,
+    "21314" to SeatPosition.ThirdLeft,
+)
+
+private val OFFICIAL_SEAT_VENT_CODE_MAP: Map<String, SeatPosition> = mapOf(
+    "20611" to SeatPosition.Driver,
+    "21303" to SeatPosition.Driver,
+    "00805" to SeatPosition.Driver,
+    "00826" to SeatPosition.Driver,
+    "101011" to SeatPosition.Driver,
+    "20612" to SeatPosition.Passenger,
+    "21304" to SeatPosition.Passenger,
+    "00806" to SeatPosition.Passenger,
+    "00827" to SeatPosition.Passenger,
+    "101012" to SeatPosition.Passenger,
+    "21307" to SeatPosition.RearLeft,
+    "00828" to SeatPosition.RearLeft,
+    "21310" to SeatPosition.RearCenter,
+    "00829" to SeatPosition.RearCenter,
+    "21308" to SeatPosition.RearRight,
+    "00830" to SeatPosition.RearRight,
+    "21311" to SeatPosition.ThirdRight,
+    "21313" to SeatPosition.ThirdLeft,
+)
+
+private val OFFICIAL_STEERING_HEAT_CODES: Set<String> = setOf("20081", "00718")
+
+fun seatChannelKey(position: SeatPosition, mode: SeatThermalMode): String =
+    "${position.id}:${if (mode == SeatThermalMode.Vent) "vent" else "heat"}"
+
 fun resolveCabinCapabilities(
     state: VehicleState?,
     permissions: List<PermissionNode>,
     isDemoMode: Boolean,
     seatOverride: SeatLayoutOverride = SeatLayoutOverride.Auto,
     vehiclePlatform: PlatformKind? = state?.platform,
+    airHints: AirStatusCabinHints? = null,
+    deniedSeatChannels: Set<String> = emptySet(),
+    sdkCapabilities: VehicleCapabilities? = null,
 ): CabinCapabilities {
     val heatFlags = mutableMapOf<SeatPosition, Boolean>()
     val ventFlags = mutableMapOf<SeatPosition, Boolean>()
 
-    // 1. 解析奇瑞云端权限树（同时兼容中文描述与英文/wire code，严防车窗通风/电池加热/方向盘加热误判为座椅）
-    val tokens = permissions.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
+    // 1. 解析奇瑞云端权限树（完整对齐 SDK v1.5.0 VehicleCapabilities + 官方数字权限 ID 与英文/中文权限码，严格尊重 node.enabled）
+    //    官方 LdkPermissionType 座椅与方向盘映射：
+    //    - 主驾加热: 20609(ctlAirDSeatHeating), 21301(ctlDSeatHeating), 00800, 00821, 101009
+    //    - 副驾加热: 20610(ctlAirFSeatHeating), 21302(ctlFSeatHeating), 00801, 00822, 101010
+    //    - 主驾通风: 20611(ctlAirDSeatVentilate), 21303(ctlDSeatVentilate), 00805, 00826, 101011
+    //    - 副驾通风: 20612(ctlAirFSeatVentilate), 21304(ctlFSeatVentilate), 00806, 00827, 101012
+    //    - 二排左/右/中加热: 21305/00823, 21306/00825, 21309/00824
+    //    - 二排左/右/中通风: 21307/00828, 21308/00830, 21310/00829
+    //    - 三排右/左通风与加热: 21311(右通风), 21312(右加热), 21313(左通风), 21314(左加热)
+    //    - 方向盘加热: 20081(ctlSteeringWheelHeatingOn), 00718
+    val enabledPermissions = permissions.filter { it.enabled }
+    val disabledPermissions = permissions.filter { !it.enabled }
+    val tokens = enabledPermissions.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
+    val permsHaveExplicitCtlNodes = permissions.any { node ->
+        val rawCode = node.code.trim()
+        if (rawCode.startsWith("V_C_", ignoreCase = true)) return@any false
+        val c = rawCode.lowercase(Locale.ROOT)
+        c.startsWith("ctl") && c.length >= 6
+    }
     var permMentionsSpecificSeat = false
     var permGenericHeat = false
     var permGenericVent = false
@@ -655,6 +741,36 @@ fun resolveCabinCapabilities(
         }
     }
 
+    val numericHeatDenied = linkedSetOf<SeatPosition>()
+    val numericVentDenied = linkedSetOf<SeatPosition>()
+    for (node in disabledPermissions) {
+        val rawCode = node.code.trim()
+        val rawId = node.id.trim()
+        if (rawCode.startsWith("V_C_", ignoreCase = true)) continue
+        for (key in listOf(rawId, rawCode)) {
+            if (key.isEmpty()) continue
+            OFFICIAL_SEAT_HEAT_CODE_MAP[key]?.let { numericHeatDenied += it }
+            OFFICIAL_SEAT_VENT_CODE_MAP[key]?.let { numericVentDenied += it }
+        }
+    }
+
+    // 1A. 先按官方数字权限 ID / cmdCode 精确匹配（零误伤，区分每张座椅的加热与通风）
+    for (node in enabledPermissions) {
+        val rawCode = node.code.trim()
+        val rawId = node.id.trim()
+        if (rawCode.startsWith("V_C_", ignoreCase = true)) continue
+        for (key in listOf(rawId, rawCode)) {
+            if (key.isEmpty()) continue
+            OFFICIAL_SEAT_HEAT_CODE_MAP[key]?.let { pos ->
+                if (pos !in numericHeatDenied) markSeat(pos, heat = true, vent = false)
+            }
+            OFFICIAL_SEAT_VENT_CODE_MAP[key]?.let { pos ->
+                if (pos !in numericVentDenied) markSeat(pos, heat = false, vent = true)
+            }
+        }
+    }
+
+    // 1B. 再按英文 code / 中文 text 匹配（兼容文字权限树与智云菜单）
     for (tok in tokens) {
         val isNonSeatSystem = tok.contains("车窗") || tok.contains("天窗") ||
             tok.contains("window") || tok.contains("skylight") || tok.contains("sunroof") ||
@@ -677,14 +793,18 @@ fun resolveCabinCapabilities(
         if (!isSeatRelated || (!isHeat && !isVent)) continue
 
         var matchedSpecific = false
-        if (tok.contains("主驾") || tok.contains("驾驶") || tok.contains("前左") ||
-            tok.contains("mseat") || tok.contains("dseat") || tok.contains("flseat") || tok.contains("driver")
+        val isRearMidCode = tok.contains("bmseat") || tok.contains("rmseat") ||
+            (tok.contains("mseat") && tok.contains("2"))
+        if (tok.contains("主驾") || tok.contains("驾驶") || tok.contains("前左") || tok.contains("左前") ||
+            (!isRearMidCode && tok.contains("mseat")) || tok.contains("dseat") ||
+            tok.contains("flseat") || tok.contains("driver") || tok.contains("mainseat")
         ) {
             markSeat(SeatPosition.Driver, isHeat, isVent)
             matchedSpecific = true
         }
-        if (tok.contains("副驾") || tok.contains("前右") ||
-            tok.contains("pseat") || tok.contains("frseat") || tok.contains("passenger")
+        if (tok.contains("副驾") || tok.contains("前右") || tok.contains("右前") ||
+            tok.contains("fseat") || tok.contains("pseat") || tok.contains("frseat") ||
+            tok.contains("passenger") || tok.contains("copilot")
         ) {
             markSeat(SeatPosition.Passenger, isHeat, isVent)
             matchedSpecific = true
@@ -694,7 +814,7 @@ fun resolveCabinCapabilities(
             markSeat(SeatPosition.Passenger, isHeat, isVent)
             matchedSpecific = true
         }
-        if (tok.contains("左后") || tok.contains("二排左") || tok.contains("后排左") ||
+        if (tok.contains("左后") || tok.contains("后左") || tok.contains("二排左") || tok.contains("后排左") ||
             tok.contains("blseat") || tok.contains("rlseat") || tok.contains("rear_left") || tok.contains("rearleft") ||
             (tok.contains("lseat") && tok.contains("2"))
         ) {
@@ -702,13 +822,12 @@ fun resolveCabinCapabilities(
             matchedSpecific = true
         }
         if (tok.contains("后中") || tok.contains("二排中") || tok.contains("后排中") ||
-            tok.contains("bmseat") || tok.contains("rmseat") || tok.contains("rear_mid") || tok.contains("rear_center") ||
-            (tok.contains("mseat") && tok.contains("2"))
+            isRearMidCode || tok.contains("rear_mid") || tok.contains("rear_center")
         ) {
             markSeat(SeatPosition.RearCenter, isHeat, isVent)
             matchedSpecific = true
         }
-        if (tok.contains("右后") || tok.contains("二排右") || tok.contains("后排右") ||
+        if (tok.contains("右后") || tok.contains("后右") || tok.contains("二排右") || tok.contains("后排右") ||
             tok.contains("brseat") || tok.contains("rrseat") || tok.contains("rear_right") || tok.contains("rearright") ||
             (tok.contains("rseat") && tok.contains("2"))
         ) {
@@ -722,14 +841,14 @@ fun resolveCabinCapabilities(
             markSeat(SeatPosition.RearRight, isHeat, isVent)
             matchedSpecific = true
         }
-        if (tok.contains("三排左") || tok.contains("thrleft") || tok.contains("third_left") ||
-            (tok.contains("lseat") && tok.contains("3"))
+        if (tok.contains("三排左") || tok.contains("thrleft") || tok.contains("thirdlseat") ||
+            tok.contains("third_left") || (tok.contains("lseat") && tok.contains("3"))
         ) {
             markSeat(SeatPosition.ThirdLeft, isHeat, isVent)
             matchedSpecific = true
         }
-        if (tok.contains("三排右") || tok.contains("thrright") || tok.contains("third_right") ||
-            (tok.contains("rseat") && tok.contains("3"))
+        if (tok.contains("三排右") || tok.contains("thrright") || tok.contains("thirdrseat") ||
+            tok.contains("third_right") || (tok.contains("rseat") && tok.contains("3"))
         ) {
             markSeat(SeatPosition.ThirdRight, isHeat, isVent)
             matchedSpecific = true
@@ -747,9 +866,47 @@ fun resolveCabinCapabilities(
 
     val hasPermissionsTree = permissions.isNotEmpty()
     val permsDeclareSeats = permMentionsSpecificSeat || permGenericHeat || permGenericVent
+    val sdkAuthoritativeTree = !isDemoMode &&
+        sdkCapabilities != null &&
+        sdkCapabilities.source == CapabilitySource.PERMISSION_TREE
+    var seatSourceLabel = if (isDemoMode) "演示配置" else "自动识别"
 
-    if (hasPermissionsTree && permsDeclareSeats) {
-        // 层级 1：权限树明确声明了座椅权限 -> 以权限树为权威，绝不被后排默认 0 误导
+    fun isLiveActive(pos: SeatPosition, mode: SeatThermalMode): Boolean {
+        val key = pos.sdkPosition.stateKey
+        val fromState = if (mode == SeatThermalMode.Heat) {
+            (state?.seatHeating?.get(key) ?: 0) > 0
+        } else {
+            (state?.seatVentilating?.get(key) ?: 0) > 0
+        }
+        val fromAir = if (mode == SeatThermalMode.Heat) {
+            (airHints?.seatHeatLevels?.get(pos) ?: 0) > 0
+        } else {
+            (airHints?.seatVentLevels?.get(pos) ?: 0) > 0
+        }
+        return fromState || fromAir
+    }
+
+    if (sdkAuthoritativeTree && sdkCapabilities != null) {
+        // 层级 1（SDK v1.5.0 权威权限树）：直接以 SDK VehicleCapabilities.seats 为基准，叠加官方数字 ID 节点与实车运行态
+        val sdkSeats = sdkCapabilities.seats
+        SeatPosition.entries.forEach { pos ->
+            if (sdkSeats.supportsHeating(pos.sdkPosition) && pos !in numericHeatDenied) {
+                heatFlags[pos] = true
+            }
+            if (sdkSeats.supportsVentilation(pos.sdkPosition) && pos !in numericVentDenied) {
+                ventFlags[pos] = true
+            }
+            if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
+            if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+        }
+        seatSourceLabel = if (heatFlags.values.any { it } || ventFlags.values.any { it }) {
+            "实车权限树"
+        } else {
+            "实车权限树（无座椅权限）"
+        }
+    } else if (hasPermissionsTree && permsDeclareSeats) {
+        // 层级 1：权限树明确声明了座椅权限 -> 严格以权限树为准，绝不被 rtData/airStatus 的默认 0 越权误导
+        seatSourceLabel = "实车权限树"
         if (!permMentionsSpecificSeat) {
             if (permGenericHeat) {
                 heatFlags[SeatPosition.Driver] = true
@@ -760,24 +917,106 @@ fun resolveCabinCapabilities(
                 ventFlags[SeatPosition.Passenger] = true
             }
         }
-        if (state != null) {
-            SeatPosition.entries.forEach { pos ->
-                val key = pos.sdkPosition.stateKey
-                if ((state.seatHeating[key] ?: 0) > 0) heatFlags[pos] = true
-                if ((state.seatVentilating[key] ?: 0) > 0) ventFlags[pos] = true
-            }
-        }
-    } else if (state != null) {
-        // 层级 2：权限树不含独立座椅节点（例如合并走 airControl 的奇瑞车型）或无权限树
-        // -> 回退读取 VehicleStateParser 已过滤 null/255/65535/FFFF 的有效键
         SeatPosition.entries.forEach { pos ->
-            val key = pos.sdkPosition.stateKey
-            if (state.seatHeating.containsKey(key)) heatFlags[pos] = true
-            if (state.seatVentilating.containsKey(key)) ventFlags[pos] = true
+            if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
+            if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+        }
+    } else if (hasPermissionsTree && permsHaveExplicitCtlNodes && !isDemoMode) {
+        // 层级 1B：云端已返回完整 ctl* 远控权限树且不含任何座椅节点 -> 明确无座椅加热/通风权限，仅展示实车正在运行的项
+        seatSourceLabel = "实车权限树（无座椅权限）"
+        SeatPosition.entries.forEach { pos ->
+            if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
+            if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+        }
+    } else {
+        // 层级 2：权限树为空或仅含只读 V_C_* 车况节点（如风云 A9L 39 节点），结合 rtData 与 /asd/v1/vehicle/air 识别，
+        // 并主动过滤奇瑞平台 5 座全 0 模板占位字段（mSeatHeatingState2 / lSeatHeatingState2 / rSeatHeatingState2 全报 0）
+        val frontPositions = setOf(SeatPosition.Driver, SeatPosition.Passenger)
+        val rearStateKeys = listOf("rear_left", "rear_mid", "rear_center", "rear_right")
+        val heatHasRearCenter = state != null &&
+            (state.seatHeating.containsKey("rear_mid") || state.seatHeating.containsKey("rear_center"))
+        val ventHasRearCenter = state != null &&
+            (state.seatVentilating.containsKey("rear_mid") || state.seatVentilating.containsKey("rear_center"))
+        val heatTemplateFlood = !isDemoMode && heatHasRearCenter &&
+            rearStateKeys.all { (state?.seatHeating?.get(it) ?: 0) <= 0 }
+        val ventTemplateFlood = !isDemoMode && ventHasRearCenter &&
+            rearStateKeys.all { (state?.seatVentilating?.get(it) ?: 0) <= 0 }
+
+        val airHeatValid = airHints?.seatHeatPresent
+            ?.filter { it != SeatPosition.RearCenter || isLiveActive(it, SeatThermalMode.Heat) }
+            ?.toSet()
+            .orEmpty()
+        // 二/三排座椅通风：实车 ECU 遥测常对未配备后排固定回填 0（哪怕无 rear_center 字段）；
+        // 在无明确权限树声明的兜底层，绝不凭 0 值推测后排通风，仅当实车通风运行中（>0）才保留。
+        val airVentValid = airHints?.seatVentPresent
+            ?.filter { pos ->
+                if (isDemoMode || pos in frontPositions) true
+                else isLiveActive(pos, SeatThermalMode.Vent)
+            }
+            ?.toSet()
+            .orEmpty()
+
+        val stateHeatPositions = if (state != null) {
+            SeatPosition.entries.filter { pos ->
+                val key = pos.sdkPosition.stateKey
+                if (!state.seatHeating.containsKey(key)) return@filter false
+                val live = (state.seatHeating[key] ?: 0) > 0
+                if (live) return@filter true
+                if (!isDemoMode && pos == SeatPosition.RearCenter) return@filter false
+                if (heatTemplateFlood && pos !in frontPositions) return@filter false
+                true
+            }.toSet()
+        } else emptySet()
+
+        val stateVentPositions = if (state != null) {
+            SeatPosition.entries.filter { pos ->
+                val key = pos.sdkPosition.stateKey
+                if (!state.seatVentilating.containsKey(key)) return@filter false
+                val live = (state.seatVentilating[key] ?: 0) > 0
+                if (live) return@filter true
+                if (!isDemoMode && pos !in frontPositions) return@filter false
+                if (ventTemplateFlood && pos !in frontPositions) return@filter false
+                true
+            }.toSet()
+        } else emptySet()
+
+        // 若 /asd/v1/vehicle/air 提供了更精简的非空集合，优先采信空调状态，避免把未配备后排带入
+        val useAirHeat = airHeatValid.isNotEmpty() && (stateHeatPositions.isEmpty() || airHeatValid.size < stateHeatPositions.size)
+        val useAirVent = airVentValid.isNotEmpty() && (stateVentPositions.isEmpty() || airVentValid.size < stateVentPositions.size)
+
+        val finalHeatSet = if (useAirHeat) airHeatValid else stateHeatPositions
+        val finalVentSet = if (useAirVent) airVentValid else stateVentPositions
+        finalHeatSet.forEach { heatFlags[it] = true }
+        finalVentSet.forEach { ventFlags[it] = true }
+        SeatPosition.entries.forEach { pos ->
+            if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
+            if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+        }
+
+        if (!isDemoMode) {
+            val filteredTemplate = (heatTemplateFlood || ventTemplateFlood) && !useAirHeat && !useAirVent
+            seatSourceLabel = when {
+                useAirHeat || useAirVent -> "空调状态校验"
+                filteredTemplate -> "前排遥测（已滤除模板占位）"
+                finalHeatSet.isNotEmpty() || finalVentSet.isNotEmpty() -> "实车车况遥测"
+                else -> "未检出座椅权限"
+            }
         }
     }
 
-    // 层级 3：应用单车座椅规格手动覆写（仅前排 / 前后四座）
+    // 层级 2.5：过滤本车已被云端明确拒权（A00084 / 无权限 / 不支持）的座椅通道（运行中 >0 或手动校准除外）
+    if (seatOverride == SeatLayoutOverride.Auto && deniedSeatChannels.isNotEmpty()) {
+        SeatPosition.entries.forEach { pos ->
+            if (seatChannelKey(pos, SeatThermalMode.Heat) in deniedSeatChannels && !isLiveActive(pos, SeatThermalMode.Heat)) {
+                heatFlags.remove(pos)
+            }
+            if (seatChannelKey(pos, SeatThermalMode.Vent) in deniedSeatChannels && !isLiveActive(pos, SeatThermalMode.Vent)) {
+                ventFlags.remove(pos)
+            }
+        }
+    }
+
+    // 层级 3：应用单车座椅规格手动覆写（仅前排 / 前后四座 / 六座三排）
     val seatCaps = buildMap {
         when (seatOverride) {
             SeatLayoutOverride.Auto -> {
@@ -790,6 +1029,7 @@ fun resolveCabinCapabilities(
                 }
             }
             SeatLayoutOverride.FrontOnly -> {
+                seatSourceLabel = "手动校准 · 仅前排"
                 val frontPair = listOf(SeatPosition.Driver, SeatPosition.Passenger)
                 val anyFrontDetected = frontPair.any { heatFlags[it] == true || ventFlags[it] == true }
                 frontPair.forEach { pos ->
@@ -805,6 +1045,7 @@ fun resolveCabinCapabilities(
                 }
             }
             SeatLayoutOverride.FourSeats -> {
+                seatSourceLabel = "手动校准 · 前后四座"
                 val anyHeat = heatFlags.values.any { it }
                 val anyVent = ventFlags.values.any { it }
                 val fallbackHeat = if (anyHeat || anyVent) anyHeat else true
@@ -815,12 +1056,38 @@ fun resolveCabinCapabilities(
                     put(pos, SeatCapability(heat = h, vent = v))
                 }
             }
+            SeatLayoutOverride.SixSeats -> {
+                seatSourceLabel = "手动校准 · 六座三排"
+                val anyHeat = heatFlags.values.any { it }
+                val anyVent = ventFlags.values.any { it }
+                val fallbackHeat = if (anyHeat || anyVent) anyHeat else true
+                val fallbackVent = if (anyHeat || anyVent) anyVent else true
+                val sixSeats = listOf(
+                    SeatPosition.Driver,
+                    SeatPosition.Passenger,
+                    SeatPosition.RearLeft,
+                    SeatPosition.RearRight,
+                    SeatPosition.ThirdLeft,
+                    SeatPosition.ThirdRight,
+                )
+                sixSeats.forEach { pos ->
+                    val h = heatFlags[pos] == true || fallbackHeat
+                    val v = ventFlags[pos] == true || (fallbackVent && pos != SeatPosition.ThirdLeft && pos != SeatPosition.ThirdRight)
+                    put(pos, SeatCapability(heat = h, vent = v))
+                }
+            }
         }
     }
 
-    val knownFromVehicle = isDemoMode || state != null || hasPermissionsTree
+    val knownFromVehicle = isDemoMode || state != null || hasPermissionsTree || airHints != null
 
-    val steeringPerm = tokens.any { it.contains("方向盘") || it.contains("steering") }
+    val steeringPerm = tokens.any {
+        it.contains("方向盘") || it.contains("steering") || it.contains("steerwheel") || it.contains("swheat")
+    } || enabledPermissions.any { node ->
+        val c = node.code.trim()
+        val id = node.id.trim()
+        !c.startsWith("V_C_", ignoreCase = true) && (c in OFFICIAL_STEERING_HEAT_CODES || id in OFFICIAL_STEERING_HEAT_CODES)
+    }
     val frontDefrostPerm = tokens.any {
         it.contains("前除霜") || it.contains("前挡") || it.contains("前风挡") ||
             it.contains("frontwindshield") || it.contains("front_windshield") || it.contains("fwin")
@@ -839,15 +1106,46 @@ fun resolveCabinCapabilities(
         it.contains("极热") || it.contains("极速升温") || it.contains("急速升温") || it.contains("heating") || it.contains("quick_heat")
     }
 
-    // 方向盘加热：权限树有声明、或实时上报不为 null（已过滤 255/null）且无权限冲突
-    // 第 2 代雄狮（platform=1）SDK v1.4.0 暂未映射独立前后挡除霜与一键极冷，避免展示无法执行的入口
+    // 方向盘加热：权限树仅含只读 V_C_* 节点（如风云 A9L 39 节点）或为空时，保留实车已上报的 steeringHeatOn；
+    // 若 SDK v1.5.0 已判定权威权限树、或权限树已明确展开舒适控车节点且未包含方向盘、或单车运行期被 A00084 拒权，则自动隐藏。
     val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
-    val steeringHeat = steeringPerm || state?.steeringHeatOn == true || (!hasPermissionsTree && state?.steeringHeatOn != null)
-    val frontDefrost = !isLegacyV2 && (frontDefrostPerm || state?.frontDefrostOn != null || !hasPermissionsTree)
-    val rearDefrost = !isLegacyV2 && (rearDefrostPerm || state?.rearDefrostOn != null || !hasPermissionsTree)
-    val airPurify = airPurifyPerm
-    val quickCool = !isLegacyV2 && (isDemoMode || quickCoolPerm)
-    val quickHeat = isDemoMode || quickHeatPerm
+    val permsDeclareExplicitComfort = sdkAuthoritativeTree || permsHaveExplicitCtlNodes || permsDeclareSeats || frontDefrostPerm || rearDefrostPerm
+    val steeringDenied = seatOverride == SeatLayoutOverride.Auto &&
+        STEERING_HEAT_DENIED_KEY in deniedSeatChannels &&
+        state?.steeringHeatOn != true
+    val steeringHeat = !steeringDenied && (
+        steeringPerm ||
+            (sdkAuthoritativeTree && sdkCapabilities?.steeringWheelHeat == true) ||
+            state?.steeringHeatOn == true ||
+            airHints?.steeringHeatPresent == true ||
+            (!permsDeclareExplicitComfort && state?.steeringHeatOn != null)
+        )
+    val frontDefrost = !isLegacyV2 && (
+        if (sdkAuthoritativeTree && sdkCapabilities != null) {
+            sdkCapabilities.frontDefrost || sdkCapabilities.frontWindshieldHeat || frontDefrostPerm || airHints?.frontDefrostPresent == true
+        } else {
+            frontDefrostPerm || state?.frontDefrostOn != null || airHints?.frontDefrostPresent == true || !permsHaveExplicitCtlNodes
+        }
+        )
+    val rearDefrost = !isLegacyV2 && (
+        if (sdkAuthoritativeTree && sdkCapabilities != null) {
+            sdkCapabilities.rearDefrost || rearDefrostPerm || airHints?.rearDefrostPresent == true
+        } else {
+            rearDefrostPerm || state?.rearDefrostOn != null || airHints?.rearDefrostPresent == true || !permsHaveExplicitCtlNodes
+        }
+        )
+    val airPurify = (sdkAuthoritativeTree && sdkCapabilities?.airPurify == true) ||
+        airPurifyPerm ||
+        airHints?.airPurifyPresent == true ||
+        isDemoMode
+    val quickCool = !isLegacyV2 && (
+        isDemoMode ||
+            (if (sdkAuthoritativeTree && sdkCapabilities != null) sdkCapabilities.quickCool else (quickCoolPerm || !permsHaveExplicitCtlNodes))
+        )
+    val quickHeat = isDemoMode || (
+        if (sdkAuthoritativeTree && sdkCapabilities != null) sdkCapabilities.quickHeat
+        else (quickHeatPerm || (!isLegacyV2 && !permsHaveExplicitCtlNodes))
+        )
 
     return CabinCapabilities(
         seats = seatCaps,
@@ -858,6 +1156,7 @@ fun resolveCabinCapabilities(
         quickCool = quickCool,
         quickHeat = quickHeat,
         knownFromVehicle = knownFromVehicle,
+        sourceLabel = seatSourceLabel,
     )
 }
 
@@ -867,13 +1166,14 @@ fun resolveCabinCapabilities(
 fun syncCabinComfortFromState(
     state: VehicleState?,
     current: CabinComfortState = CabinComfortState(),
+    airHints: AirStatusCabinHints? = null,
 ): CabinComfortState {
-    if (state == null) return current
+    if (state == null && airHints == null) return current
     val seats = buildMap {
         SeatPosition.entries.forEach { pos ->
             val key = pos.sdkPosition.stateKey
-            val heatLv = (state.seatHeating[key] ?: 0).coerceIn(0, 3)
-            val ventLv = (state.seatVentilating[key] ?: 0).coerceIn(0, 3)
+            val heatLv = (state?.seatHeating?.get(key) ?: airHints?.seatHeatLevels?.get(pos) ?: 0).coerceIn(0, 3)
+            val ventLv = (state?.seatVentilating?.get(key) ?: airHints?.seatVentLevels?.get(pos) ?: 0).coerceIn(0, 3)
             when {
                 heatLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Heat, heatLv))
                 ventLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Vent, ventLv))
@@ -882,8 +1182,9 @@ fun syncCabinComfortFromState(
     }
     return current.copy(
         seats = seats,
-        steeringHeatOn = state.steeringHeatOn ?: current.steeringHeatOn,
-        rearDefrostOn = state.rearDefrostOn ?: current.rearDefrostOn,
+        steeringHeatOn = state?.steeringHeatOn ?: airHints?.steeringHeatOn ?: current.steeringHeatOn,
+        rearDefrostOn = state?.rearDefrostOn ?: airHints?.rearDefrostOn ?: current.rearDefrostOn,
+        airPurifyOn = airHints?.airPurifyOn ?: current.airPurifyOn,
     )
 }
 
@@ -1019,7 +1320,7 @@ fun effectiveWidgetSlots(
 }
 
 private fun permissionTokens(permissions: List<PermissionNode>): List<String> =
-    permissions.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
+    permissions.filter { it.enabled }.map { "${it.code} ${it.text}".lowercase(Locale.ROOT) }
 
 /**
  * 解析智云 969 控制菜单（authoriy.children["远程监控"]），提取 state == "0" 的真实已开通远控权限节点，
@@ -1161,7 +1462,9 @@ fun resolveVehicleControlCapabilities(
     powertrain: PowertrainType,
     isDemoMode: Boolean,
     vehiclePlatform: PlatformKind? = state?.platform,
+    sdkCapabilities: VehicleCapabilities? = null,
 ): VehicleControlCapabilities {
+    val enabledPermissions = permissions.filter { it.enabled }
     val tokens = permissionTokens(permissions)
 
     val lockPerm = tokens.any { tok ->
@@ -1218,11 +1521,20 @@ fun resolveVehicleControlCapabilities(
     val steeringPerm = tokens.any { tok ->
         tok.contains("steering") || tok.contains("steerwheel") || tok.contains("steer_wheel") ||
             tok.contains("swheat") || tok.contains("wheelheat") || tok.contains("方向盘")
+    } || enabledPermissions.any { node ->
+        val c = node.code.trim()
+        val id = node.id.trim()
+        !c.startsWith("V_C_", ignoreCase = true) && (c in OFFICIAL_STEERING_HEAT_CODES || id in OFFICIAL_STEERING_HEAT_CODES)
     }
     val sentinelPerm = tokens.any { tok ->
         tok.contains("sentinel") || tok.contains("sentry") ||
             tok.contains("guard") || tok.contains("哨兵") || tok.contains("守卫") ||
             tok.contains("守护") || tok.contains("安防")
+    } || enabledPermissions.any { node ->
+        // 奇瑞官方 LdkPermissionType.setSentinelMode 权限码：三代 NTSP="214"，二代 STSP="00766"
+        val c = node.code.trim()
+        val id = node.id.trim()
+        c == "214" || id == "214" || c == "00766" || id == "00766"
     }
     val frontDefrostPerm = tokens.any { tok ->
         val isRearOnly = (tok.contains("后除霜") || tok.contains("后挡") || tok.contains("后风挡") ||
@@ -1274,6 +1586,45 @@ fun resolveVehicleControlCapabilities(
 
     val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
 
+    if (!isDemoMode && sdkCapabilities != null && sdkCapabilities.source == CapabilitySource.PERMISSION_TREE) {
+        val trustTelemetryForOptional = powertrain != PowertrainType.ICE
+        val hasWindows = sdkCapabilities.windowControl || hasWindowsData
+        val hasCharge = powertrain != PowertrainType.ICE && (
+            sdkCapabilities.chargeStartStop ||
+                chargePerm ||
+                state?.isCharging == true ||
+                state?.acGunConnected == true ||
+                state?.dcGunConnected == true ||
+                (state?.socPercent ?: 0) > 0 ||
+                (state?.packVoltageV ?: 0.0) > 50.0
+            )
+        return VehicleControlCapabilities(
+            lock = sdkCapabilities.lock || lockPerm || state?.doorLocked != null,
+            climate = sdkCapabilities.climate || climatePerm || state?.acOn != null,
+            tailgate = sdkCapabilities.tailgate || tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
+            findCar = sdkCapabilities.findCar || findCarPerm || sdkCapabilities.lock || lockPerm,
+            windows = hasWindows,
+            windowVent = sdkCapabilities.windowVent || hasWindows,
+            engineStart = powertrain != PowertrainType.BEV && (
+                sdkCapabilities.engineControl || engineStartPerm || (powertrain == PowertrainType.ICE && state?.engineRunning != null)
+                ),
+            steeringHeat = sdkCapabilities.steeringWheelHeat || steeringPerm || state?.steeringHeatOn == true,
+            sentinel = if (isLegacyV2) {
+                sdkCapabilities.sentinelMode || sentinelPerm || state?.sentinelMode == true
+            } else {
+                sdkCapabilities.sentinelMode || sentinelPerm || state?.sentinelMode == true
+            },
+            frontDefrost = !isLegacyV2 && (
+                sdkCapabilities.frontDefrost ||
+                    sdkCapabilities.frontWindshieldHeat ||
+                    frontDefrostPerm ||
+                    state?.frontDefrostOn == true
+                ),
+            chargeControl = hasCharge,
+            tyres = tyresAvailable,
+        )
+    }
+
     if (permsAreComprehensive) {
         val hasWindows = windowPerm || hasWindowsData
         val hasCharge = powertrain != PowertrainType.ICE && (
@@ -1298,7 +1649,11 @@ fun resolveVehicleControlCapabilities(
                 engineStartPerm || (powertrain == PowertrainType.ICE && state?.engineRunning != null)
                 ),
             steeringHeat = steeringPerm || (if (trustTelemetryForOptional) state?.steeringHeatOn != null else state?.steeringHeatOn == true),
-            sentinel = !isLegacyV2 && (sentinelPerm || (if (trustTelemetryForOptional) state?.sentinelMode != null else state?.sentinelMode == true)),
+            sentinel = if (isLegacyV2) {
+                sentinelPerm || state?.sentinelMode == true
+            } else {
+                sentinelPerm || (if (trustTelemetryForOptional) state?.sentinelMode != null else state?.sentinelMode == true)
+            },
             frontDefrost = !isLegacyV2 && (frontDefrostPerm || (if (trustTelemetryForOptional) state?.frontDefrostOn != null else state?.frontDefrostOn == true)),
             chargeControl = hasCharge,
             tyres = tyresAvailable,
@@ -1317,7 +1672,11 @@ fun resolveVehicleControlCapabilities(
             engineStartPerm || (powertrain == PowertrainType.ICE && (isDemoMode || state == null || state.engineRunning != null))
             ),
         steeringHeat = steeringPerm || state?.steeringHeatOn != null,
-        sentinel = !isLegacyV2 && (sentinelPerm || state?.sentinelMode != null),
+        sentinel = if (isLegacyV2) {
+            sentinelPerm || state?.sentinelMode == true
+        } else {
+            sentinelPerm || state?.sentinelMode != null
+        },
         frontDefrost = !isLegacyV2 && (isDemoMode || state == null || frontDefrostPerm || state.frontDefrostOn != null),
         chargeControl = powertrain != PowertrainType.ICE,
         tyres = isDemoMode || tyresAvailable,
@@ -1560,6 +1919,7 @@ data class RuiUserSettings(
     val homeMapStyle: HomeMapStyle = HomeMapStyle.ShowroomSlate,
     val customVehicleNames: Map<String, String> = emptyMap(),
     val seatLayoutOverrides: Map<String, SeatLayoutOverride> = emptyMap(),
+    val deniedSeatChannels: Map<String, Set<String>> = emptyMap(),
     val carModelOverrides: Map<String, CarModelPreset> = emptyMap(),
     val startupPermissionPrompted: Boolean = false,
 )
@@ -1610,6 +1970,7 @@ data class RuiUiState(
     val cabinComfort: CabinComfortState = CabinComfortState(),
     val cabinCapabilities: CabinCapabilities = CabinCapabilities(),
     val controlCapabilities: VehicleControlCapabilities = VehicleControlCapabilities(),
+    val sdkCapabilities: VehicleCapabilities? = null,
     val energyHistory: List<EnergyChartPoint> = emptyList(),
     val chargingCurveKw: List<EnergyChartPoint> = emptyList(),
 ) {

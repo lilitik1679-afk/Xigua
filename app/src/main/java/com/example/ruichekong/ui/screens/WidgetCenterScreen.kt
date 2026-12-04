@@ -37,7 +37,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -221,7 +220,7 @@ fun WidgetCenterScreen(
                             .background(scheme.primary)
                             .clickable(
                                 interactionSource = addInteraction,
-                                indication = ripple(),
+                                indication = null,
                                 role = Role.Button,
                                 onClick = {
                                     RuiHaptics.click(view)
@@ -258,7 +257,7 @@ fun WidgetCenterScreen(
                             .border(0.75.dp, stageBorder, RoundedCornerShape(18.dp))
                             .clickable(
                                 interactionSource = syncInteraction,
-                                indication = ripple(),
+                                indication = null,
                                 enabled = !uiState.isRefreshing,
                                 role = Role.Button,
                                 onClick = {
@@ -494,7 +493,7 @@ private fun WidgetSlotTile(
             .toggleable(
                 value = selected,
                 interactionSource = interaction,
-                indication = ripple(),
+                indication = null,
                 enabled = enabled,
                 role = Role.Checkbox,
                 onValueChange = { onClick() },

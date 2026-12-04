@@ -39,7 +39,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,10 +77,32 @@ class VehicleRepository(
     private val _uiState = MutableStateFlow(RuiUiState())
     val uiState: StateFlow<RuiUiState> = _uiState.asStateFlow()
 
+    private val _notifications = MutableStateFlow(NotificationCenterState())
+    val notifications: StateFlow<NotificationCenterState> = _notifications.asStateFlow()
+
     private val accountClient by lazy { CheryAccountClient(cherySdk.config.bffBase) }
+    private val consumerMessageClient by lazy {
+        CheryMessageClient(
+            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
+            bodyKeyBytes = cherySdk.config.bodyKeyBytes(),
+            appVersion = cherySdk.config.appVersion,
+            appVersionCode = cherySdk.config.appVersionCode,
+        )
+    }
+    private val sappMessageClient by lazy {
+        CheryMessageClient(
+            baseUrl = cherySdk.config.bffBase,
+            bodyKeyBytes = cherySdk.config.bodyKeyBytes(),
+            appVersion = cherySdk.config.appVersion,
+            appVersionCode = cherySdk.config.appVersionCode,
+        )
+    }
     private val profileMutex = Mutex()
+    private val notificationMutex = Mutex()
     private var profileRevision = -1L
     private var nextProfileReadAt = 0L
+    private var lastUnreadCheckAtMs = 0L
+    private val preferredMessageModeByPath = ConcurrentHashMap<String, String>()
 
     // 接单、标记忙碌和处理回执在同一串行调度器上；等待网络时仍可处理后续点击。
     private val controlDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -92,6 +116,8 @@ class VehicleRepository(
     private val probedZhiyunMenuVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunUserInfoVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedLegacyV2PermsVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val probedAirStatusVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val airHintsByVin = ConcurrentHashMap<String, AirStatusCabinHints>()
     private val lastRawStatePayloadByVin = ConcurrentHashMap<String, String>()
 
     private fun describeVehicleForLog(v: VehicleInfo): String =
@@ -182,16 +208,21 @@ class VehicleRepository(
             if (cur.isDemoMode || cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
             applied = true
             val st = cur.vehicleState
+            val sdkCaps = cherySdk.resolveCapabilities(vehicle, zyPerms, st)
             val nextPt = st?.let { detectPowertrain(it, zyPerms, cur.selectedVehicle) } ?: cur.powertrain
             cur.copy(
                 permissions = zyPerms,
                 powertrain = nextPt,
+                sdkCapabilities = sdkCaps,
                 cabinCapabilities = resolveCabinCapabilities(
                     state = st,
                     permissions = zyPerms,
                     isDemoMode = false,
                     seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
                     vehiclePlatform = vehicle.platform,
+                    airHints = airHintsByVin[vehicle.vinKey],
+                    deniedSeatChannels = cur.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
+                    sdkCapabilities = sdkCaps,
                 ),
                 controlCapabilities = resolveVehicleControlCapabilities(
                     state = st,
@@ -199,6 +230,7 @@ class VehicleRepository(
                     powertrain = nextPt,
                     isDemoMode = false,
                     vehiclePlatform = vehicle.platform,
+                    sdkCapabilities = sdkCaps,
                 ),
             )
         }
@@ -282,16 +314,21 @@ class VehicleRepository(
             if (cur.isDemoMode || cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
             applied = true
             val st = cur.vehicleState
+            val sdkCaps = cherySdk.resolveCapabilities(vehicle, nodes, st)
             val nextPt = st?.let { detectPowertrain(it, nodes, cur.selectedVehicle) } ?: cur.powertrain
             cur.copy(
                 permissions = nodes,
                 powertrain = nextPt,
+                sdkCapabilities = sdkCaps,
                 cabinCapabilities = resolveCabinCapabilities(
                     state = st,
                     permissions = nodes,
                     isDemoMode = false,
                     seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
                     vehiclePlatform = vehicle.platform,
+                    airHints = airHintsByVin[vehicle.vinKey],
+                    deniedSeatChannels = cur.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
+                    sdkCapabilities = sdkCaps,
                 ),
                 controlCapabilities = resolveVehicleControlCapabilities(
                     state = st,
@@ -299,6 +336,7 @@ class VehicleRepository(
                     powertrain = nextPt,
                     isDemoMode = false,
                     vehiclePlatform = vehicle.platform,
+                    sdkCapabilities = sdkCaps,
                 ),
             )
         }
@@ -450,6 +488,7 @@ class VehicleRepository(
                 }
                 val cachedState = preferencesStore.loadLastVehicleState()?.let(::sanitizeVehicleState)
                 val cachedPermissions = preferencesStore.loadLastPermissions()
+                val initialSdkCaps = cachedVehicle?.let { cherySdk.resolveCapabilities(it, cachedPermissions, cachedState) }
                 val initialPowertrain = cachedState?.let { detectPowertrain(it, cachedPermissions, cachedVehicle) }
                     ?: inferPowertrainHintFromVehicle(cachedVehicle, PowertrainType.ICE)
                 val initialControlCaps = resolveVehicleControlCapabilities(
@@ -458,6 +497,7 @@ class VehicleRepository(
                     powertrain = initialPowertrain,
                     isDemoMode = false,
                     vehiclePlatform = cachedVehicle?.platform,
+                    sdkCapabilities = initialSdkCaps,
                 )
                 _uiState.update {
                     it.copy(
@@ -472,6 +512,7 @@ class VehicleRepository(
                         vehicleState = cachedState,
                         powertrain = initialPowertrain,
                         permissions = cachedPermissions,
+                        sdkCapabilities = initialSdkCaps,
                         cabinComfort = syncCabinComfortFromState(cachedState, it.cabinComfort),
                         cabinCapabilities = resolveCabinCapabilities(
                             state = cachedState,
@@ -479,12 +520,15 @@ class VehicleRepository(
                             isDemoMode = false,
                             seatOverride = settings.seatLayoutOverrides[cachedVehicle?.vinKey] ?: SeatLayoutOverride.Auto,
                             vehiclePlatform = cachedVehicle?.platform,
+                            deniedSeatChannels = settings.deniedSeatChannels[cachedVehicle?.vinKey].orEmpty(),
+                            sdkCapabilities = initialSdkCaps,
                         ),
                         controlCapabilities = initialControlCaps,
                         settings = settings,
                     )
                 }
                 RuiWidgetScheduler.syncSchedule(context, settings)
+                refreshNotificationUnreadCount()
                 if (autoRefreshCloud) {
                     val needsMetadataRefresh = cachedVehicle == null ||
                         (cachedVehicle.platform == PlatformKind.LEGACY_TSP_V2 && !cachedVehicle.supportControl)
@@ -543,6 +587,8 @@ class VehicleRepository(
                     isDemoMode = false,
                     seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto,
                     vehiclePlatform = vehicle.platform,
+                    airHints = airHintsByVin[vehicle.vinKey],
+                    deniedSeatChannels = cur.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
                 ),
                 controlCapabilities = resolveVehicleControlCapabilities(
                     state = merged,
@@ -585,11 +631,15 @@ class VehicleRepository(
                     powertrain = settings.demoPowertrain,
                     isDemoMode = true,
                 ),
+                sdkCapabilities = null,
                 energyHistory = DemoVehicleFactory.energyHistoryFor(settings.demoPowertrain),
                 chargingCurveKw = DemoVehicleFactory.chargingCurveFor(settings.demoPowertrain),
                 bannerMessage = null,
             )
         }
+        _notifications.value = demoNotificationCenterState(
+            vehicleName = resolveVehicleDisplayName(demoVehicle, settings.customVehicleNames),
+        )
         preferencesStore.saveLastVehicleState(demoVehicle, demoState, settings, isDemo = true)
         RuiCarWidgetUpdater.requestUpdate(context)
     }
@@ -735,6 +785,7 @@ class VehicleRepository(
                 cabinComfort = CabinComfortState(),
                 cabinCapabilities = CabinCapabilities(),
                 controlCapabilities = initialControlCaps,
+                sdkCapabilities = null,
                 energyHistory = emptyList(),
                 chargingCurveKw = emptyList(),
                 bannerMessage = null,
@@ -743,6 +794,9 @@ class VehicleRepository(
         }
         scheduleWidgetRefresh()
         RuiWidgetScheduler.syncSchedule(context, currentSettings, forceUpdate = true)
+        _notifications.value = NotificationCenterState()
+        lastUnreadCheckAtMs = 0L
+        refreshNotificationUnreadCount(force = true)
         if (chosen != null) {
             enrichVehicleModelFromDetailAsync(chosen)
             probeLegacyV2PermissionsAsync(chosen)
@@ -762,6 +816,11 @@ class VehicleRepository(
                 probedZhiyunMenuVinKeys.clear()
                 probedZhiyunUserInfoVinKeys.clear()
                 probedLegacyV2PermsVinKeys.clear()
+                probedAirStatusVinKeys.clear()
+                airHintsByVin.clear()
+                preferredMessageModeByPath.clear()
+                lastUnreadCheckAtMs = 0L
+                _notifications.value = NotificationCenterState()
                 activeControlJob?.cancelAndJoin()
                 _uiState.update {
                     it.copy(
@@ -850,7 +909,9 @@ class VehicleRepository(
                     powertrain = hintedPowertrain,
                     permissions = emptyList(),
                     cabinComfort = CabinComfortState(),
+                    cabinCapabilities = CabinCapabilities(),
                     controlCapabilities = hintedControlCaps,
+                    sdkCapabilities = null,
                     bannerMessage = null,
                 )
             }
@@ -1012,6 +1073,12 @@ class VehicleRepository(
                         latestTarget.platform == PlatformKind.ZHIYUN_V0300
                     )
             val effectivePermissions = if (keepExistingPerms) curSnap.permissions else dash.permissions
+            // 直接消费 SDK v1.5.0 getDashboard 内置能力矩阵（零额外 RTT）；若保留了旧权限树则即时离线重算对齐
+            val sdkCaps = if (keepExistingPerms) {
+                cherySdk.resolveCapabilities(latestTarget, effectivePermissions, state)
+            } else {
+                dash.capabilities ?: cherySdk.resolveCapabilities(latestTarget, effectivePermissions, state)
+            }
             val pt = detectPowertrain(state, effectivePermissions, latestTarget)
             val controlCaps = resolveVehicleControlCapabilities(
                 state = state,
@@ -1019,6 +1086,7 @@ class VehicleRepository(
                 powertrain = pt,
                 isDemoMode = false,
                 vehiclePlatform = latestTarget.platform,
+                sdkCapabilities = sdkCaps,
             )
             val latestVehicles = vehicles.map { v ->
                 if (v.vinKey == latestTarget.vinKey && shouldUpgradeVehicleModelName(v.vehicleName, latestTarget.vehicleName)) {
@@ -1027,6 +1095,7 @@ class VehicleRepository(
                     v
                 }
             }
+            val cachedAirHints = airHintsByVin[latestTarget.vinKey]
             _uiState.update {
                 it.copy(
                     isRefreshing = false,
@@ -1035,15 +1104,19 @@ class VehicleRepository(
                     vehicleState = state,
                     powertrain = pt,
                     permissions = effectivePermissions,
+                    sdkCapabilities = sdkCaps,
                     rateLimitRemainingSec = 0L,
                     bannerMessage = null,
-                    cabinComfort = syncCabinComfortFromState(state, it.cabinComfort),
+                    cabinComfort = syncCabinComfortFromState(state, it.cabinComfort, cachedAirHints),
                     cabinCapabilities = resolveCabinCapabilities(
                         state = state,
                         permissions = effectivePermissions,
                         isDemoMode = false,
                         seatOverride = settings.seatLayoutOverrides[latestTarget.vinKey] ?: SeatLayoutOverride.Auto,
                         vehiclePlatform = latestTarget.platform,
+                        airHints = cachedAirHints,
+                        deniedSeatChannels = settings.deniedSeatChannels[latestTarget.vinKey].orEmpty(),
+                        sdkCapabilities = sdkCaps,
                     ),
                     controlCapabilities = controlCaps,
                 )
@@ -1061,7 +1134,11 @@ class VehicleRepository(
             )
             diagnosticLogger.info(
                 "SYNC",
-                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+            )
+            diagnosticLogger.info(
+                "SDK_CAPS",
+                "vin=${latestTarget.vinMasked} summary=${RuiLogSanitizer.sanitizePayload(sdkCaps.toSummaryMap(), maxChars = 900)}",
             )
             if (effectivePermissions.isNotEmpty()) {
                 val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
@@ -1273,6 +1350,7 @@ class VehicleRepository(
                                     rawSynced
                                 }
                                 val curPermissions = _uiState.value.permissions
+                                val sdkCaps = cherySdk.resolveCapabilities(vehicle, curPermissions, synced)
                                 val pt = detectPowertrain(synced, curPermissions, vehicle)
                                 val controlCaps = resolveVehicleControlCapabilities(
                                     state = synced,
@@ -1280,11 +1358,13 @@ class VehicleRepository(
                                     powertrain = pt,
                                     isDemoMode = false,
                                     vehiclePlatform = vehicle.platform,
+                                    sdkCapabilities = sdkCaps,
                                 )
                                 _uiState.update {
                                     it.copy(
                                         vehicleState = synced,
                                         powertrain = pt,
+                                        sdkCapabilities = sdkCaps,
                                         cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
                                         cabinCapabilities = resolveCabinCapabilities(
                                             state = synced,
@@ -1293,6 +1373,9 @@ class VehicleRepository(
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
                                             vehiclePlatform = vehicle.platform,
+                                            airHints = airHintsByVin[vehicle.vinKey],
+                                            deniedSeatChannels = it.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
+                                            sdkCapabilities = sdkCaps,
                                         ),
                                         controlCapabilities = controlCaps,
                                         controlProgress = it.controlProgress.copy(
@@ -1319,6 +1402,12 @@ class VehicleRepository(
                                 "CTRL",
                                 "FAILED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} msg=${ev.message}",
                             )
+                            val deniedMsg = recordDeniedSeatIfApplicable(
+                                vehicle = vehicle,
+                                action = action,
+                                rawMessage = ev.message,
+                                code = "",
+                            )
                             _uiState.update {
                                 val reverted = if (appliedOptimistic && preControlState != null && it.selectedVehicle?.vinKey == vehicle.vinKey) {
                                     preControlState
@@ -1330,7 +1419,7 @@ class VehicleRepository(
                                     cabinComfort = syncCabinComfortFromState(reverted, it.cabinComfort),
                                     controlProgress = it.controlProgress.copy(
                                         phase = ev.type,
-                                        message = formatControlFailureMessage(
+                                        message = deniedMsg ?: formatControlFailureMessage(
                                             actionLabel = actionLabel,
                                             rawMessage = ev.message,
                                             action = action,
@@ -1422,12 +1511,18 @@ class VehicleRepository(
                 }
             } catch (e: BusinessRejectedException) {
                 diagnosticLogger.error("CTRL", "rejected action=${action.javaClass.simpleName}", e)
+                val deniedMsg = recordDeniedSeatIfApplicable(
+                    vehicle = vehicle,
+                    action = action,
+                    rawMessage = e.serverMessage.ifBlank { e.message.orEmpty() },
+                    code = e.code,
+                )
                 _uiState.update {
                     it.copy(
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
                             phase = ControlEventType.FAILED,
-                            message = e.serverMessage.ifBlank { e.message ?: "指令被车端拒绝" },
+                            message = deniedMsg ?: e.serverMessage.ifBlank { e.message ?: "指令被车端拒绝" },
                             inProgress = false,
                         ),
                     )
@@ -1558,6 +1653,7 @@ class VehicleRepository(
                                     rawSynced
                                 }
                                 val curPermissions = _uiState.value.permissions
+                                val sdkCaps = vehicle?.let { v -> cherySdk.resolveCapabilities(v, curPermissions, synced) }
                                 val pt = detectPowertrain(synced, curPermissions, vehicle)
                                 val controlCaps = resolveVehicleControlCapabilities(
                                     state = synced,
@@ -1565,11 +1661,13 @@ class VehicleRepository(
                                     powertrain = pt,
                                     isDemoMode = false,
                                     vehiclePlatform = vehicle?.platform,
+                                    sdkCapabilities = sdkCaps,
                                 )
                                 _uiState.update {
                                     it.copy(
                                         vehicleState = synced,
                                         powertrain = pt,
+                                        sdkCapabilities = sdkCaps,
                                         cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
                                         cabinCapabilities = resolveCabinCapabilities(
                                             state = synced,
@@ -1578,6 +1676,9 @@ class VehicleRepository(
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
                                             vehiclePlatform = vehicle?.platform,
+                                            airHints = vehicle?.vinKey?.let { vk -> airHintsByVin[vk] },
+                                            deniedSeatChannels = it.settings.deniedSeatChannels[vehicle?.vinKey].orEmpty(),
+                                            sdkCapabilities = sdkCaps,
                                         ),
                                         controlCapabilities = controlCaps,
                                         controlProgress = it.controlProgress.copy(
@@ -1872,7 +1973,8 @@ class VehicleRepository(
         val prevSettings = _uiState.value.settings
         val optimistic = transform(prevSettings)
         _uiState.update { cur ->
-            val recomputeCaps = optimistic.seatLayoutOverrides != prevSettings.seatLayoutOverrides
+            val recomputeCaps = optimistic.seatLayoutOverrides != prevSettings.seatLayoutOverrides ||
+                optimistic.deniedSeatChannels != prevSettings.deniedSeatChannels
             cur.copy(
                 settings = optimistic,
                 cabinCapabilities = if (recomputeCaps) {
@@ -1883,6 +1985,9 @@ class VehicleRepository(
                         seatOverride = optimistic.seatLayoutOverrides[cur.selectedVehicle?.vinKey]
                             ?: SeatLayoutOverride.Auto,
                         vehiclePlatform = cur.selectedVehicle?.platform,
+                        airHints = cur.selectedVehicle?.vinKey?.let { airHintsByVin[it] },
+                        deniedSeatChannels = optimistic.deniedSeatChannels[cur.selectedVehicle?.vinKey].orEmpty(),
+                        sdkCapabilities = cur.sdkCapabilities,
                     )
                 } else {
                     cur.cabinCapabilities
@@ -2045,12 +2150,600 @@ class VehicleRepository(
         )
     }
 
+    fun toggleFrontWindshield(turnOn: Boolean, minutes: Int = 15) {
+        if (!_uiState.value.cabinCapabilities.frontDefrost) return
+        executeControl(
+            action = ControlAction.FrontWindshield(turnOn = turnOn, minutes = minutes),
+            actionLabel = if (turnOn) "开启前挡除霜" else "关闭前挡除霜",
+        )
+    }
+
     fun toggleRearDefrost(turnOn: Boolean) {
         if (!_uiState.value.cabinCapabilities.rearDefrost) return
         executeControl(
             action = ControlAction.RearWindowDefrost(turnOn = turnOn, minutes = 15),
             actionLabel = if (turnOn) "开启后挡除霜" else "关闭后挡除霜",
         )
+    }
+
+    /**
+     * 单次指令关闭当前所有开启中的座椅加热/通风（仅发送 1 条 MultiSeatThermal 或 SeatThermal，绝不循环连发）。
+     */
+    fun turnOffAllCabinSeats() {
+        val snapshot = _uiState.value
+        val activeSeats = snapshot.cabinComfort.seats.entries
+            .mapNotNull { (pos, st) ->
+                val sdkMode = st.mode.toSdkModeOrNull()
+                if (st.isActive && sdkMode != null) (pos to sdkMode) else null
+            }
+        if (activeSeats.isEmpty()) return
+        val isLegacyV2 = !snapshot.isDemoMode &&
+            snapshot.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
+        if (activeSeats.size == 1 || isLegacyV2) {
+            val (pos, sdkMode) = activeSeats.first()
+            val modeLabel = if (sdkMode == SdkSeatThermalMode.HEATING) "加热" else "通风"
+            executeControl(
+                action = ControlAction.SeatThermal(
+                    position = pos.sdkPosition,
+                    mode = sdkMode,
+                    level = 0,
+                    minutes = 15,
+                    autoFallbackToAirOnNoPermission = true,
+                ),
+                actionLabel = "关闭${pos.label}${modeLabel}",
+            )
+            return
+        }
+        val payload = linkedMapOf<Pair<com.chery.sdk.SeatPosition, SdkSeatThermalMode>, Int>()
+        activeSeats.forEach { (pos, sdkMode) ->
+            payload[pos.sdkPosition to sdkMode] = 0
+        }
+        executeControl(
+            action = ControlAction.MultiSeatThermal(
+                seats = payload,
+                minutes = 15,
+                autoFallbackToAirOnNoPermission = true,
+            ),
+            actionLabel = "关闭全部座椅温控",
+        )
+    }
+
+    /**
+     * 当云端明确返回无权限 / 不支持（如 A00084 / 你无权）时：
+     * - 座椅单通道 / 方向盘加热在自动识别模式下自动隐藏该未配备通道，避免死按钮残留；
+     * - 哨兵模式给出清晰可操作提示（未配备或需先在奇瑞官方 App 激活哨兵协议）。
+     */
+    private fun recordDeniedSeatIfApplicable(
+        vehicle: VehicleInfo,
+        action: ControlAction,
+        rawMessage: String,
+        code: String,
+    ): String? {
+        val snap = _uiState.value
+        if (snap.isDemoMode) return null
+        val combined = "$code $rawMessage".lowercase(java.util.Locale.ROOT)
+        val isNoPermission = code.equals("A00084", ignoreCase = true) ||
+            combined.contains("a00084") ||
+            combined.contains("无权") ||
+            combined.contains("权限不足") ||
+            combined.contains("不支持") ||
+            combined.contains("未配备") ||
+            combined.contains("未开通") ||
+            combined.contains("no permission") ||
+            combined.contains("not support")
+        if (!isNoPermission) return null
+
+        if (action is ControlAction.SentinelMode) {
+            diagnosticLogger.warn("CTRL", "sentinel no-permission vin=${vehicle.vinMasked} platform=${vehicle.platform} code=$code")
+            return "当前车辆暂无远程哨兵权限（可能未配备，或需先在奇瑞官方 App 激活哨兵模式）"
+        }
+
+        val seatOverride = snap.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto
+        if (seatOverride != SeatLayoutOverride.Auto) return null
+
+        if (action is ControlAction.SteeringWheelHeat) {
+            updateSettings { cur ->
+                val existing = cur.deniedSeatChannels[vehicle.vinKey].orEmpty()
+                if (STEERING_HEAT_DENIED_KEY in existing) cur
+                else cur.copy(deniedSeatChannels = cur.deniedSeatChannels + (vehicle.vinKey to (existing + STEERING_HEAT_DENIED_KEY)))
+            }
+            diagnosticLogger.info("CABIN", "auto-hide denied steering heat vin=${vehicle.vinMasked}")
+            return "方向盘加热无控车权限，已自动隐藏"
+        }
+
+        if (action !is ControlAction.SeatThermal) return null
+
+        val pos = SeatPosition.fromStateKey(action.position.stateKey) ?: return null
+        val mode = if (action.mode == SdkSeatThermalMode.VENTILATION) SeatThermalMode.Vent else SeatThermalMode.Heat
+        val channelKey = seatChannelKey(pos, mode)
+        updateSettings { cur ->
+            val existing = cur.deniedSeatChannels[vehicle.vinKey].orEmpty()
+            if (channelKey in existing) cur
+            else cur.copy(deniedSeatChannels = cur.deniedSeatChannels + (vehicle.vinKey to (existing + channelKey)))
+        }
+        diagnosticLogger.info("CABIN", "auto-hide denied seat channel=$channelKey vin=${vehicle.vinMasked}")
+        return "${pos.label}${mode.label}无控车权限，已自动隐藏"
+    }
+
+    /**
+     * 为当前车辆保存座椅布局手动校准（自动识别 / 仅前排 / 前后四座 / 六座三排）；
+     * 选回「自动识别」时同步清空历史自动隐藏记录以便重新识别。
+     */
+    fun setSeatLayoutOverride(override: SeatLayoutOverride) {
+        val vinKey = _uiState.value.selectedVehicle?.vinKey ?: return
+        updateSettings { cur ->
+            val next = cur.seatLayoutOverrides.toMutableMap()
+            val nextDenied = cur.deniedSeatChannels.toMutableMap()
+            if (override == SeatLayoutOverride.Auto) {
+                next.remove(vinKey)
+                nextDenied.remove(vinKey)
+            } else {
+                next[vinKey] = override
+            }
+            cur.copy(
+                seatLayoutOverrides = next.toMap(),
+                deniedSeatChannels = nextDenied.toMap(),
+            )
+        }
+        diagnosticLogger.info("CABIN", "setSeatLayoutOverride override=${override.name}")
+    }
+
+    /**
+     * 打开座舱页时并行读取 `/asd/v1/vehicle/air` 与 `/asd/v1/vehicle/origin` 交叉核对座椅/除霜/空气净化能力（仅 NTSP v3，静默非阻塞）。
+     */
+    fun probeCabinAirStatus(force: Boolean = false) {
+        val snap = _uiState.value
+        val vehicle = snap.selectedVehicle ?: return
+        if (snap.isDemoMode || vehicle.platform != PlatformKind.NTSP_V3) return
+        if (!force && !probedAirStatusVinKeys.add(vehicle.vinKey)) return
+        appScope.launch(Dispatchers.IO) {
+            val (airResult, originResult) = coroutineScope {
+                val airJob = async { runCatching { cherySdk.getAirStatus(vehicle.vin).first } }
+                val originJob = async { runCatching { cherySdk.getVehicleOriginState(vehicle.vin).first } }
+                airJob.await() to originJob.await()
+            }
+            val originPayload = originResult.getOrNull()
+            if (originPayload != null) {
+                diagnosticLogger.info(
+                    "CABIN_ORIGIN",
+                    "vin=${vehicle.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(originPayload, maxChars = 600)}",
+                )
+            }
+            val payload = airResult.getOrNull()
+            if (payload == null) {
+                probedAirStatusVinKeys.remove(vehicle.vinKey)
+                val err = airResult.exceptionOrNull()
+                if (err != null) {
+                    diagnosticLogger.warn("CABIN_AIR", "getAirStatus failed ${RuiLogSanitizer.describeThrowable(err)}")
+                }
+                return@launch
+            }
+            val hints = parseAirStatusCabinSnapshot(payload)
+            airHintsByVin[vehicle.vinKey] = hints
+            diagnosticLogger.info(
+                "CABIN_AIR",
+                "vin=${vehicle.vinMasked} heat=${hints.seatHeatPresent.map { it.id }} vent=${hints.seatVentPresent.map { it.id }} steer=${hints.steeringHeatPresent} purify=${hints.airPurifyPresent} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 600)}",
+            )
+            _uiState.update { cur ->
+                if (cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
+                val seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto
+                cur.copy(
+                    cabinComfort = syncCabinComfortFromState(cur.vehicleState, cur.cabinComfort, hints),
+                    cabinCapabilities = resolveCabinCapabilities(
+                        state = cur.vehicleState,
+                        permissions = cur.permissions,
+                        isDemoMode = cur.isDemoMode,
+                        seatOverride = seatOverride,
+                        vehiclePlatform = vehicle.platform,
+                        airHints = hints,
+                        deniedSeatChannels = cur.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
+                        sdkCapabilities = cur.sdkCapabilities,
+                    ),
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 消息通知中心（「我的」右上角红点 + 车辆告警 / 官方收件箱 / 控车记录）
+    // ------------------------------------------------------------------
+
+    /**
+     * 自适应调用奇瑞 BFF 消息接口：
+     * - 优先严格按官方 App 协议走 `https://mobile-consumer.chery.cn`（`encryptFlag: true` + `?encryptParam=...`）；
+     * - 遇网关信封/方式差异时按序回退至明文或 `mobile-consumer-sapp`；
+     * - 命中成功后按路径缓存通信方式，后续 1 RTT 直出；遇 429 / 401(802) / 网络超时立即停止，绝不放大请求。
+     */
+    private suspend fun callBffAdaptive(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        postBody: Map<String, Any?>? = null,
+        allowPost: Boolean = false,
+        forcePost: Boolean = false,
+    ): Result<Any?> {
+        val cacheKey = if (forcePost) "POST:$path" else path
+        val baseOrder = buildList {
+            preferredMessageModeByPath[cacheKey]?.let(::add)
+            if (forcePost) {
+                add("CONSUMER_POST_ENC")
+                add("CONSUMER_POST_PLAIN")
+                add("SAPP_POST_ENC")
+                add("SAPP_POST_PLAIN")
+            } else {
+                add("CONSUMER_GET_ENC")
+                add("CONSUMER_GET_PLAIN")
+                add("SAPP_GET_ENC")
+                add("SAPP_GET_PLAIN")
+                if (allowPost && postBody != null) {
+                    add("CONSUMER_POST_ENC")
+                    add("CONSUMER_POST_PLAIN")
+                    add("SAPP_POST_ENC")
+                }
+            }
+        }.distinct()
+
+        var lastError: Throwable? = null
+        for (mode in baseOrder) {
+            val attempt = runCatching {
+                val token = cherySdk.session.appAccessToken
+                if (token.isBlank()) throw AuthExpiredException("appAccessToken missing")
+                when (mode) {
+                    "CONSUMER_GET_ENC" -> consumerMessageClient.request(path, "GET", token, query = query, encrypted = true)
+                    "CONSUMER_GET_PLAIN" -> consumerMessageClient.request(path, "GET", token, query = query, encrypted = false)
+                    "SAPP_GET_ENC" -> sappMessageClient.request(path, "GET", token, query = query, encrypted = true)
+                    "SAPP_GET_PLAIN" -> sappMessageClient.request(path, "GET", token, query = query, encrypted = false)
+                    "CONSUMER_POST_ENC" -> consumerMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = true)
+                    "CONSUMER_POST_PLAIN" -> consumerMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = false)
+                    "SAPP_POST_ENC" -> sappMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = true)
+                    "SAPP_POST_PLAIN" -> sappMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = false)
+                    else -> null
+                }
+            }
+            if (attempt.isSuccess) {
+                if (preferredMessageModeByPath.put(cacheKey, mode) != mode) {
+                    diagnosticLogger.info("NOTIFY", "endpoint=$path resolved via=$mode")
+                }
+                return attempt
+            }
+            val err = attempt.exceptionOrNull() ?: continue
+            if (err is CancellationException) throw err
+            lastError = err
+            if (err is RateLimitException || err is AuthExpiredException || err is TransportException) {
+                return Result.failure(err)
+            }
+            if (err is BffMessageHttpException && (err.httpCode == 401 || err.httpCode == 429)) {
+                return Result.failure(err)
+            }
+            if (!isBffEnvelopeOrMethodMismatch(err)) {
+                return Result.failure(err)
+            }
+        }
+        return Result.failure(lastError ?: IOException("BFF message request failed"))
+    }
+
+    private fun formatNotificationErrorCopy(err: Throwable?): String = when {
+        err == null -> "消息拉取失败，请稍后重试"
+        err is AuthExpiredException || (err is BffMessageHttpException && err.httpCode == 401) ->
+            "登录态已过期，请在「我的」重新登录后重试"
+        err is RateLimitException || (err is BffMessageHttpException && err.httpCode == 429) ->
+            "请求过于频繁，请稍后再试"
+        err is TransportException || err is java.net.SocketTimeoutException || err is java.net.UnknownHostException ->
+            "网络连接不稳定，请下拉重试"
+        err is BusinessRejectedException -> {
+            val detail = err.serverMessage.trim().takeIf { it.isNotEmpty() && it.length <= 28 }
+            if (detail != null) "云端返回：$detail" else "云端消息接口暂不可用（${err.code}）"
+        }
+        err is BffMessageHttpException -> {
+            val detail = err.serverMessage.trim().takeIf { it.isNotEmpty() && !it.startsWith("<") && it.length <= 28 }
+            when {
+                detail != null -> "云端返回：$detail"
+                err.bizCode.isNotBlank() && err.bizCode != err.httpCode.toString() ->
+                    "云端消息接口异常（状态码 ${err.bizCode}）"
+                else -> "云端消息接口暂不可用（HTTP ${err.httpCode}）"
+            }
+        }
+        else -> "消息拉取失败，请稍后重试"
+    }
+
+    fun refreshNotificationUnreadCount(force: Boolean = false) {
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) return
+        if (!cherySdk.session.hasNtspSdk) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastUnreadCheckAtMs < 45_000L) return
+        lastUnreadCheckAtMs = now
+        val accountRev = snap.accountRevision
+        val selectedVin = snap.selectedVehicle?.vin?.trim()?.uppercase(java.util.Locale.ROOT)
+        appScope.launch(Dispatchers.IO) {
+            try {
+                val (tspUnread, inboxUnread) = coroutineScope {
+                    val tspJob = async {
+                        val tspQuery = if (!selectedVin.isNullOrBlank()) mapOf("vin" to selectedVin) else emptyMap()
+                        callBffAdaptive("web/chery/car-service/tsp-message/getUnread", query = tspQuery)
+                            .getOrNull()?.let(::parseNotificationUnreadCount)
+                    }
+                    val inboxJob = async {
+                        callBffAdaptive(
+                            path = "web/message/getInboxMessageUnreadCount",
+                            query = mapOf("type" to "2"),
+                        ).getOrNull()?.let(::parseNotificationUnreadCount)
+                    }
+                    tspJob.await() to inboxJob.await()
+                }
+                if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@launch
+                _notifications.update { cur ->
+                    val nextTsp = tspUnread ?: cur.tspUnreadCount
+                    val nextInbox = inboxUnread ?: cur.inboxUnreadCount
+                    cur.copy(
+                        tspUnreadCount = nextTsp,
+                        inboxUnreadCount = nextInbox,
+                        unreadCount = (nextTsp + nextInbox).coerceAtLeast(0),
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnosticLogger.warn("NOTIFY", "unread count failed ${RuiLogSanitizer.describeThrowable(e)}")
+            }
+        }
+    }
+
+    fun refreshNotifications(force: Boolean = true) {
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            if (_notifications.value.vehicleAlerts.isEmpty() && _notifications.value.inboxMessages.isEmpty()) {
+                val name = resolveVehicleDisplayName(snap.selectedVehicle, snap.settings.customVehicleNames)
+                _notifications.value = demoNotificationCenterState(name)
+            }
+            return
+        }
+        if (!cherySdk.session.hasNtspSdk) {
+            _notifications.update {
+                it.copy(
+                    isLoading = false,
+                    errorMessage = "当前智云账号不支持奇瑞云端消息中心，请改用奇瑞账号登录",
+                )
+            }
+            return
+        }
+        val accountRev = snap.accountRevision
+        val selectedVin = snap.selectedVehicle?.vin?.trim()?.uppercase(java.util.Locale.ROOT)
+        val rawPhone = cherySdk.session.phone.trim()
+        appScope.launch(Dispatchers.IO) {
+            notificationMutex.withLock {
+                val nowMs = System.currentTimeMillis()
+                if (!force && nowMs - _notifications.value.lastLoadedAtMs < 15_000L && _notifications.value.lastLoadedAtMs > 0L) {
+                    return@withLock
+                }
+                _notifications.update { it.copy(isLoading = true, errorMessage = null, categoryErrors = emptyMap()) }
+                try {
+                    val tspPrimaryQuery = mapOf(
+                        "messageTypeCode" to OFFICIAL_TSP_ALL_TYPE_CODES,
+                        "isSetRead" to "false",
+                        "pageNo" to "1",
+                        "pageSize" to "40",
+                    )
+                    val opQuery = buildMap {
+                        put("pageNo", "1")
+                        put("pageSize", "20")
+                        if (!selectedVin.isNullOrBlank()) put("vin", selectedVin)
+                        if (rawPhone.isNotBlank()) put("phone", rawPhone)
+                    }
+                    val tspUnreadQuery = if (!selectedVin.isNullOrBlank()) mapOf("vin" to selectedVin) else emptyMap()
+
+                    val (tspOutcome, inboxOutcome, opRes, tspUnreadRes, inboxUnreadRes) = coroutineScope {
+                        val tspJob = async<Result<List<RuiNotificationItem>>> {
+                            val primaryRes = callBffAdaptive(
+                                path = "web/chery/car-service/tsp-message/list",
+                                query = tspPrimaryQuery,
+                            )
+                            val primaryItems = primaryRes.getOrNull()?.let(::parseTspMessages).orEmpty()
+                            if (primaryItems.isNotEmpty() || selectedVin.isNullOrBlank()) {
+                                if (primaryRes.isSuccess) Result.success(primaryItems)
+                                else Result.failure(primaryRes.exceptionOrNull() ?: IOException("tsp-message failed"))
+                            } else {
+                                val sentinelRes = callBffAdaptive(
+                                    path = "web/chery/car-service/tsp-message/list",
+                                    query = mapOf(
+                                        "messageTypeCode" to OFFICIAL_TSP_SENTINEL_TYPE_CODES,
+                                        "isSetRead" to "false",
+                                        "channel" to "2",
+                                        "vin" to selectedVin,
+                                        "pageNo" to "1",
+                                        "pageSize" to "20",
+                                    ),
+                                )
+                                val sentinelItems = sentinelRes.getOrNull()?.let(::parseTspMessages).orEmpty()
+                                when {
+                                    primaryRes.isSuccess || sentinelRes.isSuccess -> {
+                                        val merged = (primaryItems + sentinelItems).distinctBy { it.id }
+                                        Result.success(merged)
+                                    }
+                                    else -> Result.failure(primaryRes.exceptionOrNull() ?: sentinelRes.exceptionOrNull() ?: IOException("tsp-message failed"))
+                                }
+                            }
+                        }
+
+                        val inboxJob = async<Result<List<RuiNotificationItem>>> {
+                            val summaryRes = callBffAdaptive(path = "web/message/getMessage")
+                            val discoveredCodes = summaryRes.getOrNull()
+                                ?.let(::parseInboxMessageTypeCodes)
+                                .orEmpty()
+                                .take(3)
+                            val targetCodes = discoveredCodes.ifEmpty { listOf("SYSTEM_MESSAGE") }
+                            val pageResults = targetCodes.map { code ->
+                                async {
+                                    callBffAdaptive(
+                                        path = "web/message/inbox/pagingToC",
+                                        query = mapOf(
+                                            "messageTypeCode" to code,
+                                            "isSetRead" to "false",
+                                            "pageNo" to "1",
+                                            "pageSize" to "20",
+                                        ),
+                                    )
+                                }
+                            }.map { it.await() }
+                            val pagedItems = pageResults
+                                .mapNotNull { it.getOrNull() }
+                                .flatMap(::parseInboxMessages)
+                                .distinctBy { it.id }
+                            when {
+                                pagedItems.isNotEmpty() -> Result.success(pagedItems)
+                                pageResults.any { it.isSuccess } -> {
+                                    val fallbackSummary = summaryRes.getOrNull()?.let(::parseInboxMessages).orEmpty()
+                                    Result.success(fallbackSummary)
+                                }
+                                summaryRes.isSuccess -> Result.success(parseInboxMessages(summaryRes.getOrNull()))
+                                else -> Result.failure(
+                                    pageResults.firstNotNullOfOrNull { it.exceptionOrNull() }
+                                        ?: summaryRes.exceptionOrNull()
+                                        ?: IOException("inbox failed"),
+                                )
+                            }
+                        }
+
+                        val opJob = async {
+                            if (!selectedVin.isNullOrBlank()) {
+                                callBffAdaptive(
+                                    path = "web/chery/car-service/car-carshare/getOperateRecordList",
+                                    query = opQuery,
+                                )
+                            } else {
+                                null
+                            }
+                        }
+                        val tspUnreadJob = async {
+                            callBffAdaptive("web/chery/car-service/tsp-message/getUnread", query = tspUnreadQuery)
+                        }
+                        val inboxUnreadJob = async {
+                            callBffAdaptive(
+                                path = "web/message/getInboxMessageUnreadCount",
+                                query = mapOf("type" to "2"),
+                            )
+                        }
+                        NotifyFetchBundle(
+                            tsp = tspJob.await(),
+                            inbox = inboxJob.await(),
+                            op = opJob.await(),
+                            tspUnread = tspUnreadJob.await(),
+                            inboxUnread = inboxUnreadJob.await(),
+                        )
+                    }
+                    if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@withLock
+
+                    val alerts = tspOutcome.getOrNull()
+                    val inbox = inboxOutcome.getOrNull()
+                    val ops = opRes?.getOrNull()?.let(::parseCarOperateRecords)
+
+                    val tspUnread = tspUnreadRes.getOrNull()?.let(::parseNotificationUnreadCount)
+                        ?: alerts?.count { !it.isRead }
+                    val inboxUnread = inboxUnreadRes.getOrNull()?.let(::parseNotificationUnreadCount)
+                        ?: inbox?.count { !it.isRead }
+
+                    val catErrors = buildMap {
+                        tspOutcome.exceptionOrNull()?.let { put(NotificationCategory.VehicleAlert, formatNotificationErrorCopy(it)) }
+                        inboxOutcome.exceptionOrNull()?.let { put(NotificationCategory.Inbox, formatNotificationErrorCopy(it)) }
+                        opRes?.exceptionOrNull()?.let { put(NotificationCategory.OperateLog, formatNotificationErrorCopy(it)) }
+                    }
+                    val allFailed = tspOutcome.isFailure && inboxOutcome.isFailure && (opRes == null || opRes.isFailure)
+                    val firstErr = tspOutcome.exceptionOrNull() ?: inboxOutcome.exceptionOrNull() ?: opRes?.exceptionOrNull()
+                    val globalError = if (allFailed && firstErr != null) formatNotificationErrorCopy(firstErr) else null
+
+                    diagnosticLogger.info(
+                        "NOTIFY",
+                        "refresh alerts=${alerts?.size ?: -1} inbox=${inbox?.size ?: -1} ops=${ops?.size ?: -1} unread=(${tspUnread ?: -1},${inboxUnread ?: -1}) " +
+                            "tspErr=${tspOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
+                            "inboxErr=${inboxOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
+                            "opErr=${opRes?.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
+                    )
+                    lastUnreadCheckAtMs = SystemClock.elapsedRealtime()
+                    _notifications.update { cur ->
+                        val nextAlerts = alerts ?: cur.vehicleAlerts
+                        val nextInbox = inbox ?: cur.inboxMessages
+                        val nextOps = ops ?: cur.operateRecords
+                        val nextTspU = tspUnread ?: cur.tspUnreadCount
+                        val nextInboxU = inboxUnread ?: cur.inboxUnreadCount
+                        cur.copy(
+                            isLoading = false,
+                            lastLoadedAtMs = System.currentTimeMillis(),
+                            errorMessage = globalError,
+                            categoryErrors = catErrors,
+                            vehicleAlerts = nextAlerts,
+                            inboxMessages = nextInbox,
+                            operateRecords = nextOps,
+                            tspUnreadCount = nextTspU,
+                            inboxUnreadCount = nextInboxU,
+                            unreadCount = (nextTspU + nextInboxU).coerceAtLeast(0),
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    diagnosticLogger.error("NOTIFY", "refreshNotifications failed", e)
+                    _notifications.update { it.copy(isLoading = false, errorMessage = formatNotificationErrorCopy(e)) }
+                }
+            }
+        }
+    }
+
+    fun markNotificationRead(item: RuiNotificationItem) {
+        if (item.isRead) return
+        _notifications.update { cur ->
+            val nextAlerts = if (item.category == NotificationCategory.VehicleAlert) {
+                cur.vehicleAlerts.map { if (it.id == item.id) it.copy(isRead = true) else it }
+            } else cur.vehicleAlerts
+            val nextInbox = if (item.category == NotificationCategory.Inbox) {
+                cur.inboxMessages.map { if (it.id == item.id) it.copy(isRead = true) else it }
+            } else cur.inboxMessages
+            val nextTspU = if (item.category == NotificationCategory.VehicleAlert) (cur.tspUnreadCount - 1).coerceAtLeast(0) else cur.tspUnreadCount
+            val nextInboxU = if (item.category == NotificationCategory.Inbox) (cur.inboxUnreadCount - 1).coerceAtLeast(0) else cur.inboxUnreadCount
+            cur.copy(
+                vehicleAlerts = nextAlerts,
+                inboxMessages = nextInbox,
+                tspUnreadCount = nextTspU,
+                inboxUnreadCount = nextInboxU,
+                unreadCount = (nextTspU + nextInboxU).coerceAtLeast(0),
+            )
+        }
+        val snap = _uiState.value
+        if (!snap.isDemoMode && snap.isLoggedIn && item.category == NotificationCategory.Inbox && item.canMarkRead) {
+            appScope.launch(Dispatchers.IO) {
+                callBffAdaptive(
+                    path = "web/message/readInboxMessage",
+                    query = mapOf("type" to "1", "id" to item.id),
+                    postBody = emptyMap(),
+                    forcePost = true,
+                ).onFailure {
+                    diagnosticLogger.warn("NOTIFY", "markInboxMessageRead failed ${RuiLogSanitizer.describeThrowable(it)}")
+                }
+            }
+        }
+    }
+
+    fun markAllInboxRead() {
+        val unreadInbox = _notifications.value.inboxMessages.filter { !it.isRead }
+        if (unreadInbox.isEmpty() && _notifications.value.inboxUnreadCount <= 0) return
+        _notifications.update { cur ->
+            cur.copy(
+                inboxMessages = cur.inboxMessages.map { it.copy(isRead = true) },
+                inboxUnreadCount = 0,
+                unreadCount = cur.tspUnreadCount.coerceAtLeast(0),
+            )
+        }
+        val snap = _uiState.value
+        if (!snap.isDemoMode && snap.isLoggedIn) {
+            appScope.launch(Dispatchers.IO) {
+                callBffAdaptive(
+                    path = "web/message/readInboxMessage",
+                    query = mapOf("type" to "1"),
+                    postBody = emptyMap(),
+                    forcePost = true,
+                ).onFailure {
+                    diagnosticLogger.warn("NOTIFY", "markAllInboxRead failed ${RuiLogSanitizer.describeThrowable(it)}")
+                }
+            }
+        }
     }
 
     fun triggerQuickCool(turnOn: Boolean = true, minutes: Int = 15) {
@@ -2335,6 +3028,17 @@ class VehicleRepository(
             add(
                 "当前判定: powertrain=${ui.powertrain} canRemoteControl=${ui.canRemoteControl} permissions=${ui.permissions.size} caps(lock=${caps.lock},climate=${caps.climate},eng=${caps.engineStart},chg=${caps.chargeControl},sentinel=${caps.sentinel},defrost=${caps.frontDefrost},steer=${caps.steeringHeat},tailgate=${caps.tailgate},win=${caps.windows},tyres=${caps.tyres})",
             )
+            val cabinCaps = ui.cabinCapabilities
+            val heatIds = cabinCaps.seats.filterValues { it.heat }.keys.joinToString(",") { it.id }
+            val ventIds = cabinCaps.seats.filterValues { it.vent }.keys.joinToString(",") { it.id }
+            add(
+                "座舱判定: source=${cabinCaps.sourceLabel} heat=[$heatIds] vent=[$ventIds] steer=${cabinCaps.steeringHeat}",
+            )
+            ui.sdkCapabilities?.let { sc ->
+                add(
+                    "SDK能力矩阵: source=${sc.source} pt=${sc.powertrain} seatRoute=${sc.seats.routeMode} perms=${sc.permissionNodeCount}(ctl=${sc.controlPermissionCount}) fridge=${sc.fridge} sunroof=${sc.sunroof} pet=${sc.petMode}",
+                )
+            }
             val st = ui.vehicleState
             if (st != null) {
                 add(
@@ -2370,21 +3074,54 @@ class VehicleRepository(
     }
 }
 
+private const val OFFICIAL_TSP_ALL_TYPE_CODES =
+    "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,181,182,201,202,996,997,999"
+private const val OFFICIAL_TSP_SENTINEL_TYPE_CODES = "14,15,996,997"
+
+private data class NotifyFetchBundle(
+    val tsp: Result<List<RuiNotificationItem>>,
+    val inbox: Result<List<RuiNotificationItem>>,
+    val op: Result<Any?>?,
+    val tspUnread: Result<Any?>,
+    val inboxUnread: Result<Any?>,
+)
+
 /**
- * 将逻辑控车指令映射到当前平台云端真实协议参数：
- * - 第 2 代雄狮（platform=1 / cloudrivechery）实测 `windowState="1"` 开窗透气有效、SDK 默认 `"2"` 关窗必被拒码 `[1] 1`，
- *   与同协议 `doorState`/`engineState`/`airState`/`liftgateOperateState`/`sunroofOperateState` 一致，关窗指令值为 `"0"`。
+ * 将逻辑控车指令映射到当前平台云端真实协议参数（严格对齐奇瑞官方 NTSP/DTSP 反编译定义）：
+ * - 三代 NTSP_V3 哨兵模式：官方 `/asc/v1/vc/sentinel/mode` 要求 `controlType` 为 JSON 整数 `1`/`0`（SDK 默认发送字符串 `"1"`/`"0"`）；
+ * - 二代 LEGACY_TSP_V2 哨兵模式：官方 `/vehicleRemoteControl/vehicleCommand/sentinelSwitch` 字段名为 `switchState`（SDK 默认误发 `sentinelSwitch`）；
+ * - 二代 LEGACY_TSP_V2 方向盘加热：官方 `/vehicleRemoteControl/vehicleCommand/steeringWheelHeat` 字段名为 `switchState`（SDK 默认误发 `steeringWheelHeat`）；
+ * - 二代 LEGACY_TSP_V2 关窗：实测 `windowState="0"` 与同协议其他开关一致（SDK 默认 `"2"` 必被拒码 `[1] 1`）。
  */
 internal fun resolveWireControlAction(
     platform: PlatformKind,
     action: ControlAction,
-): ControlAction = if (platform == PlatformKind.LEGACY_TSP_V2 && action === ControlAction.WindowClose) {
-    ControlAction.Raw(
-        kindOrPath = "windowState",
-        params = mapOf("windowState" to "0"),
-    )
-} else {
-    action
+): ControlAction = when {
+    platform == PlatformKind.NTSP_V3 && action is ControlAction.SentinelMode -> {
+        ControlAction.Raw(
+            kindOrPath = "/asc/v1/vc/sentinel/mode",
+            params = mapOf("controlType" to if (action.turnOn) 1 else 0),
+        )
+    }
+    platform == PlatformKind.LEGACY_TSP_V2 && action is ControlAction.SentinelMode -> {
+        ControlAction.Raw(
+            kindOrPath = "sentinelSwitch",
+            params = mapOf("switchState" to if (action.turnOn) 1 else 0),
+        )
+    }
+    platform == PlatformKind.LEGACY_TSP_V2 && action is ControlAction.SteeringWheelHeat -> {
+        ControlAction.Raw(
+            kindOrPath = "steeringWheelHeat",
+            params = mapOf("switchState" to if (action.turnOn) 1 else 0),
+        )
+    }
+    platform == PlatformKind.LEGACY_TSP_V2 && action === ControlAction.WindowClose -> {
+        ControlAction.Raw(
+            kindOrPath = "windowState",
+            params = mapOf("windowState" to "0"),
+        )
+    }
+    else -> action
 }
 
 internal data class ControlAuthFailure(
@@ -2418,6 +3155,7 @@ internal fun classifyControlAuthFailure(
             is ControlAction.ChargeStartStop -> "二代平台充电控制协议参数待适配，暂无法执行"
             is ControlAction.SeatThermal, is ControlAction.MultiSeatThermal, is ControlAction.SteeringWheelHeat ->
                 "二代平台座舱加热协议参数待适配，暂无法执行"
+            is ControlAction.SentinelMode -> "二代平台哨兵模式参数待适配，暂无法执行"
             else -> "当前车型暂不支持该项远控"
         }
     } else {

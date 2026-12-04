@@ -18,10 +18,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -55,15 +52,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,7 +75,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
@@ -89,9 +82,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.disabled
-import androidx.compose.ui.semantics.onClick
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -141,11 +131,8 @@ import com.example.ruichekong.ui.theme.LocalReducedMotion
 import com.example.ruichekong.ui.theme.RuiHaptics
 import com.example.ruichekong.ui.theme.RuiSpacing
 import com.example.ruichekong.ui.theme.RuiStroke
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private data class PendingHighRiskAction(
@@ -177,6 +164,7 @@ fun VehicleControlScreen(
     modifier: Modifier = Modifier,
     listState: LazyListState = rememberLazyListState(),
     resetSignal: Int = 0,
+    onOpenCabin: (CabinComfortTab) -> Unit = {},
 ) {
     val view = LocalView.current
     val pullRefreshState = rememberPullToRefreshState()
@@ -192,7 +180,6 @@ fun VehicleControlScreen(
     var showVehicleDialog by remember { mutableStateOf(false) }
     var showCarAppearanceDialog by remember { mutableStateOf(false) }
     var showWindowDialog by remember { mutableStateOf(false) }
-    var showClimateDialog by remember { mutableStateOf(false) }
     var lastDrivenHeroKey by rememberSaveable { mutableStateOf("") }
     var pendingConfirm by remember { mutableStateOf<PendingHighRiskAction?>(null) }
 
@@ -201,7 +188,6 @@ fun VehicleControlScreen(
             showVehicleDialog = false
             showCarAppearanceDialog = false
             showWindowDialog = false
-            showClimateDialog = false
             pendingConfirm = null
         }
     }
@@ -371,6 +357,9 @@ fun VehicleControlScreen(
                     item(key = "symmetricalDock") {
                         SymmetricalFourTileDock(
                             capabilities = controlCaps,
+                            hasSeatComfort = uiState.cabinCapabilities.hasAnySeatThermal,
+                            activeSeatCount = uiState.cabinComfort.seats.values.count { it.isActive } +
+                                (if (uiState.cabinComfort.steeringHeatOn && uiState.cabinCapabilities.hasAnySeatThermal) 1 else 0),
                             enabled = !uiState.controlProgress.inProgress,
                             activeLabel = if (isTabActive && uiState.controlProgress.inProgress) {
                                 uiState.controlProgress.actionLabel
@@ -385,7 +374,11 @@ fun VehicleControlScreen(
                             onToggleLock = ::triggerLockToggle,
                             onOpenClimateMenu = {
                                 RuiHaptics.click(view)
-                                showClimateDialog = true
+                                onOpenCabin(CabinComfortTab.Climate)
+                            },
+                            onOpenSeatMenu = {
+                                RuiHaptics.click(view)
+                                onOpenCabin(CabinComfortTab.Seats)
                             },
                             onToggleTailgate = {
                                 if (trunkOpen) {
@@ -691,283 +684,6 @@ fun VehicleControlScreen(
             onDismissAction = { pendingConfirm = null },
         )
     }
-
-    RemoteClimateMenuDialog(
-        visible = { isTabActive && showClimateDialog },
-        isAcOn = state?.acOn == true,
-        targetTempC = state?.acTargetTempC,
-        frontDefrostOn = state?.frontDefrostOn,
-        supportsFrontDefrost = uiState.controlCapabilities.frontDefrost,
-        cabinTempC = state?.cabinTempC,
-        canRemoteControl = uiState.canRemoteControl && !uiState.controlProgress.inProgress,
-        onDismiss = { showClimateDialog = false },
-        onSubmitClimate = { turnOn, tempC, minutes, frontDefrost ->
-            showClimateDialog = false
-            dispatchControl(
-                action = ControlAction.Climate(
-                    turnOn = turnOn,
-                    temperatureC = tempC,
-                    minutes = minutes,
-                    frontDefrosting = frontDefrost,
-                ),
-                label = if (turnOn) "开启空调 ${String.format(Locale.US, "%.1f", tempC)}°C" else "关闭空调",
-                toggleHaptic = turnOn,
-            )
-        },
-    )
-}
-
-/**
- * 极简远程空调菜单弹窗（复用同窗口液态玻璃弹窗 + 全原生 M3E 交互按钮，零座椅冗余项）：
- * - 支持轻点 0.5° 微调与按住连续调温、10/15/30 分钟定时及联动前挡除霜
- */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
-@Composable
-private fun RemoteClimateMenuDialog(
-    visible: () -> Boolean,
-    isAcOn: Boolean,
-    targetTempC: Double?,
-    frontDefrostOn: Boolean?,
-    supportsFrontDefrost: Boolean,
-    cabinTempC: Double?,
-    canRemoteControl: Boolean,
-    onDismiss: () -> Unit,
-    onSubmitClimate: (turnOn: Boolean, tempC: Double, minutes: Int, frontDefrost: Boolean) -> Unit,
-) {
-    val view = LocalView.current
-    val scheme = MaterialTheme.colorScheme
-    val subtitle = remember(cabinTempC, isAcOn) {
-        buildString {
-            cabinTempC?.let { append("车内 ${String.format(Locale.US, "%.1f", it)}°C · ") }
-            append(if (isAcOn) "当前运行中" else "当前已关闭")
-        }
-    }
-
-    RuiLiquidDialog(
-        onDismissRequest = onDismiss,
-        title = "远程空调",
-        message = subtitle,
-        dismissText = "取消",
-        onDismissAction = onDismiss,
-        visible = visible,
-    ) {
-        val syncedTemp = (targetTempC ?: 24.0).coerceIn(16.0, 32.0)
-        val syncedDefrost = supportsFrontDefrost && frontDefrostOn == true
-        var targetTemp by remember(targetTempC) { mutableDoubleStateOf(syncedTemp) }
-        var durationIdx by remember { mutableIntStateOf(1) }
-        var frontDefrost by remember(frontDefrostOn, supportsFrontDefrost) { mutableStateOf(syncedDefrost) }
-        val durationOptions = remember { listOf(10, 15, 30) }
-        val durationLabels = remember { listOf("10 分钟", "15 分钟", "30 分钟") }
-        val modeLabels = remember { listOf("常规空调", "同步前除霜") }
-        val hasPendingChange = isAcOn && (abs(targetTemp - syncedTemp) >= 0.25 || frontDefrost != syncedDefrost)
-
-        // 1. 大字等宽温度步进（支持轻点 0.5° 与按住连调）
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
-        ) {
-            DialogTempStepButton(
-                icon = RuiIcons.Minus,
-                contentDescription = "降低温度",
-                enabled = targetTemp > 16.0,
-                onStep = {
-                    val next = (targetTemp - 0.5).coerceIn(16.0, 32.0)
-                    if (next != targetTemp) {
-                        RuiHaptics.tick(view)
-                        targetTemp = next
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
-            Text(
-                text = "${String.format(Locale.US, "%.1f", targetTemp)}°C",
-                style = MaterialTheme.typography.displaySmall.copy(
-                    fontSize = 34.sp,
-                    lineHeight = 38.sp,
-                    fontWeight = FontWeight.Light,
-                    letterSpacing = (-1.0).sp,
-                    fontFeatureSettings = "tnum",
-                ),
-                color = scheme.onSurface,
-                maxLines = 1,
-                softWrap = false,
-            )
-            DialogTempStepButton(
-                icon = RuiIcons.Plus,
-                contentDescription = "升高温度",
-                enabled = targetTemp < 32.0,
-                onStep = {
-                    val next = (targetTemp + 0.5).coerceIn(16.0, 32.0)
-                    if (next != targetTemp) {
-                        RuiHaptics.tick(view)
-                        targetTemp = next
-                        true
-                    } else {
-                        false
-                    }
-                },
-            )
-        }
-
-        // 2. 运行时长与除霜模式
-        RuiConnectedSelectorRow(
-            options = durationLabels,
-            selectedIndex = durationIdx,
-            onSelect = { idx ->
-                RuiHaptics.tick(view)
-                durationIdx = idx
-            },
-        )
-        if (supportsFrontDefrost) {
-            RuiConnectedSelectorRow(
-                options = modeLabels,
-                selectedIndex = if (frontDefrost) 1 else 0,
-                onSelect = { idx ->
-                    RuiHaptics.tick(view)
-                    frontDefrost = idx == 1
-                },
-            )
-        }
-
-        // 3. 原生 M3E 主操作按钮
-        if (!isAcOn) {
-            Button(
-                onClick = {
-                    onSubmitClimate(true, targetTemp, durationOptions[durationIdx], frontDefrost)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                enabled = canRemoteControl,
-                shapes = ButtonDefaults.shapes(),
-                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Text(
-                    text = "开启空调 · ${String.format(Locale.US, "%.1f", targetTemp)}°C",
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-        } else if (hasPendingChange) {
-            Button(
-                onClick = {
-                    onSubmitClimate(true, targetTemp, durationOptions[durationIdx], frontDefrost)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                enabled = canRemoteControl,
-                shapes = ButtonDefaults.shapes(),
-                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Text(
-                    text = "应用 ${String.format(Locale.US, "%.1f", targetTemp)}°C",
-                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-            FilledTonalButton(
-                onClick = {
-                    onSubmitClimate(false, targetTemp, durationOptions[durationIdx], false)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                enabled = canRemoteControl,
-                shapes = ButtonDefaults.shapes(),
-                elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Text("关闭空调", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
-            }
-        } else {
-            Button(
-                onClick = {
-                    onSubmitClimate(false, targetTemp, durationOptions[durationIdx], false)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                enabled = canRemoteControl,
-                shapes = ButtonDefaults.shapes(),
-                elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Text("关闭空调", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
-            }
-        }
-    }
-}
-
-@Composable
-private fun DialogTempStepButton(
-    icon: ImageVector,
-    contentDescription: String,
-    enabled: Boolean,
-    onStep: () -> Boolean,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    val latestOnStep by rememberUpdatedState(onStep)
-
-    Box(
-        modifier = Modifier
-            .size(48.dp)
-            .alpha(if (enabled) 1f else 0.40f)
-            .ruiPressScale(interaction, pressedScale = 0.88f, enabled = enabled)
-            .clip(CircleShape)
-            .background(scheme.surfaceContainerHigh)
-            .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.42f), CircleShape)
-            .indication(interaction, ripple(bounded = true))
-            .semantics {
-                role = Role.Button
-                this.contentDescription = contentDescription
-                if (enabled) onClick { latestOnStep() } else disabled()
-            }
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = { offset ->
-                        val press = PressInteraction.Press(offset)
-                        interaction.tryEmit(press)
-                        var released = false
-                        try {
-                            val steppedFirst = latestOnStep()
-                            coroutineScope {
-                                val repeatJob = if (steppedFirst) {
-                                    launch {
-                                        delay(340L)
-                                        while (latestOnStep()) delay(95L)
-                                    }
-                                } else null
-                                try {
-                                    released = tryAwaitRelease()
-                                } finally {
-                                    repeatJob?.cancel()
-                                }
-                            }
-                        } finally {
-                            interaction.tryEmit(
-                                if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press),
-                            )
-                        }
-                    },
-                )
-            },
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = scheme.onSurface,
-            modifier = Modifier.size(18.dp),
-        )
-    }
 }
 
 /**
@@ -1134,7 +850,7 @@ private fun StudioHeroStage(
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(
                             interactionSource = titleInteraction,
-                            indication = ripple(),
+                            indication = null,
                             role = Role.Button,
                             onClick = onOpenVehiclePicker,
                         )
@@ -1366,6 +1082,8 @@ private data class HomeDockTileSpec(
 @Composable
 private fun SymmetricalFourTileDock(
     capabilities: VehicleControlCapabilities,
+    hasSeatComfort: Boolean,
+    activeSeatCount: Int,
     enabled: Boolean,
     activeLabel: String,
     doorLocked: Boolean?,
@@ -1377,6 +1095,7 @@ private fun SymmetricalFourTileDock(
     isSentinelOn: Boolean,
     onToggleLock: () -> Unit,
     onOpenClimateMenu: () -> Unit,
+    onOpenSeatMenu: () -> Unit,
     onToggleTailgate: () -> Unit,
     onFindCar: () -> Unit,
     onToggleEngine: () -> Unit,
@@ -1447,7 +1166,19 @@ private fun SymmetricalFourTileDock(
                 ),
             )
         }
-        if (capabilities.steeringHeat) {
+        if (hasSeatComfort) {
+            add(
+                HomeDockTileSpec(
+                    icon = RuiIcons.SeatHeat,
+                    label = if (activeSeatCount > 0) "座椅 · $activeSeatCount" else "座椅",
+                    wideLabel = if (activeSeatCount > 0) "座椅温控运行中（$activeSeatCount 项）" else "座椅加热与通风",
+                    active = activeSeatCount > 0,
+                    busy = activeLabel.contains("加热") || activeLabel.contains("通风") || activeLabel.contains("座椅"),
+                    enabled = true,
+                    onClick = onOpenSeatMenu,
+                ),
+            )
+        } else if (capabilities.steeringHeat) {
             add(
                 HomeDockTileSpec(
                     icon = RuiIcons.SteeringWheel,
@@ -1551,7 +1282,7 @@ private fun DockWideControlBar(
             .border(0.75.dp, idleBorderBrush, barShape)
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(),
+                indication = null,
                 enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
@@ -1632,7 +1363,7 @@ private fun DockControlTile(
             .border(0.75.dp, idleBorderBrush, tileShape)
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(),
+                indication = null,
                 enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
@@ -1784,7 +1515,7 @@ private fun LeftEnergyBentoCard(
                 if (canCycleStandard) {
                     Modifier.clickable(
                         interactionSource = cardInteraction,
-                        indication = ripple(),
+                        indication = null,
                         role = Role.Button,
                         onClick = onCycleRangeStandard,
                     )
@@ -1957,7 +1688,7 @@ private fun RightRangeBentoCard(
     val mileageAction = if (onToggleMileage != null) {
         Modifier.clickable(
             interactionSource = interaction,
-            indication = ripple(),
+            indication = null,
             role = Role.Button,
             onClickLabel = if (mileageExpanded) "收起总里程" else "展开总里程",
             onClick = onToggleMileage,
@@ -2199,7 +1930,7 @@ private fun CompactCockpitSummaryBar(
                             if (canControlWindows) {
                                 Modifier.clickable(
                                     interactionSource = windowInteraction,
-                                    indication = ripple(),
+                                    indication = null,
                                     role = Role.Button,
                                     onClick = onOpenWindows,
                                 )
@@ -2267,7 +1998,7 @@ private fun CompactCockpitSummaryBar(
                         .clip(RoundedCornerShape(14.dp))
                         .clickable(
                             interactionSource = tyreInteraction,
-                            indication = ripple(),
+                            indication = null,
                             enabled = tyreVals.isNotEmpty(),
                             role = Role.Button,
                             onClick = {
