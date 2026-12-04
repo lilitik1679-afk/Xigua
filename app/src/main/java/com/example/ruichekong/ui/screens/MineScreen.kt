@@ -123,6 +123,7 @@ fun MineScreen(
     listState: LazyListState = rememberLazyListState(),
     isTabActive: Boolean = true,
     onOpenNotifications: () -> Unit = {},
+    onOpenTripFootprint: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -395,6 +396,25 @@ fun MineScreen(
                         onSelect = { repository?.setDemoPowertrain(PowertrainType.entries[it]) },
                     )
                 }
+            }
+        }
+
+        item(key = "tripAssistantCard") {
+            Spacer(modifier = Modifier.height(12.dp))
+            val odoText = uiState.vehicleState?.odometerKm
+                ?.takeIf { it.isFinite() && it > 0.0 }
+                ?.let { "${kotlin.math.round(it).toInt()} km" }
+                ?: "查看"
+            RuiShowroomCard(
+                modifier = Modifier.padding(horizontal = 18.dp),
+            ) {
+                RuiShowroomRow(
+                    title = "行程助手",
+                    summary = "行程记录、轨迹预览与能耗分布",
+                    trailingText = odoText,
+                    showChevron = true,
+                    onClick = onOpenTripFootprint,
+                )
             }
         }
 

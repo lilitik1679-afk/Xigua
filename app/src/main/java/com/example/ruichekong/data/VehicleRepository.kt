@@ -82,9 +82,13 @@ class VehicleRepository(
     private val _notifications = MutableStateFlow(NotificationCenterState())
     val notifications: StateFlow<NotificationCenterState> = _notifications.asStateFlow()
 
+    private val _tripFootprint = MutableStateFlow(TripFootprintState())
+    val tripFootprint: StateFlow<TripFootprintState> = _tripFootprint.asStateFlow()
+
     private val accountClient by lazy { CheryAccountClient(cherySdk.config.bffBase) }
     private val profileMutex = Mutex()
     private val notificationMutex = Mutex()
+    private val tripMutex = Mutex()
     private var profileRevision = -1L
     private var nextProfileReadAt = 0L
     private var lastUnreadCheckAtMs = 0L
@@ -834,6 +838,7 @@ class VehicleRepository(
         scheduleWidgetRefresh()
         RuiWidgetScheduler.syncSchedule(context, currentSettings, forceUpdate = true)
         _notifications.value = NotificationCenterState()
+        _tripFootprint.value = TripFootprintState()
         lastUnreadCheckAtMs = 0L
         refreshNotificationUnreadCount(force = true)
         if (chosen != null) {
@@ -862,6 +867,7 @@ class VehicleRepository(
                 foregroundAutoRefreshJob?.cancel()
                 foregroundAutoRefreshJob = null
                 _notifications.value = NotificationCenterState()
+                _tripFootprint.value = TripFootprintState()
                 activeControlJob?.cancelAndJoin()
                 _uiState.update {
                     it.copy(
@@ -956,6 +962,7 @@ class VehicleRepository(
                     bannerMessage = null,
                 )
             }
+            _tripFootprint.value = TripFootprintState(platform = vehicle.platform)
             scheduleWidgetRefresh()
             enrichVehicleModelFromDetailAsync(vehicle)
             probeLegacyV2PermissionsAsync(vehicle)
@@ -2154,6 +2161,7 @@ class VehicleRepository(
         appScope.launch {
             val updated = preferencesStore.updateSettings { it.copy(demoPowertrain = powertrain) }
             if (_uiState.value.isDemoMode) {
+                _tripFootprint.value = TripFootprintState()
                 applyDemoMode(updated)
             } else {
                 _uiState.update { it.copy(settings = updated) }
@@ -3041,6 +3049,560 @@ class VehicleRepository(
         }
     }
 
+    // ------------------------------------------------------------------
+    // 行程助手（行程足迹、按日回看、驾驶分析与记录开关）
+    // ------------------------------------------------------------------
+
+    private fun formatTripErrorCopy(err: Throwable?): String = when {
+        err == null -> "行程数据拉取失败，请稍后重试"
+        err is AuthExpiredException -> "登录态已过期，请在「我的」重新登录后重试"
+        err is RateLimitException -> "请求过于频繁，请稍后再试"
+        err is UnsupportedPlatformException ->
+            err.message?.trim()?.takeIf { it.isNotEmpty() } ?: "当前车型平台暂不支持该行程接口"
+        err is TransportException || err is java.net.SocketTimeoutException || err is java.net.UnknownHostException ->
+            "网络连接不稳定，请下拉重试"
+        err is ProtocolFormatException -> "云端行程数据格式异常，请稍后重试"
+        err is BusinessRejectedException -> {
+            val codeTag = err.code.trim().takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty()
+            val detail = err.serverMessage.trim().takeIf { it.isNotEmpty() && it.length <= 28 }
+            when {
+                err.isPermissionDenied -> "当前车辆未开通此行程权限$codeTag"
+                detail != null -> "云端返回：$detail$codeTag"
+                else -> "云端行程接口暂不可用$codeTag"
+            }
+        }
+        else -> "行程数据拉取失败，请稍后重试"
+    }
+
+    fun clearTripActionFeedback() {
+        _tripFootprint.update { it.copy(actionFeedback = null) }
+    }
+
+    fun refreshTripFootprint(force: Boolean = true) {
+        val snap = _uiState.value
+        val currentDay = _tripFootprint.value.selectedDay.ifBlank { currentChinaDateKey() }
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            if (force || !_tripFootprint.value.isDemo || _tripFootprint.value.lastLoadedAtMs == 0L) {
+                val name = resolveVehicleDisplayName(snap.selectedVehicle, snap.settings.customVehicleNames)
+                _tripFootprint.value = demoTripFootprintState(
+                    vehicleName = name,
+                    powertrain = snap.powertrain,
+                    selectedDay = currentDay,
+                )
+            }
+            return
+        }
+        val vehicle = snap.selectedVehicle
+        if (vehicle == null) {
+            _tripFootprint.update {
+                it.copy(
+                    isDemo = false,
+                    isSupported = false,
+                    recordSwitchSupported = false,
+                    isLoading = false,
+                    globalError = "当前账号尚未绑定车辆",
+                )
+            }
+            return
+        }
+        val platform = vehicle.platform
+        if (platform == PlatformKind.ZHIYUN_V0300 || platform == PlatformKind.UNSUPPORTED) {
+            _tripFootprint.update {
+                it.copy(
+                    platform = platform,
+                    isDemo = false,
+                    isSupported = false,
+                    recordSwitchSupported = false,
+                    isLoading = false,
+                    globalError = null,
+                    sanitizedSchemaReport = "=== 西瓜行程接口字段结构报告（已自动脱敏） ===\n车辆: ${vehicle.vinMasked} | 平台: ${platform.name}\n说明: 智云老车通道无云端历史行程接口，仅展示实时车况表显里程与能耗。",
+                )
+            }
+            return
+        }
+
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        val vinMasked = vehicle.vinMasked
+        val sdkCaps = snap.sdkCapabilities
+        appScope.launch(Dispatchers.IO) {
+            tripMutex.withLock {
+                val nowMs = System.currentTimeMillis()
+                val prev = _tripFootprint.value
+                if (!force &&
+                    !prev.isDemo &&
+                    prev.platform == platform &&
+                    prev.lastLoadedAtMs > 0L &&
+                    nowMs - prev.lastLoadedAtMs < 15_000L
+                ) {
+                    return@withLock
+                }
+                val day = prev.selectedDay.ifBlank { currentChinaDateKey() }
+                _tripFootprint.update {
+                    it.copy(
+                        platform = platform,
+                        isSupported = true,
+                        isDemo = false,
+                        isLoading = true,
+                        globalError = null,
+                        selectedDay = day,
+                    )
+                }
+                try {
+                    if (platform == PlatformKind.LEGACY_TSP_V2) {
+                        val dailyRes = runCatching { cherySdk.getDailyDriveRecords(vin, day).first }
+                        if (dailyRes.exceptionOrNull() is CancellationException) throw dailyRes.exceptionOrNull()!!
+                        if (_uiState.value.accountRevision != accountRev ||
+                            _uiState.value.selectedVehicle?.vinKey != vinKey
+                        ) return@withLock
+
+                        val dailyTrips = dailyRes.getOrNull()?.let {
+                            parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = day)
+                        }
+                        val nextErrors = buildMap<String, String> {
+                            dailyRes.exceptionOrNull()?.let { put("daily", formatTripErrorCopy(it)) }
+                        }
+                        val report = buildSanitizedTripSchemaReport(
+                            vinMasked = vinMasked,
+                            platform = platform,
+                            selectedDay = day,
+                            sections = linkedMapOf("daily" to dailyRes),
+                            trackPointCount = dailyTrips?.maxOfOrNull { it.trackPoints.size } ?: 0,
+                        )
+                        diagnosticLogger.info(
+                            "TRIP",
+                            "refresh gen2 day=$day daily=${dailyTrips?.size ?: -1} err=${dailyRes.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
+                        )
+                        val switchSupported = sdkCaps?.supports(ControlAction.TripSwitch(true)) ?: vehicle.supportControl
+                        _tripFootprint.update { cur ->
+                            cur.copy(
+                                platform = platform,
+                                isSupported = true,
+                                isDemo = false,
+                                isLoading = false,
+                                recordSwitchSupported = switchSupported,
+                                dailyRecords = dailyTrips ?: cur.dailyRecords,
+                                lastTrip = dailyTrips?.firstOrNull() ?: cur.lastTrip,
+                                lastTripTrack = dailyTrips?.firstOrNull()?.trackPoints ?: cur.lastTripTrack,
+                                lastLoadedAtMs = System.currentTimeMillis(),
+                                globalError = if (dailyRes.isFailure && cur.dailyRecords.isEmpty()) {
+                                    formatTripErrorCopy(dailyRes.exceptionOrNull())
+                                } else {
+                                    null
+                                },
+                                sectionErrors = nextErrors,
+                                sanitizedSchemaReport = report,
+                            )
+                        }
+                        return@withLock
+                    }
+
+                    // 三代 NTSP 平台：并行拉取开关态、最近行程与详情、历史列表、按日回看与驾驶分析
+                    val bundle = coroutineScope {
+                        val stateJob = async { runCatching { cherySdk.getDriveRecordState(vin).first } }
+                        val lastJob = async { runCatching { cherySdk.getLastDriveRecord(vin).first } }
+                        val detailJob = async { runCatching { cherySdk.getLastDriveDetail(vin).first } }
+                        val recordsJob = async { runCatching { cherySdk.getDriveRecords(vin, pageNum = 1, pageSize = 10).first } }
+                        val dailyJob = async { runCatching { cherySdk.getDailyDriveRecords(vin, day).first } }
+                        val analysisJob = async { runCatching { cherySdk.getDriveAnalysis(vin, pageNum = 1, pageSize = 10).first } }
+                        TripFetchBundle(
+                            state = stateJob.await(),
+                            last = lastJob.await(),
+                            detail = detailJob.await(),
+                            records = recordsJob.await(),
+                            daily = dailyJob.await(),
+                            analysis = analysisJob.await(),
+                        )
+                    }
+                    listOf(
+                        bundle.state.exceptionOrNull(),
+                        bundle.last.exceptionOrNull(),
+                        bundle.detail.exceptionOrNull(),
+                        bundle.records.exceptionOrNull(),
+                        bundle.daily.exceptionOrNull(),
+                        bundle.analysis.exceptionOrNull(),
+                    ).firstOrNull { it is CancellationException }?.let { throw it }
+
+                    if (_uiState.value.accountRevision != accountRev ||
+                        _uiState.value.selectedVehicle?.vinKey != vinKey
+                    ) return@withLock
+
+                    val switchState = bundle.state.getOrNull()?.let(::parseDriveRecordSwitchState)
+                    val lastItem = bundle.last.getOrNull()?.let { parseSingleTripRecord(it, defaultCanDelete = true) }
+                    val detailItem = bundle.detail.getOrNull()?.let { parseSingleTripRecord(it, defaultCanDelete = true) }
+                    val detailTrack = bundle.detail.getOrNull()?.let(::parseTripTrackPoints).orEmpty()
+                    val parsedRecords = bundle.records.getOrNull()?.let { parseTripRecords(it, defaultCanDelete = true) }
+                    val parsedDaily = bundle.daily.getOrNull()?.let {
+                        parseTripRecords(it, defaultCanDelete = true, fallbackDateKey = day)
+                    }
+                    val parsedAnalysis = bundle.analysis.getOrNull()?.let(::parseTripAnalysisItems)
+
+                    val mergedLast = mergeTripRecord(lastItem, detailItem, detailTrack)
+                        ?: parsedRecords?.firstOrNull()
+                    val mergedTrack = mergedLast?.trackPoints.orEmpty().ifEmpty { detailTrack }
+
+                    val nextSectionErrors = buildMap<String, String> {
+                        bundle.state.exceptionOrNull()?.let { put("state", formatTripErrorCopy(it)) }
+                        bundle.last.exceptionOrNull()?.let { put("last", formatTripErrorCopy(it)) }
+                        bundle.detail.exceptionOrNull()?.let { put("detail", formatTripErrorCopy(it)) }
+                        bundle.records.exceptionOrNull()?.let { put("records", formatTripErrorCopy(it)) }
+                        bundle.daily.exceptionOrNull()?.let { put("daily", formatTripErrorCopy(it)) }
+                        bundle.analysis.exceptionOrNull()?.let { put("analysis", formatTripErrorCopy(it)) }
+                    }
+                    val allFailed = bundle.state.isFailure &&
+                        bundle.last.isFailure &&
+                        bundle.records.isFailure &&
+                        bundle.daily.isFailure &&
+                        bundle.analysis.isFailure
+                    val firstErr = bundle.records.exceptionOrNull()
+                        ?: bundle.last.exceptionOrNull()
+                        ?: bundle.state.exceptionOrNull()
+
+                    val report = buildSanitizedTripSchemaReport(
+                        vinMasked = vinMasked,
+                        platform = platform,
+                        selectedDay = day,
+                        sections = linkedMapOf(
+                            "state" to bundle.state,
+                            "last" to bundle.last,
+                            "detail" to bundle.detail,
+                            "records" to bundle.records,
+                            "daily" to bundle.daily,
+                            "analysis" to bundle.analysis,
+                        ),
+                        trackPointCount = mergedTrack.size,
+                    )
+                    diagnosticLogger.info(
+                        "TRIP",
+                        "refresh gen3 switch=$switchState records=${parsedRecords?.size ?: -1} daily=${parsedDaily?.size ?: -1} analysis=${parsedAnalysis?.size ?: -1} trackPts=${mergedTrack.size} errs=${nextSectionErrors.keys.joinToString(",")}",
+                    )
+                    val switchSupported = sdkCaps?.driveRecordSwitch ?: true
+                    _tripFootprint.update { cur ->
+                        cur.copy(
+                            platform = platform,
+                            isSupported = true,
+                            isDemo = false,
+                            isLoading = false,
+                            recordSwitchOn = switchState ?: cur.recordSwitchOn,
+                            recordSwitchSupported = switchSupported,
+                            lastTrip = mergedLast ?: if (bundle.last.isSuccess && bundle.records.isSuccess) null else cur.lastTrip,
+                            lastTripTrack = if (mergedTrack.isNotEmpty() || (bundle.detail.isSuccess && bundle.last.isSuccess)) {
+                                mergedTrack
+                            } else {
+                                cur.lastTripTrack
+                            },
+                            records = parsedRecords ?: cur.records,
+                            recordsPage = if (parsedRecords != null) 1 else cur.recordsPage,
+                            recordsHasNext = if (parsedRecords != null) {
+                                hasNextTripPage(bundle.records.getOrNull(), parsedRecords.size, pageNum = 1, pageSize = 10)
+                            } else {
+                                cur.recordsHasNext
+                            },
+                            dailyRecords = parsedDaily ?: cur.dailyRecords,
+                            analysisItems = parsedAnalysis ?: cur.analysisItems,
+                            analysisPage = if (parsedAnalysis != null) 1 else cur.analysisPage,
+                            analysisHasNext = if (parsedAnalysis != null) {
+                                hasNextTripPage(bundle.analysis.getOrNull(), parsedAnalysis.size, pageNum = 1, pageSize = 10)
+                            } else {
+                                cur.analysisHasNext
+                            },
+                            lastLoadedAtMs = System.currentTimeMillis(),
+                            globalError = if (allFailed && firstErr != null) formatTripErrorCopy(firstErr) else null,
+                            sectionErrors = nextSectionErrors,
+                            sanitizedSchemaReport = report,
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    _tripFootprint.update { it.copy(isLoading = false) }
+                    throw e
+                } catch (e: Exception) {
+                    diagnosticLogger.error("TRIP", "refreshTripFootprint failed", e)
+                    _tripFootprint.update {
+                        it.copy(
+                            isLoading = false,
+                            globalError = formatTripErrorCopy(e),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun selectTripDay(day: String) {
+        val cleanDay = day.trim()
+        if (cleanDay.isBlank()) return
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            _tripFootprint.update { cur ->
+                cur.copy(
+                    selectedDay = cleanDay,
+                    dailyRecords = cur.records.filter { it.dateKey == cleanDay },
+                    sectionErrors = cur.sectionErrors - "daily",
+                )
+            }
+            return
+        }
+        val vehicle = snap.selectedVehicle ?: return
+        if (vehicle.platform != PlatformKind.NTSP_V3 && vehicle.platform != PlatformKind.LEGACY_TSP_V2) return
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        _tripFootprint.update {
+            it.copy(
+                selectedDay = cleanDay,
+                isLoadingDaily = true,
+                sectionErrors = it.sectionErrors - "daily",
+            )
+        }
+        appScope.launch(Dispatchers.IO) {
+            val res = runCatching { cherySdk.getDailyDriveRecords(vin, cleanDay).first }
+            if (res.exceptionOrNull() is CancellationException) throw res.exceptionOrNull()!!
+            if (_uiState.value.accountRevision != accountRev ||
+                _uiState.value.selectedVehicle?.vinKey != vinKey
+            ) return@launch
+            res.onSuccess { payload ->
+                val list = parseTripRecords(
+                    payload = payload,
+                    defaultCanDelete = vehicle.platform == PlatformKind.NTSP_V3,
+                    fallbackDateKey = cleanDay,
+                )
+                diagnosticLogger.info("TRIP", "selectDay day=$cleanDay count=${list.size}")
+                _tripFootprint.update { cur ->
+                    if (cur.selectedDay != cleanDay) return@update cur
+                    cur.copy(
+                        isLoadingDaily = false,
+                        dailyRecords = list,
+                        sectionErrors = cur.sectionErrors - "daily",
+                    )
+                }
+            }.onFailure { err ->
+                diagnosticLogger.warn("TRIP", "selectDay failed day=$cleanDay err=${RuiLogSanitizer.describeThrowable(err)}")
+                _tripFootprint.update { cur ->
+                    if (cur.selectedDay != cleanDay) return@update cur
+                    cur.copy(
+                        isLoadingDaily = false,
+                        sectionErrors = cur.sectionErrors + ("daily" to formatTripErrorCopy(err)),
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMoreTripRecords() {
+        val snap = _uiState.value
+        val curTrip = _tripFootprint.value
+        if (snap.isDemoMode || !snap.isLoggedIn) return
+        val vehicle = snap.selectedVehicle ?: return
+        if (vehicle.platform != PlatformKind.NTSP_V3) return
+        if (curTrip.isLoading || curTrip.isLoadingMoreRecords || !curTrip.recordsHasNext) return
+        val nextPage = curTrip.recordsPage + 1
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        appScope.launch(Dispatchers.IO) {
+            tripMutex.withLock {
+                if (_tripFootprint.value.isLoadingMoreRecords || !_tripFootprint.value.recordsHasNext) return@withLock
+                _tripFootprint.update { it.copy(isLoadingMoreRecords = true) }
+                try {
+                    val payload = cherySdk.getDriveRecords(vin, pageNum = nextPage, pageSize = 10).first
+                    if (_uiState.value.accountRevision != accountRev ||
+                        _uiState.value.selectedVehicle?.vinKey != vinKey
+                    ) return@withLock
+                    val more = parseTripRecords(payload, defaultCanDelete = true)
+                    val hasNext = hasNextTripPage(payload, more.size, pageNum = nextPage, pageSize = 10)
+                    _tripFootprint.update { cur ->
+                        cur.copy(
+                            isLoadingMoreRecords = false,
+                            records = (cur.records + more).distinctBy { it.id },
+                            recordsPage = nextPage,
+                            recordsHasNext = hasNext,
+                            sectionErrors = cur.sectionErrors - "records",
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    _tripFootprint.update { it.copy(isLoadingMoreRecords = false) }
+                    throw e
+                } catch (e: Exception) {
+                    diagnosticLogger.warn("TRIP", "loadMoreRecords failed ${RuiLogSanitizer.describeThrowable(e)}")
+                    _tripFootprint.update { cur ->
+                        cur.copy(
+                            isLoadingMoreRecords = false,
+                            sectionErrors = cur.sectionErrors + ("records" to formatTripErrorCopy(e)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadMoreTripAnalysis() {
+        val snap = _uiState.value
+        val curTrip = _tripFootprint.value
+        if (snap.isDemoMode || !snap.isLoggedIn) return
+        val vehicle = snap.selectedVehicle ?: return
+        if (vehicle.platform != PlatformKind.NTSP_V3) return
+        if (curTrip.isLoading || curTrip.isLoadingMoreAnalysis || !curTrip.analysisHasNext) return
+        val nextPage = curTrip.analysisPage + 1
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        appScope.launch(Dispatchers.IO) {
+            tripMutex.withLock {
+                if (_tripFootprint.value.isLoadingMoreAnalysis || !_tripFootprint.value.analysisHasNext) return@withLock
+                _tripFootprint.update { it.copy(isLoadingMoreAnalysis = true) }
+                try {
+                    val payload = cherySdk.getDriveAnalysis(vin, pageNum = nextPage, pageSize = 10).first
+                    if (_uiState.value.accountRevision != accountRev ||
+                        _uiState.value.selectedVehicle?.vinKey != vinKey
+                    ) return@withLock
+                    val more = parseTripAnalysisItems(payload)
+                    val hasNext = hasNextTripPage(payload, more.size, pageNum = nextPage, pageSize = 10)
+                    _tripFootprint.update { cur ->
+                        cur.copy(
+                            isLoadingMoreAnalysis = false,
+                            analysisItems = (cur.analysisItems + more).distinctBy { it.id },
+                            analysisPage = nextPage,
+                            analysisHasNext = hasNext,
+                            sectionErrors = cur.sectionErrors - "analysis",
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    _tripFootprint.update { it.copy(isLoadingMoreAnalysis = false) }
+                    throw e
+                } catch (e: Exception) {
+                    diagnosticLogger.warn("TRIP", "loadMoreAnalysis failed ${RuiLogSanitizer.describeThrowable(e)}")
+                    _tripFootprint.update { cur ->
+                        cur.copy(
+                            isLoadingMoreAnalysis = false,
+                            sectionErrors = cur.sectionErrors + ("analysis" to formatTripErrorCopy(e)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun setTripRecordingEnabled(enabled: Boolean) {
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            _tripFootprint.update {
+                it.copy(
+                    recordSwitchOn = enabled,
+                    actionFeedback = if (enabled) "演示模式：已开启云端行程记录" else "演示模式：已暂停云端行程记录",
+                )
+            }
+            return
+        }
+        val vehicle = snap.selectedVehicle ?: return
+        if (_tripFootprint.value.isTogglingSwitch) return
+        if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) {
+            executeControl(
+                action = ControlAction.TripSwitch(enabled),
+                actionLabel = if (enabled) "开启行程记录" else "关闭行程记录",
+            )
+            _tripFootprint.update {
+                it.copy(actionFeedback = "已通过车控通道发送行程开关指令，请在首页确认回执")
+            }
+            return
+        }
+        if (vehicle.platform != PlatformKind.NTSP_V3) return
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        _tripFootprint.update { it.copy(isTogglingSwitch = true, actionFeedback = null) }
+        appScope.launch(Dispatchers.IO) {
+            // 单次下发，不自动重试
+            val outcome = runCatching { cherySdk.setDriveRecordSwitch(vin, enabled).first }
+            if (outcome.exceptionOrNull() is CancellationException) throw outcome.exceptionOrNull()!!
+            if (_uiState.value.accountRevision != accountRev ||
+                _uiState.value.selectedVehicle?.vinKey != vinKey
+            ) return@launch
+            outcome.onSuccess {
+                diagnosticLogger.info("TRIP", "setDriveRecordSwitch ok enabled=$enabled")
+                _tripFootprint.update { cur ->
+                    cur.copy(
+                        isTogglingSwitch = false,
+                        recordSwitchOn = enabled,
+                        sectionErrors = cur.sectionErrors - "state",
+                        actionFeedback = if (enabled) "已开启云端行程记录，下次熄火后自动同步" else "已关闭云端行程记录",
+                    )
+                }
+            }.onFailure { err ->
+                diagnosticLogger.warn("TRIP", "setDriveRecordSwitch failed ${RuiLogSanitizer.describeThrowable(err)}")
+                _tripFootprint.update { cur ->
+                    cur.copy(
+                        isTogglingSwitch = false,
+                        actionFeedback = "切换失败：${formatTripErrorCopy(err)}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun deleteTripRecord(item: TripRecordItem) {
+        if (!item.canDelete || item.rawRecordId.isBlank()) return
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            _tripFootprint.update { cur ->
+                val nextRecords = cur.records.filterNot { it.id == item.id }
+                val nextDaily = cur.dailyRecords.filterNot { it.id == item.id }
+                val nextLast = if (cur.lastTrip?.id == item.id) nextRecords.firstOrNull() else cur.lastTrip
+                cur.copy(
+                    records = nextRecords,
+                    dailyRecords = nextDaily,
+                    lastTrip = nextLast,
+                    lastTripTrack = nextLast?.trackPoints.orEmpty(),
+                    actionFeedback = "演示模式：已删除该条行程记录",
+                )
+            }
+            return
+        }
+        val vehicle = snap.selectedVehicle ?: return
+        if (vehicle.platform != PlatformKind.NTSP_V3) return
+        if (_tripFootprint.value.deletingTripId != null) return
+        val accountRev = snap.accountRevision
+        val vin = vehicle.vin
+        val vinKey = vehicle.vinKey
+        _tripFootprint.update { it.copy(deletingTripId = item.id, actionFeedback = null) }
+        appScope.launch(Dispatchers.IO) {
+            // 单次删除，仅云端确认成功后从本地列表移除
+            val outcome = runCatching { cherySdk.deleteDriveRecords(vin, listOf(item.rawRecordId)).first }
+            if (outcome.exceptionOrNull() is CancellationException) throw outcome.exceptionOrNull()!!
+            if (_uiState.value.accountRevision != accountRev ||
+                _uiState.value.selectedVehicle?.vinKey != vinKey
+            ) return@launch
+            outcome.onSuccess {
+                diagnosticLogger.info("TRIP", "deleteDriveRecords ok")
+                _tripFootprint.update { cur ->
+                    val nextRecords = cur.records.filterNot { it.id == item.id || it.rawRecordId == item.rawRecordId }
+                    val nextDaily = cur.dailyRecords.filterNot { it.id == item.id || it.rawRecordId == item.rawRecordId }
+                    val nextLast = if (cur.lastTrip?.id == item.id || cur.lastTrip?.rawRecordId == item.rawRecordId) {
+                        nextRecords.firstOrNull()
+                    } else {
+                        cur.lastTrip
+                    }
+                    cur.copy(
+                        deletingTripId = null,
+                        records = nextRecords,
+                        dailyRecords = nextDaily,
+                        lastTrip = nextLast,
+                        lastTripTrack = nextLast?.trackPoints.orEmpty(),
+                        actionFeedback = "已删除该条云端行程记录",
+                    )
+                }
+            }.onFailure { err ->
+                diagnosticLogger.warn("TRIP", "deleteDriveRecords failed ${RuiLogSanitizer.describeThrowable(err)}")
+                _tripFootprint.update { cur ->
+                    cur.copy(
+                        deletingTripId = null,
+                        actionFeedback = "删除失败：${formatTripErrorCopy(err)}",
+                    )
+                }
+            }
+        }
+    }
+
     fun triggerQuickCool(turnOn: Boolean = true, minutes: Int = 15) {
         val stateSnap = _uiState.value
         val caps = stateSnap.cabinCapabilities
@@ -3879,6 +4441,15 @@ private data class NotifyFetchBundle(
     val op: Result<NotificationPageSlice>?,
     val tspUnread: Result<Int>,
     val inboxUnread: Result<Int>,
+)
+
+private data class TripFetchBundle(
+    val state: Result<Any?>,
+    val last: Result<Any?>,
+    val detail: Result<Any?>,
+    val records: Result<Any?>,
+    val daily: Result<Any?>,
+    val analysis: Result<Any?>,
 )
 
 internal fun resolveForegroundSilentRefreshIntervalMs(

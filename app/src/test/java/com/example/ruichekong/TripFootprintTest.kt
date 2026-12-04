@@ -1,0 +1,242 @@
+package com.example.ruichekong
+
+import com.chery.sdk.BusinessRejectedException
+import com.chery.sdk.PlatformKind
+import com.chery.sdk.VehicleState
+import com.example.ruichekong.data.PowertrainType
+import com.example.ruichekong.data.TripTrackPoint
+import com.example.ruichekong.data.buildSanitizedTripSchemaReport
+import com.example.ruichekong.data.demoTripFootprintState
+import com.example.ruichekong.data.extractEnergySegmentBreakdown
+import com.example.ruichekong.data.formatChinaDateLabel
+import com.example.ruichekong.data.hasNextTripPage
+import com.example.ruichekong.data.mergeTripRecord
+import com.example.ruichekong.data.parseDriveRecordSwitchState
+import com.example.ruichekong.data.parseSingleTripRecord
+import com.example.ruichekong.data.parseTripAnalysisItems
+import com.example.ruichekong.data.parseTripRecords
+import com.example.ruichekong.data.parseTripTrackPoints
+import com.example.ruichekong.data.shiftChinaDateKey
+import com.example.ruichekong.data.summarizeTripPeriod
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TripFootprintTest {
+
+    @Test
+    fun parseDriveRecordSwitchStateHandlesMultipleFormats() {
+        assertEquals(true, parseDriveRecordSwitchState(mapOf("switchState" to "1")))
+        assertEquals(false, parseDriveRecordSwitchState(mapOf("data" to mapOf("switchStatus" to 0))))
+        assertEquals(true, parseDriveRecordSwitchState(mapOf("result" to mapOf("isOpen" to true))))
+        assertEquals(false, parseDriveRecordSwitchState("off"))
+        assertNull(parseDriveRecordSwitchState(mapOf("unrelated" to "abc")))
+    }
+
+    @Test
+    fun parseTripRecordsSupportsGen3AndGen2FieldVariants() {
+        val gen3Payload = mapOf(
+            "total" to 25,
+            "records" to listOf(
+                mapOf(
+                    "recordId" to "rec-1001",
+                    "startTime" to "2026-12-04 08:10:00",
+                    "endTime" to "2026-12-04 08:42:00",
+                    "drivMileage" to 19.6,
+                    "avgElecConsume" to 14.8,
+                    "avgFuelConsume" to 1.4,
+                    "score" to 95,
+                    "startAddress" to "滨江大道起点",
+                    "endAddress" to "科创中心东门",
+                ),
+            ),
+        )
+        val gen3List = parseTripRecords(gen3Payload, defaultCanDelete = true)
+        assertEquals(1, gen3List.size)
+        val item = gen3List.first()
+        assertEquals("rec-1001", item.rawRecordId)
+        assertEquals("2026-12-04", item.dateKey)
+        assertEquals(19.6, item.distanceKm!!, 0.01)
+        assertEquals(32, item.durationMin)
+        assertEquals(14.8, item.avgElecKwh100km!!, 0.01)
+        assertEquals(1.4, item.avgFuelL100km!!, 0.01)
+        assertEquals(95, item.score)
+        assertTrue(item.canDelete)
+        assertTrue(hasNextTripPage(gen3Payload, itemCount = 1, pageNum = 1, pageSize = 10))
+
+        val gen2Payload = mapOf(
+            "data" to mapOf(
+                "tripList" to listOf(
+                    mapOf(
+                        "tripId" to "v2-99",
+                        "distanceM" to 12500,
+                        "durationSec" to 1500,
+                        "avgFuel" to 6.9,
+                    ),
+                ),
+            ),
+        )
+        val gen2List = parseTripRecords(gen2Payload, defaultCanDelete = false, fallbackDateKey = "2026-12-03")
+        assertEquals(1, gen2List.size)
+        assertEquals(12.5, gen2List.first().distanceKm!!, 0.01)
+        assertEquals(25, gen2List.first().durationMin)
+        assertEquals("2026-12-03", gen2List.first().dateKey)
+        assertFalse(gen2List.first().canDelete)
+    }
+
+    @Test
+    fun parseTripTrackPointsSupportsMapsArraysStringsAndMicrodegrees() {
+        val fromMaps = parseTripTrackPoints(
+            mapOf(
+                "detail" to mapOf(
+                    "trackList" to listOf(
+                        mapOf("lat" to 31.3210, "lon" to 118.3680),
+                        mapOf("latitude" to 31325000, "longitude" to 118374000),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(2, fromMaps.size)
+        assertEquals(31.3210, fromMaps[0].lat, 0.0001)
+        assertEquals(118.3740, fromMaps[1].lon, 0.0001)
+
+        val fromString = parseTripTrackPoints(
+            mapOf("polyline" to "118.3680,31.3210;118.3720,31.3250;118.3790,31.3290"),
+        )
+        assertEquals(3, fromString.size)
+        assertEquals(31.3210, fromString[0].lat, 0.0001)
+        assertEquals(118.3790, fromString[2].lon, 0.0001)
+
+        val fromArrays = parseTripTrackPoints(
+            mapOf(
+                "coordinates" to listOf(
+                    listOf(118.36, 31.32),
+                    listOf(118.39, 31.35),
+                ),
+            ),
+        )
+        assertEquals(2, fromArrays.size)
+        assertEquals(31.32, fromArrays[0].lat, 0.0001)
+        assertEquals(118.39, fromArrays[1].lon, 0.0001)
+    }
+
+    @Test
+    fun mergeTripRecordCombinesSummaryAndDetailTrack() {
+        val summary = parseSingleTripRecord(
+            mapOf("recordId" to "t-7", "drivMileage" to 24.0, "duration" to 30, "avgElec" to 15.0),
+            defaultCanDelete = true,
+        )
+        val detail = parseSingleTripRecord(
+            mapOf("startAddress" to "南站广场", "endAddress" to "政务新区", "maxSpeed" to 92.0),
+            defaultCanDelete = true,
+        )
+        val track = listOf(TripTrackPoint(31.31, 118.36), TripTrackPoint(31.35, 118.41))
+        val merged = mergeTripRecord(summary, detail, track)
+        assertNotNull(merged)
+        assertEquals("t-7", merged!!.rawRecordId)
+        assertEquals(24.0, merged.distanceKm!!, 0.01)
+        assertEquals(92.0, merged.maxSpeedKmh!!, 0.01)
+        assertEquals("南站广场", merged.startLabel)
+        assertEquals("政务新区", merged.endLabel)
+        assertEquals(2, merged.trackPoints.size)
+    }
+
+    @Test
+    fun parseTripAnalysisItemsAndEnergyBreakdownFilterSentinels() {
+        val analysis = parseTripAnalysisItems(
+            mapOf(
+                "records" to listOf(
+                    mapOf(
+                        "reportId" to "rep-1",
+                        "period" to "2026-11",
+                        "score" to 93,
+                        "grade" to "优秀",
+                        "totalMileage" to 420.5,
+                        "rapidAccelCount" to 2,
+                        "rapidDecelCount" to 1,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(1, analysis.size)
+        assertEquals(93, analysis[0].score)
+        assertEquals("优秀", analysis[0].grade)
+        assertTrue(analysis[0].highlights.any { it.contains("急加速 2 次") })
+
+        val state = VehicleState(
+            vinKey = "vk1",
+            vinMasked = "LNNA*********2165",
+            platform = PlatformKind.NTSP_V3,
+            dataTime = "2026-12-04 12:00:00",
+            fetchedAtMs = 1L,
+            odometerKm = 8650.0,
+            afterChargeKm = 68.4,
+            afterOilKm = 312.0,
+            avgElecKwh100km = 14.6,
+            avgFuelL100km = 4.2,
+            rawRedacted = mapOf(
+                "afterChargingAverageSpeed" to 38.5,
+                "afterEnergyTravelRate" to 74,
+                "afterEnergyThermalRate" to 16,
+                "afterEnergyLowVoltageRate" to 7,
+                "afterEnergyOtherRate" to 255, // CAN 哨兵值应被过滤
+            ),
+        )
+        val breakdown = extractEnergySegmentBreakdown(state)
+        assertTrue(breakdown.hasAnyMetrics)
+        assertTrue(breakdown.hasEnergyRates)
+        assertEquals(8650.0, breakdown.odometerKm!!, 0.01)
+        assertEquals(38.5, breakdown.afterChargeAvgSpeedKmh!!, 0.01)
+        assertEquals(74.0, breakdown.travelRatePct!!, 0.01)
+        assertNull(breakdown.otherRatePct)
+    }
+
+    @Test
+    fun dateShiftClampsFutureAndSchemaReportRedactsAllPii() {
+        assertEquals("2026-12-03", shiftChinaDateKey("2026-12-04", -1L, maxDateKey = "2026-12-04"))
+        assertEquals("2026-12-04", shiftChinaDateKey("2026-12-04", 1L, maxDateKey = "2026-12-04"))
+        assertEquals("2026-12-04 · 今天", formatChinaDateLabel("2026-12-04", todayKey = "2026-12-04"))
+        assertEquals("2026-12-03 · 昨天", formatChinaDateLabel("2026-12-03", todayKey = "2026-12-04"))
+
+        val sensitivePayload = mapOf(
+            "vin" to "LNNA1234567892165",
+            "phone" to "13812345678",
+            "startAddress" to "芜湖市弋江区中山南路88号私密小区",
+            "lat" to 31.321045,
+            "lon" to 118.368099,
+            "drivMileage" to 18.6,
+            "trackList" to listOf(
+                mapOf("lat" to 31.321045, "lon" to 118.368099),
+                mapOf("lat" to 31.341012, "lon" to 118.398011),
+            ),
+        )
+        val report = buildSanitizedTripSchemaReport(
+            vinMasked = "LNNA*********2165",
+            platform = PlatformKind.NTSP_V3,
+            selectedDay = "2026-12-04",
+            sections = linkedMapOf(
+                "detail" to Result.success(sensitivePayload),
+                "analysis" to Result.failure(
+                    BusinessRejectedException("/asd/v1/vehicle/drive/analysis", "A00084", "无权限"),
+                ),
+            ),
+            trackPointCount = 2,
+        )
+        assertFalse("不得泄露明文 VIN", report.contains("LNNA1234567892165"))
+        assertFalse("不得泄露手机号", report.contains("13812345678"))
+        assertFalse("不得泄露具体地址", report.contains("私密小区"))
+        assertFalse("不得泄露精确经纬度", report.contains("31.321045") || report.contains("118.368099"))
+        assertTrue("应保留字段结构与轨迹点计数", report.contains("track(pts=2)") && report.contains("drivMileage:num"))
+        assertTrue("应保留业务错误码", report.contains("A00084"))
+
+        val demo = demoTripFootprintState("风云 A9L", PowertrainType.PHEV)
+        val summary = summarizeTripPeriod(demo.records)
+        assertEquals(3, summary.tripCount)
+        assertTrue(summary.totalDistanceKm > 100.0)
+        assertNotNull(demo.lastTrip)
+        assertTrue(demo.lastTripTrack.size >= 2)
+    }
+}

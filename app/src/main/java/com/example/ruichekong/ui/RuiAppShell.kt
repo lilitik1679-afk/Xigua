@@ -62,6 +62,7 @@ import com.example.ruichekong.ui.screens.CabinComfortBottomSheet
 import com.example.ruichekong.ui.screens.CabinComfortTab
 import com.example.ruichekong.ui.screens.MineScreen
 import com.example.ruichekong.ui.screens.NotificationCenterScreen
+import com.example.ruichekong.ui.screens.TripFootprintScreen
 import com.example.ruichekong.ui.screens.VehicleControlScreen
 import com.example.ruichekong.ui.screens.WidgetCenterScreen
 import com.example.ruichekong.ui.theme.RuiHaptics
@@ -73,6 +74,7 @@ import kotlinx.coroutines.flow.map
 
 private enum class RuiSubPage {
     Notifications,
+    TripFootprint,
 }
 
 @Composable
@@ -135,6 +137,10 @@ fun RuiAppShell(
         repository?.diagnosticLogger?.info("NAV", "openNotifications")
         activeSubPage = RuiSubPage.Notifications
     }
+    val openTripFootprintPage: () -> Unit = {
+        repository?.diagnosticLogger?.info("NAV", "openTripFootprint")
+        activeSubPage = RuiSubPage.TripFootprint
+    }
     LaunchedEffect(widgetOpens) {
         widgetOpens?.collect {
             repository?.diagnosticLogger?.info("NAV", "openControlFromWidget prevTab=${selectedTab.name}")
@@ -181,6 +187,7 @@ fun RuiAppShell(
                     onOpenControl = openControlTab,
                     onOpenCabin = openCabinPage,
                     onOpenNotifications = openNotificationsPage,
+                    onOpenTripFootprint = openTripFootprintPage,
                 )
             }
 
@@ -351,6 +358,11 @@ private fun RuiSubPageHost(
                 repository = repository,
                 onBack = onBack,
             )
+            RuiSubPage.TripFootprint -> TripFootprintScreen(
+                uiState = activeUiState,
+                repository = repository,
+                onBack = onBack,
+            )
         }
     }
 }
@@ -391,6 +403,7 @@ private fun RuiKeepAliveTabHost(
     onOpenControl: () -> Unit,
     onOpenCabin: (CabinComfortTab) -> Unit,
     onOpenNotifications: () -> Unit,
+    onOpenTripFootprint: () -> Unit,
 ) {
     val activeUiState = repository?.uiState?.collectAsState() ?: rememberUpdatedState(fallbackUiState)
 
@@ -438,6 +451,7 @@ private fun RuiKeepAliveTabHost(
                     listState = mineListState,
                     isTabActive = selectedTab == RuiTab.Mine,
                     onOpenNotifications = onOpenNotifications,
+                    onOpenTripFootprint = onOpenTripFootprint,
                 )
             }
         }

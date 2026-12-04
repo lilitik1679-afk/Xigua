@@ -852,4 +852,69 @@ object RuiIcons {
             }
         }
     }
+
+    val ChevronLeft: ImageVector by lazy {
+        linearIcon("RuiChevronLeft") {
+            strokePath {
+                moveTo(14.5f, 6.5f)
+                lineTo(9.0f, 12.0f)
+                lineTo(14.5f, 17.5f)
+            }
+        }
+    }
+
+    /** 行程路线与足迹图标（起终点 + 曲线路径） */
+    val TripRoute: ImageVector by lazy {
+        linearIcon("RuiTripRoute") {
+            strokePath {
+                moveTo(6.4f, 4.4f)
+                curveTo(7.5f, 4.4f, 8.4f, 5.3f, 8.4f, 6.4f)
+                curveTo(8.4f, 7.5f, 7.5f, 8.4f, 6.4f, 8.4f)
+                curveTo(5.3f, 8.4f, 4.4f, 7.5f, 4.4f, 6.4f)
+                curveTo(4.4f, 5.3f, 5.3f, 4.4f, 6.4f, 4.4f)
+                close()
+                moveTo(17.6f, 15.6f)
+                curveTo(18.7f, 15.6f, 19.6f, 16.5f, 19.6f, 17.6f)
+                curveTo(19.6f, 18.7f, 18.7f, 19.6f, 17.6f, 19.6f)
+                curveTo(16.5f, 19.6f, 15.6f, 18.7f, 15.6f, 17.6f)
+                curveTo(15.6f, 16.5f, 16.5f, 15.6f, 17.6f, 15.6f)
+                close()
+            }
+            strokePath {
+                moveTo(8.5f, 6.4f)
+                horizontalLineTo(13.6f)
+                curveTo(15.6f, 6.4f, 17.0f, 7.7f, 17.0f, 9.4f)
+                curveTo(17.0f, 11.1f, 15.6f, 12.2f, 13.6f, 12.2f)
+                horizontalLineTo(10.4f)
+                curveTo(8.4f, 12.2f, 7.0f, 13.4f, 7.0f, 15.1f)
+                curveTo(7.0f, 16.7f, 8.4f, 17.6f, 10.4f, 17.6f)
+                horizontalLineTo(15.5f)
+            }
+        }
+    }
+
+    val Trash: ImageVector by lazy {
+        linearIcon("RuiTrash") {
+            strokePath {
+                moveTo(4.8f, 6.8f)
+                horizontalLineTo(19.2f)
+                moveTo(9.4f, 6.8f)
+                verticalLineTo(5.2f)
+                curveTo(9.4f, 4.5f, 10.0f, 4.0f, 10.7f, 4.0f)
+                horizontalLineTo(13.3f)
+                curveTo(14.0f, 4.0f, 14.6f, 4.5f, 14.6f, 5.2f)
+                verticalLineTo(6.8f)
+                moveTo(6.6f, 6.8f)
+                lineTo(7.4f, 18.2f)
+                curveTo(7.5f, 19.2f, 8.3f, 20.0f, 9.3f, 20.0f)
+                horizontalLineTo(14.7f)
+                curveTo(15.7f, 20.0f, 16.5f, 19.2f, 16.6f, 18.2f)
+                lineTo(17.4f, 6.8f)
+                moveTo(10.2f, 10.6f)
+                verticalLineTo(16.4f)
+                moveTo(13.8f, 10.6f)
+                verticalLineTo(16.4f)
+            }
+        }
+    }
 }
