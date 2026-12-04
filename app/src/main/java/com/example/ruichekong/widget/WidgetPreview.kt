@@ -1,9 +1,11 @@
 package com.example.ruichekong.widget
 
-import android.appwidget.AppWidgetHostView
+import android.content.Context
 import android.content.res.Configuration
 import android.util.Log
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.widget.RemoteViews
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -84,6 +86,28 @@ private object WidgetPreviewCache {
         latestBySlot[slotKey] = views
     }
 }
+
+private fun mountRemoteViewsPreview(
+    container: FrameLayout,
+    context: Context,
+    layout: RemoteViews,
+): Boolean = runCatching {
+    val inflated = layout.apply(context, container)
+    container.removeAllViews()
+    container.addView(
+        inflated,
+        FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ),
+    )
+    true
+}.onFailure { err ->
+    Log.e("RuiWidget", "小组件预览视图挂载失败", err)
+    runCatching {
+        RuiXingApp.from(context).diagnosticLogger.error("WIDGET", "inAppPreview mount failed", err)
+    }
+}.getOrDefault(false)
 
 private fun previewSizeFor(format: WidgetFormat, stageWidth: Dp): DpSize = when (format) {
     WidgetFormat.Strip -> DpSize(stageWidth, 64.dp)
@@ -191,22 +215,31 @@ internal fun WidgetPreview(
         Box(bounds.clip(shape), contentAlignment = Alignment.Center) {
             val layout = remote
             when {
-                layout != null -> {
+                layout != null && !failed -> {
                     key(themed, format) {
                         AndroidView(
                             factory = {
-                                AppWidgetHostView(themed).apply {
+                                // 使用原生 FrameLayout + RemoteViews.apply 挂载本包预览，彻底规避华为/EMUI Android 12
+                                // AppWidgetHostView.getRemoteContext 读取空 AppWidgetProviderInfo.providerInfo 导致的 NPE 闪退
+                                FrameLayout(themed).apply {
                                     setPadding(0, 0, 0, 0)
+                                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                    updateAppWidget(layout)
-                                    tag = layout
+                                    if (mountRemoteViewsPreview(this, themed, layout)) {
+                                        tag = layout
+                                    } else {
+                                        post { failed = true }
+                                    }
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
                             update = { host ->
                                 if (host.tag !== layout) {
-                                    host.updateAppWidget(layout)
-                                    host.tag = layout
+                                    if (mountRemoteViewsPreview(host, themed, layout)) {
+                                        host.tag = layout
+                                    } else {
+                                        host.post { failed = true }
+                                    }
                                 }
                             },
                         )

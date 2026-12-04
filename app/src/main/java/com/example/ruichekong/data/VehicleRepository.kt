@@ -1645,20 +1645,22 @@ class VehicleRepository(
                 }
                 throw e
             } catch (e: CommandUncertainException) {
-                // 最高安全红线：绝不自动重发物理车控；仅当 ticket.canQueryReceipt 为 true 时提供「仅查回执」，否则提示「请刷新车况」
+                // 最高安全红线：绝不自动重发物理车控；仅当明确为二代网关 HTTP 404（接口未开放）时按失败提示，
+                // 其余任何超时/断连/缺流水号一律按不确定告警，仅在 canQueryReceipt 为 true 时提供「仅查回执」
                 val canQuery = e.ticket.canQueryReceipt
+                val classified = classifyUncertainControlException(e, action, vehicle.platform)
                 diagnosticLogger.warn(
                     "CTRL",
-                    "uncertain action=${action.javaClass.simpleName} canQueryReceipt=$canQuery ${RuiLogSanitizer.describeThrowable(e)}",
+                    "uncertain action=${action.javaClass.simpleName} canQueryReceipt=$canQuery unsupported404=${classified.isUnsupportedRoute404} ${RuiLogSanitizer.describeThrowable(e)}",
                 )
                 _uiState.update {
                     it.copy(
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
-                            phase = ControlEventType.TIMEOUT,
-                            message = formatUncertainControlMessage(canQuery),
-                            ticket = e.ticket,
-                            uncertain = true,
+                            phase = if (classified.isUnsupportedRoute404) ControlEventType.FAILED else ControlEventType.TIMEOUT,
+                            message = classified.userMessage,
+                            ticket = if (classified.isUnsupportedRoute404) null else e.ticket,
+                            uncertain = !classified.isUnsupportedRoute404,
                             inProgress = false,
                         ),
                     )
@@ -3151,40 +3153,70 @@ class VehicleRepository(
                 }
                 try {
                     if (platform == PlatformKind.LEGACY_TSP_V2) {
-                        val dailyRes = runCatching { cherySdk.getDailyDriveRecords(vin, day).first }
+                        var effectiveDay = day
+                        var dailyRes = runCatching { cherySdk.getDailyDriveRecords(vin, effectiveDay).first }
                         if (dailyRes.exceptionOrNull() is CancellationException) throw dailyRes.exceptionOrNull()!!
                         if (_uiState.value.accountRevision != accountRev ||
                             _uiState.value.selectedVehicle?.vinKey != vinKey
                         ) return@withLock
 
-                        val dailyTrips = dailyRes.getOrNull()?.let {
-                            parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = day)
+                        var dailyTrips = dailyRes.getOrNull()?.let {
+                            parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = effectiveDay)
                                 .map(::applyCachedTripPlaceNames)
                         }
+                        // 二代平台无日期索引接口：若首屏查今日无行程，自动依据最近车况 dataTime 日期做一次只读探测
+                        val todayKeyNow = currentChinaDateKey()
+                        val telemetryDateKey = _uiState.value.vehicleState?.dataTime
+                            ?.trim()
+                            ?.takeIf { it.length >= 10 && it[4] == '-' && it[7] == '-' }
+                            ?.substring(0, 10)
+                            ?.takeIf { it <= todayKeyNow }
+                        if (dailyTrips.isNullOrEmpty() &&
+                            effectiveDay == todayKeyNow &&
+                            !telemetryDateKey.isNullOrBlank() &&
+                            telemetryDateKey != effectiveDay
+                        ) {
+                            val fallbackRes = runCatching { cherySdk.getDailyDriveRecords(vin, telemetryDateKey).first }
+                            if (fallbackRes.exceptionOrNull() is CancellationException) throw fallbackRes.exceptionOrNull()!!
+                            val fallbackTrips = fallbackRes.getOrNull()?.let {
+                                parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = telemetryDateKey)
+                                    .map(::applyCachedTripPlaceNames)
+                            }
+                            if (!fallbackTrips.isNullOrEmpty()) {
+                                effectiveDay = telemetryDateKey
+                                dailyRes = fallbackRes
+                                dailyTrips = fallbackTrips
+                            }
+                        }
+
                         val nextErrors = buildMap<String, String> {
                             dailyRes.exceptionOrNull()?.let { put("daily", formatTripErrorCopy(it)) }
                         }
                         val report = buildSanitizedTripSchemaReport(
                             vinMasked = vinMasked,
                             platform = platform,
-                            selectedDay = day,
+                            selectedDay = effectiveDay,
                             sections = linkedMapOf("daily" to dailyRes),
                             trackPointCount = dailyTrips?.maxOfOrNull { it.trackPoints.size } ?: 0,
                         )
                         diagnosticLogger.info(
                             "TRIP",
-                            "refresh gen2 day=$day daily=${dailyTrips?.size ?: -1} err=${dailyRes.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
+                            "refresh gen2 day=$effectiveDay daily=${dailyTrips?.size ?: -1} err=${dailyRes.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
                         )
-                        val switchSupported = sdkCaps?.supports(ControlAction.TripSwitch(true)) ?: vehicle.supportControl
                         _tripFootprint.update { cur ->
                             val nextDaily = dailyTrips ?: cur.dailyRecords
-                            val nextActive = if (nextDaily.isNotEmpty()) cur.activeTripDates + day else cur.activeTripDates
+                            val nextActive = buildSet {
+                                addAll(cur.activeTripDates)
+                                if (nextDaily.isNotEmpty()) add(effectiveDay)
+                            }
                             cur.copy(
                                 platform = platform,
                                 isSupported = true,
                                 isDemo = false,
                                 isLoading = false,
-                                recordSwitchSupported = switchSupported,
+                                // 二代平台无法读取开关态，且 /vehicleCommand/tripSwitch 网关校验 401，隐藏无效伪关闭开关
+                                recordSwitchSupported = false,
+                                selectedDay = effectiveDay,
                                 activeTripDates = nextActive,
                                 dailyRecords = nextDaily,
                                 lastTrip = nextDaily.firstOrNull() ?: cur.lastTrip,
@@ -3810,12 +3842,8 @@ class VehicleRepository(
         val vehicle = snap.selectedVehicle ?: return
         if (_tripFootprint.value.isTogglingSwitch) return
         if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) {
-            executeControl(
-                action = ControlAction.TripSwitch(enabled),
-                actionLabel = if (enabled) "开启行程记录" else "关闭行程记录",
-            )
             _tripFootprint.update {
-                it.copy(actionFeedback = "已通过车控通道发送行程开关指令，请在首页确认回执")
+                it.copy(actionFeedback = "二代平台行程开关参数待适配，请在奇瑞官方 App 中设置")
             }
             return
         }
@@ -4798,6 +4826,41 @@ internal fun formatUncertainControlMessage(canQueryReceipt: Boolean): String =
         "缺少回执流水号，请勿重发，请刷新车况"
     }
 
+internal data class ControlUncertainOutcome(
+    val isUnsupportedRoute404: Boolean,
+    val userMessage: String,
+)
+
+/**
+ * 区分真实的网络超时/断连不确定态与二代网关明确返回的 HTTP 404（路由未开放）：
+ * - HTTP 404 表示网关直接拒绝了不存在的接口路径，指令从未被车端受理，不应误报「缺少回执流水号，请勿重发」；
+ * - 其余超时、连接中断或 200 缺流水号仍严格保持 `isUnsupportedRoute404 = false`（按最高安全红线提醒勿重发）。
+ */
+internal fun classifyUncertainControlException(
+    error: CommandUncertainException,
+    action: ControlAction,
+    platform: PlatformKind,
+): ControlUncertainOutcome {
+    val combined = "${error.message.orEmpty()} ${error.cause?.message.orEmpty()}"
+    val isHttp404 = platform == PlatformKind.LEGACY_TSP_V2 &&
+        (combined.contains("HTTP 状态异常：404") || combined.contains("HTTP 状态异常: 404") || combined.contains("HTTP 404"))
+    if (isHttp404) {
+        val text = when (action) {
+            is ControlAction.SeatThermal, is ControlAction.MultiSeatThermal ->
+                "二代平台云端暂不支持远程控制座椅加热/通风"
+            is ControlAction.SteeringWheelHeat ->
+                "二代平台云端暂不支持远程控制方向盘加热"
+            else ->
+                "当前二代车型云端暂未开放该项远控接口"
+        }
+        return ControlUncertainOutcome(isUnsupportedRoute404 = true, userMessage = text)
+    }
+    return ControlUncertainOutcome(
+        isUnsupportedRoute404 = false,
+        userMessage = formatUncertainControlMessage(error.ticket.canQueryReceipt),
+    )
+}
+
 internal data class ControlAuthFailure(
     val isParamFormatRejected: Boolean,
     val userMessage: String,
@@ -4823,7 +4886,8 @@ internal fun classifyControlAuthFailure(
     }
     val text = if (platform == PlatformKind.LEGACY_TSP_V2) {
         when (action) {
-            is ControlAction.Climate -> "二代平台空调协议参数待适配，暂无法远程开启"
+            is ControlAction.Climate -> "二代平台空调协议参数待适配，可优先使用「远程启动」或奇瑞官方 App"
+            is ControlAction.TripSwitch -> "二代平台行程开关参数待适配，请在奇瑞官方 App 中设置"
             is ControlAction.EngineStart, ControlAction.EngineStop -> "二代平台远程启停协议参数待适配，暂无法执行"
             ControlAction.TailgateOpen, ControlAction.TailgateClose -> "二代平台尾门协议参数待适配，暂无法执行"
             is ControlAction.ChargeStartStop -> "二代平台充电控制协议参数待适配，暂无法执行"

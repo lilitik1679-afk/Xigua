@@ -47,6 +47,7 @@ import com.example.ruichekong.data.HomeMapStyle
 import com.example.ruichekong.data.PowertrainType
 import com.example.ruichekong.data.TripRecordItem
 import com.example.ruichekong.data.TripTrackPoint
+import com.example.ruichekong.data.describeTripCostBasis
 import com.example.ruichekong.data.estimateTripCo2SavedKg
 import com.example.ruichekong.data.estimateTripCostYuan
 import com.example.ruichekong.ui.components.RuiTripRouteMapView
@@ -372,7 +373,7 @@ internal fun TripDetailBottomSheet(
                                     )
                                 }
                             }
-                            trip.isZeroFuelTrip && powertrain != PowertrainType.ICE -> {
+                            trip.isZeroFuelTrip && powertrain == PowertrainType.PHEV -> {
                                 Column(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(14.dp))
@@ -487,13 +488,13 @@ internal fun TripDetailBottomSheet(
                     )
                 }
 
-                // 4. 能耗表现（纯电零油耗高亮卡 / 动态真实能耗网格，绝不堆砌空横杠）
+                // 4. 能耗表现（按燃油 / 纯电 / 插混增程精准区分，绝不堆砌空横杠或张冠李戴）
                 val energyCells = buildList {
                     if (powertrain != PowertrainType.ICE) {
-                        trip.avgElecKwh100km?.let {
+                        trip.avgElecKwh100km?.takeIf { it > 0.0 }?.let {
                             add(DetailMetricCell("百公里电耗", "${sheetFmt1(it)} kWh", "每百公里耗电"))
                         }
-                        val elecUsed = trip.energyUsedKwh ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null && trip.avgElecKwh100km > 0.0) {
+                        val elecUsed = trip.energyUsedKwh?.takeIf { it > 0.0 } ?: if (trip.distanceKm != null && trip.avgElecKwh100km != null && trip.avgElecKwh100km > 0.0) {
                             trip.distanceKm * trip.avgElecKwh100km / 100.0
                         } else null
                         elecUsed?.let {
@@ -506,26 +507,48 @@ internal fun TripDetailBottomSheet(
                             )
                         }
                     }
-                    if (powertrain != PowertrainType.BEV) {
+                    if (powertrain == PowertrainType.PHEV) {
                         trip.avgFuelL100km?.let {
                             val valText = if (it == 0.0) "0.0 L" else "${sheetFmt1(it)} L"
-                            val subText = if (it == 0.0) "纯电通勤未耗油" else "本程燃油消耗"
-                            add(DetailMetricCell("燃油消耗", valText, subText))
+                            val labelText = if (it == 0.0) "燃油消耗" else "百公里油耗"
+                            val subText = if (it == 0.0) "纯电零油耗" else "每百公里耗油"
+                            add(DetailMetricCell(labelText, valText, subText))
                         }
-                        trip.fuelUsedL?.takeIf { it > 0.0 }?.let {
-                            add(DetailMetricCell("本次耗油", "${sheetFmt1(it)} L", "云端统计"))
+                    } else if (powertrain == PowertrainType.ICE) {
+                        trip.avgFuelL100km?.takeIf { it > 0.0 }?.let {
+                            add(DetailMetricCell("百公里油耗", "${sheetFmt1(it)} L", "每百公里耗油"))
+                        }
+                    }
+                    if (powertrain != PowertrainType.BEV) {
+                        val fuelUsed = trip.fuelUsedL?.takeIf { it > 0.0 } ?: if (trip.distanceKm != null && trip.avgFuelL100km != null && trip.avgFuelL100km > 0.0) {
+                            trip.distanceKm * trip.avgFuelL100km / 100.0
+                        } else null
+                        fuelUsed?.let {
+                            add(
+                                DetailMetricCell(
+                                    "本次耗油",
+                                    "${sheetFmt1(it)} L",
+                                    if (trip.fuelUsedL != null) "云端统计" else "按均耗推算",
+                                ),
+                            )
                         }
                     }
                     estCost?.let {
-                        add(DetailMetricCell("参考花费", "约 ¥${sheetFmt1(it)}", "按电 0.8 元/度、油 7.8 元/L 估算"))
+                        val costLabel = if (powertrain == PowertrainType.ICE) "参考油费" else "参考花费"
+                        add(DetailMetricCell(costLabel, "约 ¥${sheetFmt1(it)}", describeTripCostBasis(trip, powertrain)))
                     }
                     estCo2?.let {
                         add(DetailMetricCell("减碳估算", "约 ${sheetFmt1(it)} kg", "较同程燃油车参考"))
                     }
                 }
                 if (energyCells.isNotEmpty()) {
+                    val energySectionTitle = when (powertrain) {
+                        PowertrainType.ICE -> "燃油消耗与花费"
+                        PowertrainType.BEV -> "电耗与费用"
+                        PowertrainType.PHEV -> "油电能耗与费用"
+                    }
                     DetailMetricsGridCard(
-                        sectionTitle = "能耗与费用",
+                        sectionTitle = energySectionTitle,
                         cells = energyCells,
                     )
                 }

@@ -10,11 +10,15 @@ import com.example.ruichekong.data.RuiAnnouncementKind
 import com.example.ruichekong.data.RuiAnnouncementSection
 import com.example.ruichekong.data.RuiAnnouncements
 import com.example.ruichekong.data.RuiUserSettings
+import com.example.ruichekong.data.TripRecordItem
 import com.example.ruichekong.data.TripTrackPoint
 import com.example.ruichekong.data.buildSanitizedTripSchemaReport
+import com.example.ruichekong.data.buildTripMonthCalendar
 import com.example.ruichekong.data.buildTripWeekCalendar
+import com.example.ruichekong.data.canGoNextChinaMonth
 import com.example.ruichekong.data.computeTrackDistanceKm
 import com.example.ruichekong.data.demoTripFootprintState
+import com.example.ruichekong.data.describeTripCostBasis
 import com.example.ruichekong.data.estimateTripCo2SavedKg
 import com.example.ruichekong.data.estimateTripCostYuan
 import com.example.ruichekong.data.extractEnergySegmentBreakdown
@@ -30,7 +34,9 @@ import com.example.ruichekong.data.parseSingleTripRecord
 import com.example.ruichekong.data.parseTripAnalysisItems
 import com.example.ruichekong.data.parseTripRecords
 import com.example.ruichekong.data.parseTripTrackPoints
+import com.example.ruichekong.data.resolveTripPowertrainLabel
 import com.example.ruichekong.data.shiftChinaDateKey
+import com.example.ruichekong.data.shiftChinaMonthAnchor
 import com.example.ruichekong.data.simplifyChinesePlaceDisplay
 import com.example.ruichekong.data.summarizeTripPeriod
 import com.example.ruichekong.ui.components.RuiMiniMapThemeVariant
@@ -560,5 +566,52 @@ class TripFootprintTest {
         assertEquals("notice_2026_12_test", pendingNotice!!.id)
         val afterDismiss = acceptedSettings.copy(dismissedAnnouncementIds = setOf("notice_2026_12_test"))
         assertNull(RuiAnnouncements.pendingStartupAnnouncement(afterDismiss, listOf(sampleNotice)))
+    }
+
+    @Test
+    fun monthCalendarGridAndPowertrainCostDifferentiationWork() {
+        // 1. 整月日历网格：2026-12-01 为周二（1 个前置空格），共 31 天，末尾补齐到 7 的倍数
+        val decCells = buildTripMonthCalendar(
+            monthAnchorDateKey = "2026-12-04",
+            todayKey = "2026-12-04",
+            activeTripDates = setOf("2026-12-01", "2026-12-04"),
+        )
+        assertEquals(0, decCells.size % 7)
+        assertNull(decCells[0])
+        assertEquals("2026-12-01", decCells[1]?.dateKey)
+        assertTrue(decCells[1]?.hasTrips == true)
+        assertEquals("一", decCells[7]?.weekdayLabel)
+        val todayCell = decCells.filterNotNull().first { it.dateKey == "2026-12-04" }
+        assertTrue(todayCell.isToday)
+        assertFalse(todayCell.isFuture)
+        assertTrue(todayCell.hasTrips)
+        val futureCell = decCells.filterNotNull().first { it.dateKey == "2026-12-05" }
+        assertTrue(futureCell.isFuture)
+
+        // 月份偏移与翻页边界限制（不得越过今日所在月份）
+        assertEquals("2026-11-01", shiftChinaMonthAnchor("2026-12-04", -1L, todayKey = "2026-12-04"))
+        assertEquals("2026-12-01", shiftChinaMonthAnchor("2026-12-04", 1L, todayKey = "2026-12-04"))
+        assertFalse(canGoNextChinaMonth("2026-12-01", todayKey = "2026-12-04"))
+        assertTrue(canGoNextChinaMonth("2026-11-01", todayKey = "2026-12-04"))
+
+        // 2. 三动力标签与增程识别
+        assertEquals("燃油", resolveTripPowertrainLabel(PowertrainType.ICE, "T26MY_F4J20C_7DCT400标准型"))
+        assertEquals("纯电", resolveTripPowertrainLabel(PowertrainType.BEV, "星纪元 ES"))
+        assertEquals("插混", resolveTripPowertrainLabel(PowertrainType.PHEV, "风云 A9L"))
+        assertEquals("增程", resolveTripPowertrainLabel(PowertrainType.PHEV, "E02_增程式混合动力_1.5T_130HHC_舒适型_中国"))
+
+        // 3. 花费口径按动力精准区分（油车绝不提电价，电车绝不提油价，插混按实际耗能自适应）
+        val iceTrip = TripRecordItem(id = "ice-1", distanceKm = 20.0, avgFuelL100km = 8.5)
+        assertEquals("按汽油 7.8 元/L 估算", describeTripCostBasis(iceTrip, PowertrainType.ICE))
+        assertFalse(describeTripCostBasis(iceTrip, PowertrainType.ICE).contains("电"))
+
+        val bevTrip = TripRecordItem(id = "bev-1", distanceKm = 20.0, avgElecKwh100km = 14.5)
+        assertEquals("按家充 0.8 元/度估算", describeTripCostBasis(bevTrip, PowertrainType.BEV))
+        assertFalse(describeTripCostBasis(bevTrip, PowertrainType.BEV).contains("油"))
+
+        val phevPureEv = TripRecordItem(id = "phev-ev", distanceKm = 18.0, avgElecKwh100km = 15.0, avgFuelL100km = 0.0)
+        assertEquals("按电 0.8 元/度估算", describeTripCostBasis(phevPureEv, PowertrainType.PHEV))
+        val phevMixed = TripRecordItem(id = "phev-mix", distanceKm = 50.0, avgElecKwh100km = 12.0, avgFuelL100km = 4.2)
+        assertEquals("按电 0.8 元/度、油 7.8 元/L 估算", describeTripCostBasis(phevMixed, PowertrainType.PHEV))
     }
 }

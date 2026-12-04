@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.chery.sdk.ControlAction
+import com.chery.sdk.PlatformKind
 import com.example.ruichekong.R
 import com.example.ruichekong.data.CabinCapabilities
 import com.example.ruichekong.data.CabinComfortState
@@ -275,6 +276,7 @@ fun CabinComfortBottomSheet(
                         }
 
                         CabinComfortTab.Climate.ordinal -> {
+                            val isLegacyV2 = !uiState.isDemoMode && uiState.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
                             CabinClimatePane(
                                 isAcOn = state?.acOn == true,
                                 targetTempC = state?.acTargetTempC,
@@ -283,6 +285,7 @@ fun CabinComfortBottomSheet(
                                 rearDefrostOn = uiState.cabinComfort.rearDefrostOn || state?.rearDefrostOn == true,
                                 airPurifyOn = uiState.cabinComfort.airPurifyOn,
                                 capabilities = uiState.cabinCapabilities,
+                                isLegacyV2 = isLegacyV2,
                                 canRemoteControl = uiState.canRemoteControl,
                                 busy = uiState.controlProgress.inProgress,
                                 activeActionLabel = uiState.controlProgress.actionLabel,
@@ -933,6 +936,7 @@ private fun CabinClimatePane(
     rearDefrostOn: Boolean,
     airPurifyOn: Boolean,
     capabilities: CabinCapabilities,
+    isLegacyV2: Boolean,
     canRemoteControl: Boolean,
     busy: Boolean,
     activeActionLabel: String,
@@ -1081,11 +1085,14 @@ private fun CabinClimatePane(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "当前平台支持远程一键开关空调",
+                        text = if (isLegacyV2) {
+                            "二代平台空调协议参数待适配，建议优先用首页「远程启动」"
+                        } else {
+                            "当前平台支持远程一键开关空调"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
+                        maxLines = 2,
                     )
                 }
 

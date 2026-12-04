@@ -236,6 +236,100 @@ fun buildTripWeekCalendar(
     }
 }
 
+/**
+ * 构建整月日历网格（周一至周日对齐，首尾空位以 null 填充），供月历快速跳转弹窗使用。
+ */
+fun buildTripMonthCalendar(
+    monthAnchorDateKey: String,
+    todayKey: String = currentChinaDateKey(),
+    activeTripDates: Set<String> = emptySet(),
+): List<TripCalendarDay?> {
+    val anchor = runCatching { LocalDate.parse(monthAnchorDateKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+    val today = runCatching { LocalDate.parse(todayKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+    val firstOfMonth = anchor.withDayOfMonth(1)
+    val leadingBlanks = (firstOfMonth.dayOfWeek.value - 1).coerceIn(0, 6)
+    val lengthOfMonth = firstOfMonth.lengthOfMonth()
+    val weekLabels = listOf("一", "二", "三", "四", "五", "六", "日")
+    val out = ArrayList<TripCalendarDay?>(42)
+    repeat(leadingBlanks) { out.add(null) }
+    for (dom in 1..lengthOfMonth) {
+        val day = firstOfMonth.withDayOfMonth(dom)
+        val key = day.format(TRIP_DATE_FMT)
+        out.add(
+            TripCalendarDay(
+                dateKey = key,
+                dayOfMonth = dom,
+                weekdayLabel = weekLabels[(day.dayOfWeek.value - 1).coerceIn(0, 6)],
+                isToday = key == todayKey,
+                isFuture = day.isAfter(today),
+                hasTrips = key in activeTripDates,
+            ),
+        )
+    }
+    while (out.size % 7 != 0) {
+        out.add(null)
+    }
+    return out
+}
+
+/** 按自然月偏移日期锚点（返回目标月 1 日 `yyyy-MM-01`，且不超过今日所在月份）。 */
+fun shiftChinaMonthAnchor(
+    dateKey: String,
+    deltaMonths: Long,
+    todayKey: String = currentChinaDateKey(),
+): String {
+    val base = runCatching { LocalDate.parse(dateKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+        .withDayOfMonth(1)
+    val maxMonth = runCatching { LocalDate.parse(todayKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+        .withDayOfMonth(1)
+    val shifted = base.plusMonths(deltaMonths)
+    val clamped = if (shifted.isAfter(maxMonth)) maxMonth else shifted
+    return clamped.format(TRIP_DATE_FMT)
+}
+
+/** 判断目标月份锚点是否还能继续翻到下一个月（不超过今日所在月份）。 */
+fun canGoNextChinaMonth(
+    monthAnchorDateKey: String,
+    todayKey: String = currentChinaDateKey(),
+): Boolean {
+    val curMonth = runCatching { LocalDate.parse(monthAnchorDateKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+        .withDayOfMonth(1)
+    val todayMonth = runCatching { LocalDate.parse(todayKey, TRIP_DATE_FMT) }.getOrElse { LocalDate.now(TRIP_ZONE) }
+        .withDayOfMonth(1)
+    return curMonth.isBefore(todayMonth)
+}
+
+/** 根据动力类型与车辆原始命名生成行程助手精准动力标签（燃油 / 纯电 / 插混 / 增程）。 */
+fun resolveTripPowertrainLabel(
+    powertrain: PowertrainType,
+    rawVehicleName: String? = null,
+): String = when (powertrain) {
+    PowertrainType.ICE -> "燃油"
+    PowertrainType.BEV -> "纯电"
+    PowertrainType.PHEV -> {
+        val raw = rawVehicleName.orEmpty()
+        if (raw.contains("增程") || raw.contains("REEV", ignoreCase = true)) "增程" else "插混"
+    }
+}
+
+/** 按实际动力类型与消耗能源生成准确的花费估算口径说明（油车绝不提电价，电车绝不提油价）。 */
+fun describeTripCostBasis(
+    trip: TripRecordItem,
+    powertrain: PowertrainType,
+): String = when (powertrain) {
+    PowertrainType.ICE -> "按汽油 7.8 元/L 估算"
+    PowertrainType.BEV -> "按家充 0.8 元/度估算"
+    PowertrainType.PHEV -> {
+        val hasElec = (trip.energyUsedKwh ?: 0.0) > 0.01 || ((trip.distanceKm ?: 0.0) > 0.0 && (trip.avgElecKwh100km ?: 0.0) > 0.01)
+        val hasFuel = (trip.fuelUsedL ?: 0.0) > 0.01 || ((trip.distanceKm ?: 0.0) > 0.0 && (trip.avgFuelL100km ?: 0.0) > 0.01)
+        when {
+            hasElec && hasFuel -> "按电 0.8 元/度、油 7.8 元/L 估算"
+            hasElec -> "按电 0.8 元/度估算"
+            else -> "按油 7.8 元/L 估算"
+        }
+    }
+}
+
 /** 根据已耗电/油估算本程参考花费（电 0.8 元/度，油 7.8 元/L；无耗能数据时返回 null）。 */
 fun estimateTripCostYuan(trip: TripRecordItem, powertrain: PowertrainType): Double? {
     val elecKwh = if (powertrain != PowertrainType.ICE) {

@@ -2213,7 +2213,11 @@ private val CHERY_INTERNAL_CODE_PREFIXES: List<Pair<String, String>> =
 private fun lookupCheryInternalCode(rawToken: String): String? {
     val compact = rawToken.uppercase(Locale.ROOT).replace("-", "")
     CHERY_INTERNAL_CODE_MAP[compact]?.let { return it }
-    // 剥离云端直连的年款标记（如 T18FL323MY -> T18FL3、M1E26MY -> M1E、M1E24MYPHEV -> M1EPHEV）
+    // 先剥离纯 MY 后缀（如 T26MY -> T26「瑞虎 9」，避免 26MY 误吞型号两位数字）
+    if (compact.endsWith("MY") && compact.length > 2) {
+        CHERY_INTERNAL_CODE_MAP[compact.removeSuffix("MY")]?.let { return it }
+    }
+    // 再剥离云端直连的年款标记（如 T18FL323MY -> T18FL3、M1E26MY -> M1E、M1E24MYPHEV -> M1EPHEV）
     val withoutModelYear = compact.replace(Regex("(?:20)?\\d{2}MY"), "")
     if (withoutModelYear.isNotEmpty() && withoutModelYear != compact) {
         CHERY_INTERNAL_CODE_MAP[withoutModelYear]?.let { return it }
@@ -2295,11 +2299,16 @@ fun extractVehicleModelYear(
         ?.takeIf { it in 2015..2030 }
     if (commercial4 != null) return commercial4
 
-    // 1B. 工程代号直连 MY 年款（如「M1E26MY」「T18FL323MY_16T」「M1E24MYPHEV」「25MY」）
-    val myShort = Regex("([12][0-9])MY(?=$|[^A-Za-z]|PHEV|REEV|BEV|CDM|ICE|EV)", RegexOption.IGNORE_CASE)
-        .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
-        ?.let { 2000 + it }
-        ?.takeIf { it in 2015..2030 }
+    // 1B. 工程代号直连 MY 年款（如「M1E26MY」「T18FL323MY_16T」「M1E24MYPHEV」「25MY」；
+    //     排除 T26MY / T18MY / T28MY 等「单字母+两位车型号+MY」，防止把车型号数字 26 误认作 2026 款）
+    val myMatch = Regex("([A-Za-z0-9]*)([12][0-9])MY(?=$|[^A-Za-z]|PHEV|REEV|BEV|CDM|ICE|EV)", RegexOption.IGNORE_CASE)
+        .find(text)
+    val myShort = myMatch?.let { m ->
+        val prefix = m.groupValues[1]
+        val isModelCodeWithBareMy = prefix.length == 1 && prefix[0].isLetter()
+        if (isModelCodeWithBareMy) null
+        else m.groupValues[2].toIntOrNull()?.let { 2000 + it }?.takeIf { it in 2015..2030 }
+    }
     if (myShort != null) return myShort
 
     // 1C. 简称年款（如「25款」「26款」）
@@ -2665,6 +2674,11 @@ fun extractVehicleModelName(rawName: String?, fallback: String = "奇瑞车辆")
         ?.groupValues
         ?.getOrNull(1)
     if (codeHead != null) {
+        if (codeHead.equals("E02", ignoreCase = true) &&
+            (trimmed.contains("增程") || trimmed.contains("130HHC", ignoreCase = true) || trimmed.contains("六座") || trimmed.contains("6座"))
+        ) {
+            return "风云 T11"
+        }
         lookupCheryInternalCode(codeHead)?.let { return it }
     }
     // 未知内部下划线工装串（如 "X99_普通_2023 车型"）剥离 "_普通" / "_20xx" / "车型" 噪音

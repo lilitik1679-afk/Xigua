@@ -1,9 +1,14 @@
 package com.example.ruichekong
 
 import com.chery.sdk.AuthExpiredException
+import com.chery.sdk.CommandTicket
+import com.chery.sdk.CommandUncertainException
 import com.chery.sdk.ControlAction
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
+import com.chery.sdk.SeatPosition as SdkSeatPosition
+import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
+import com.chery.sdk.TransportException
 import com.chery.sdk.TyreSnapshot
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
@@ -22,6 +27,7 @@ import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
 import com.example.ruichekong.data.SeatThermalState
 import com.example.ruichekong.data.classifyControlAuthFailure
+import com.example.ruichekong.data.classifyUncertainControlException
 import com.example.ruichekong.data.detectPowertrain
 import com.example.ruichekong.data.effectiveTyreBar
 import com.example.ruichekong.data.effectiveWidgetSlots
@@ -55,6 +61,7 @@ import com.example.ruichekong.data.summarizeWindowsState
 import com.example.ruichekong.widget.formatWidgetControlFailureNotice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -1819,5 +1826,65 @@ class PowertrainDetectionTest {
         assertEquals("凭证已刷新，请再点一次", formatWidgetControlFailureNotice("锁车", "登录凭证已自动刷新，请重新点击执行"))
         assertEquals("请先锁车后重试", formatWidgetControlFailureNotice("开窗透气", unlockedWinFail))
         assertEquals("锁车失败", formatWidgetControlFailureNotice("锁车", ""))
+    }
+
+    @Test
+    fun fixesRealUserLogModelsGen2TripSwitchAndSeat404Classification() {
+        // 1. 实车日志 1：T26MY_F4J20C_7DCT400标准型 -> 精准识别为「瑞虎 9」且不得把 T26MY 中的 26 误判为 2026 款
+        assertEquals("瑞虎 9", extractVehicleModelName("T26MY_F4J20C_7DCT400标准型"))
+        assertEquals(CarModelPreset.Tiggo9, matchCarModelPreset("T26MY_F4J20C_7DCT400标准型"))
+        assertNull(extractVehicleModelYear("T26MY_F4J20C_7DCT400标准型"))
+        assertEquals(2026, extractVehicleModelYear("M1E26MYICE_豪华型"))
+        assertEquals(2023, extractVehicleModelYear("T18FL323MY_16T"))
+
+        // 2. 实车日志 2：E02_增程式混合动力_1.5T_130HHC_舒适型_中国 -> 识别为「风云 T11」，保留 E02_2025 为「风云 A9」
+        assertEquals("风云 T11", extractVehicleModelName("E02_增程式混合动力_1.5T_130HHC_舒适型_中国"))
+        assertEquals(CarModelPreset.FulwinT11, matchCarModelPreset("E02_增程式混合动力_1.5T_130HHC_舒适型_中国"))
+        assertEquals("风云 A9", extractVehicleModelName("E02_2025"))
+
+        // 3. 实车日志 3：二代平台座椅加热/通风网关返回 HTTP 404 时，明确分类为不支持，绝不误报「缺少回执流水号，请勿重发」
+        val emptyTicket = CommandTicket(
+            ticketId = "t-404",
+            vin = "LVTD0000000000099",
+            vinMasked = "LVTD*********0099",
+            seq = "",
+            action = "seatHeating",
+            path = "/cheryAppControl/vehicleRemoteControl/vehicleCommand/seatHeating",
+            submittedAtMs = 1_700_000_000_000L,
+            accepted = false,
+            uncertain = true,
+            optimisticPatch = emptyMap(),
+            submitMs = 110L,
+        )
+        val seatAction = ControlAction.SeatThermal(
+            position = SdkSeatPosition.DRIVER,
+            mode = SdkSeatThermalMode.HEATING,
+            level = 2,
+        )
+        val http404Err = CommandUncertainException(
+            ticket = emptyTicket,
+            reason = "指令结果不确定",
+            cause = TransportException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/seatHeating HTTP 状态异常：404", 404, null),
+        )
+        val outcome404 = classifyUncertainControlException(http404Err, seatAction, PlatformKind.LEGACY_TSP_V2)
+        assertTrue(outcome404.isUnsupportedRoute404)
+        assertTrue(outcome404.userMessage.contains("暂不支持远程控制座椅加热/通风"))
+        assertFalse(outcome404.userMessage.contains("缺少回执流水号"))
+
+        // 真实网络超时/断连仍严格保持不确定态（严禁当成 404 放过）
+        val timeoutErr = CommandUncertainException(
+            ticket = emptyTicket,
+            reason = "读取超时",
+            cause = TransportException("SocketTimeoutException: timeout", null, null),
+        )
+        val outcomeTimeout = classifyUncertainControlException(timeoutErr, seatAction, PlatformKind.LEGACY_TSP_V2)
+        assertFalse(outcomeTimeout.isUnsupportedRoute404)
+        assertTrue(outcomeTimeout.userMessage.contains("请勿重发"))
+
+        // 4. 二代行程开关 401 参数格式拒绝给出明确文案，不再笼统提示「当前车型暂不支持该项远控」
+        val tripSwitchErr = AuthExpiredException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/tripSwitch 令牌失效 (401): 请求参数格式不正确")
+        val tripSwitchFailure = classifyControlAuthFailure(tripSwitchErr, ControlAction.TripSwitch(true), PlatformKind.LEGACY_TSP_V2)
+        assertTrue(tripSwitchFailure.isParamFormatRejected)
+        assertTrue(tripSwitchFailure.userMessage.contains("行程开关参数待适配"))
     }
 }
