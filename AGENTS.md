@@ -85,5 +85,17 @@
 - [ ] 物理控车未出现自动重试，未泄露明文 VIN / Token / 手机号 / 坐标；小组件同步链路零回归。
 - [ ] 根目录运行单测与构建全部通过：
   ```powershell
-  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug --no-daemon
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); .\gradlew.bat :app:testDebugUnitTest :app:assembleRelease --no-daemon
   ```
+- [ ] 已按「版本号与 Git 提交规范」更新 App 版本号（若构建新版本 APK）并完成 Git 提交与推送。
+
+---
+
+## 7. 版本号与 Git 提交规范（强制）
+
+1. **每次修改必须 Git 提交并推送**：
+   - 每次修改代码并通过检查/单测后，**必须**执行 `git commit` 提交本次改动，并在网络/代理可用时同步 `git push` 到 GitHub 远端（仅当用户在单次请求中明确说明「不要 commit / push」时例外）。
+   - 提交前核对 `git status` 与 diff，严禁把无关未完成文件、明文凭据或临时调试残留混入提交；若远端推送因本地代理/网络失败，必须保留本地提交并明确汇报原始错误。
+2. **每次构建新版本必须更新版本号**：
+   - 每次构建新的可安装版本 APK（尤其是交付给用户真机试用的 R 版 `:app:assembleRelease`）前，**必须递增** `app/build.gradle.kts` 中的 App 版本号：`versionCode` 严格递增（如 `10200 → 10201`），`versionName` 同步更新（如 `1.2.0 → 1.2.1`）。
+   - **严禁将奇瑞 SDK 版本号与 App 版本号混淆**；交付安装包时需同时给出新版本号与默认构建输出目录下的原文件名 APK 路径。
