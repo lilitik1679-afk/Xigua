@@ -1,23 +1,25 @@
 package com.example.ruichekong
 
-import com.chery.sdk.AuthExpiredException
-import com.chery.sdk.CheryConfig
+import com.chery.sdk.CheryMessage
 import com.chery.sdk.ControlAction
+import com.chery.sdk.MessagePage
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.VehicleState
-import com.example.ruichekong.data.BffMessageHttpException
 import com.example.ruichekong.data.CarModelPreset
-import com.example.ruichekong.data.CheryMessageClient
 import com.example.ruichekong.data.NotificationCategory
-import com.example.ruichekong.data.OFFICIAL_CONSUMER_BFF_BASE
+import com.example.ruichekong.data.NotificationCenterState
+import com.example.ruichekong.data.NotificationPageSlice
 import com.example.ruichekong.data.PowertrainType
+import com.example.ruichekong.data.RuiNotificationItem
 import com.example.ruichekong.data.STEERING_HEAT_DENIED_KEY
 import com.example.ruichekong.data.SeatLayoutOverride
 import com.example.ruichekong.data.SeatPosition
 import com.example.ruichekong.data.SeatThermalMode
 import com.example.ruichekong.data.SeatThermalState
-import com.example.ruichekong.data.isBffEnvelopeOrMethodMismatch
+import com.example.ruichekong.data.applyMarkReadOutcome
+import com.example.ruichekong.data.mapSdkMessagePage
+import com.example.ruichekong.data.mergeNotificationCategoryResult
 import com.example.ruichekong.data.parseAirStatusCabinSnapshot
 import com.example.ruichekong.data.parseCarOperateRecords
 import com.example.ruichekong.data.parseInboxMessageTypeCodes
@@ -30,22 +32,12 @@ import com.example.ruichekong.data.resolveWireControlAction
 import com.example.ruichekong.data.seatChannelKey
 import com.example.ruichekong.data.syncCabinComfortFromState
 import com.example.ruichekong.ui.screens.nextSeatThermalLevel
-import okhttp3.Interceptor
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
-import java.util.Base64
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 class CabinAndNotificationTest {
 
@@ -307,25 +299,30 @@ class CabinAndNotificationTest {
 
     @Test
     fun mapsSentinelAndLegacySteeringWireActionsToOfficialProtocol() {
-        // 三代 NTSP_V3 哨兵模式：controlType 必须为 Int 1 / 0（对齐官方 C0185bfg_n）
-        val ntspOn = resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.SentinelMode(true)) as ControlAction.Raw
-        assertEquals("/asc/v1/vc/sentinel/mode", ntspOn.kindOrPath)
-        assertEquals(1, ntspOn.params["controlType"])
-        assertTrue(ntspOn.params["controlType"] is Int)
-
-        val ntspOff = resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.SentinelMode(false)) as ControlAction.Raw
-        assertEquals("/asc/v1/vc/sentinel/mode", ntspOff.kindOrPath)
-        assertEquals(0, ntspOff.params["controlType"])
-        assertTrue(ntspOff.params["controlType"] is Int)
-
-        // 二代 LEGACY_TSP_V2 哨兵模式与方向盘加热：键名必须为 switchState（对齐官方 dtsp_j）
-        val v2Sentinel = resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.SentinelMode(true)) as ControlAction.Raw
-        assertEquals("sentinelSwitch", v2Sentinel.kindOrPath)
-        assertEquals(1, v2Sentinel.params["switchState"])
-
-        val v2Steering = resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.SteeringWheelHeat(true)) as ControlAction.Raw
-        assertEquals("steeringWheelHeat", v2Steering.kindOrPath)
-        assertEquals(1, v2Steering.params["switchState"])
+        // SDK 1.6.0 已原生修复三代哨兵、二代哨兵、二代方向盘加热与二代关窗，宿主直接透传强类型 ControlAction
+        assertEquals(
+            ControlAction.SentinelMode(true),
+            resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.SentinelMode(true)),
+        )
+        assertEquals(
+            ControlAction.SentinelMode(false),
+            resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.SentinelMode(false)),
+        )
+        assertEquals(
+            ControlAction.SentinelMode(true),
+            resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.SentinelMode(true)),
+        )
+        assertEquals(
+            ControlAction.SteeringWheelHeat(true),
+            resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.SteeringWheelHeat(true)),
+        )
+        assertEquals(
+            ControlAction.WindowClose,
+            resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose),
+        )
+        // 其他有独立用途的 Raw 调用仍原样保留
+        val rawAction = ControlAction.Raw("/asc/v1/vc/custom", mapOf("k" to 1))
+        assertEquals(rawAction, resolveWireControlAction(PlatformKind.NTSP_V3, rawAction))
     }
 
     @Test
@@ -404,7 +401,7 @@ class CabinAndNotificationTest {
         assertFalse(numericCaps.seat(SeatPosition.RearLeft).vent)
         assertFalse(numericCaps.seat(SeatPosition.RearRight).vent)
 
-        // 2. 官方二代数字 cmdCode（00800/00801/00805/00806 + 00718）：精准识别仅前排加热通风与方向盘加热
+        // 2. 官方二代数字 cmdCode（00800/00801/00805/00806 + 00718）：仅开放二代可映射的主驾加热通风与方向盘，绝不提供未映射的副驾/后排或自定义空调温度
         val gen2Perms = listOf(
             PermissionNode("00800", "00800", "0", ""),
             PermissionNode("00801", "00801", "0", ""),
@@ -421,8 +418,14 @@ class CabinAndNotificationTest {
         assertTrue(gen2Caps.steeringHeat)
         assertTrue(gen2Caps.seat(SeatPosition.Driver).heat)
         assertTrue(gen2Caps.seat(SeatPosition.Driver).vent)
+        assertFalse(gen2Caps.seat(SeatPosition.Passenger).any)
         assertFalse(gen2Caps.seat(SeatPosition.RearLeft).any)
         assertFalse(gen2Caps.seat(SeatPosition.RearRight).any)
+        assertFalse(gen2Caps.supportsCustomClimateTemp)
+        assertFalse(gen2Caps.quickCool)
+        assertFalse(gen2Caps.frontDefrost)
+        assertFalse(gen2Caps.rearDefrost)
+        assertFalse(gen2Caps.airPurify)
 
         // 3. 仅有 V_C_* 只读节点 + 无 rear_center 的 4 座全 0 遥测（含 airHints 同样报 0）：绝不凭 0 值误显后排通风
         val statusOnlyPlusSentinel = listOf(
@@ -458,7 +461,7 @@ class CabinAndNotificationTest {
     }
 
     @Test
-    fun officialMessageClientEncryptsParamsAndParsesOfficialModels() {
+    fun notificationStateDistinguishesEmptyFromFailureAndProtectsMarkRead() {
         // 1. UnreadCountModel 不重复累加 totalUnreadCount，且支持 tsp-message/getUnread 布尔值
         val officialUnread = mapOf(
             "interactMessageUnreadCount" to 1,
@@ -482,127 +485,130 @@ class CabinAndNotificationTest {
         assertFalse(parsedSummary[0].isRead)
         assertTrue(parsedSummary[1].isRead)
 
-        // 3. HTTP 200 业务码异常触发回退判定
-        assertTrue(isBffEnvelopeOrMethodMismatch(BffMessageHttpException(200, "404", "not found")))
-
-        // 4. CheryMessageClient 官方 encryptFlag + encryptParam 加密与 status=802 过期识别
-        val keyBytes = CheryConfig().bodyKeyBytes()
-        var capturedUrl: String? = null
-        var capturedEncryptFlag: String? = null
-        var capturedEncryptParam: String? = null
-        var responseJson = """{"status":200,"data":{"totalUnreadCount":2}}"""
-        val mockHttp = OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                val req = chain.request()
-                capturedUrl = req.url.toString()
-                capturedEncryptFlag = req.header("encryptFlag")
-                capturedEncryptParam = req.url.queryParameter("encryptParam")
-                Response.Builder()
-                    .request(req)
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body(responseJson.toResponseBody("application/json; charset=UTF-8".toMediaType()))
-                    .build()
-            })
-            .build()
-
-        val client = CheryMessageClient(
-            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
-            bodyKeyBytes = keyBytes,
-            client = mockHttp,
+        // 3. SDK 1.6.0 MessagePage 映射：脱敏手机号/VIN，区分可标记已读与分页 hasNext
+        val sdkPage = MessagePage(
+            items = listOf(
+                CheryMessage(
+                    id = "msg_1001",
+                    title = "车门未锁提醒",
+                    content = "车辆 LVVDB11B0PD123456 联系人 13812345678",
+                    time = "2026-12-04 10:00:00",
+                    read = false,
+                ),
+            ),
+            pageNum = 1,
+            hasNext = true,
         )
-        val payload = client.request(
-            path = "web/message/getInboxMessageUnreadCount",
-            method = "GET",
-            accessToken = "tok_demo_123",
-            query = mapOf("type" to "2"),
-            encrypted = true,
-        )
-        assertEquals(2, parseNotificationUnreadCount(payload))
-        assertTrue(capturedUrl!!.startsWith("$OFFICIAL_CONSUMER_BFF_BASE/web/message/getInboxMessageUnreadCount"))
-        assertEquals("true", capturedEncryptFlag)
-        assertNotNull(capturedEncryptParam)
+        val inboxSlice = mapSdkMessagePage(sdkPage, NotificationCategory.Inbox)
+        assertEquals(1, inboxSlice.items.size)
+        assertTrue(inboxSlice.hasNext)
+        assertTrue(inboxSlice.items[0].canMarkRead)
+        assertFalse(inboxSlice.items[0].isRead)
+        assertFalse(inboxSlice.items[0].content.contains("LVVDB11B0PD123456"))
+        assertFalse(inboxSlice.items[0].content.contains("13812345678"))
+        assertTrue(inboxSlice.items[0].content.contains("LVVD*********3456"))
+        assertTrue(inboxSlice.items[0].content.contains("138****5678"))
 
-        // 验证 encryptParam 可用同一密钥正确还原官方明文查询串
-        val rawBytes = Base64.getDecoder().decode(capturedEncryptParam!!.replace('-', '+'))
-        val iv = rawBytes.copyOfRange(0, 16)
-        val cipherBytes = rawBytes.copyOfRange(16, rawBytes.size)
-        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
-        val plainQuery = String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-        assertEquals("access_token=tok_demo_123&terminal=3&type=2", plainQuery)
+        val alertSlice = mapSdkMessagePage(sdkPage, NotificationCategory.VehicleAlert)
+        assertFalse(alertSlice.items[0].canMarkRead)
 
-        // 验证 status=802 精确映射为 AuthExpiredException
-        responseJson = """{"status":802,"message":"token expired"}"""
-        try {
-            client.request(
-                path = "web/message/getMessage",
-                method = "GET",
-                accessToken = "tok_expired",
-                encrypted = true,
-            )
-            fail("Expected AuthExpiredException on status=802")
-        } catch (_: AuthExpiredException) {
-            // expected
-        }
+        // 4. 明确区分「请求失败」与「成功为空」：失败时绝不显示成空列表无错误，也不会抹掉已有条目
+        val failedEmpty = mergeNotificationCategoryResult(
+            current = NotificationCenterState(),
+            category = NotificationCategory.Inbox,
+            result = Result.failure(IllegalStateException("网关 502")),
+            append = false,
+            errorFormatter = { it.message ?: "请求失败" },
+        )
+        assertTrue(failedEmpty.itemsFor(NotificationCategory.Inbox).isEmpty())
+        assertEquals("网关 502", failedEmpty.errorFor(NotificationCategory.Inbox))
+        assertFalse(NotificationCategory.Inbox in failedEmpty.loadedCategories)
 
-        // 5. 验证 GET 读通道遇到首次 EOFException 会自动 HTTP/1.1 自愈重试 1 次，而 POST 写通道绝不自动重试
-        var getAttempts = 0
-        val flakyGetHttp = OkHttpClient.Builder()
-            .addInterceptor(Interceptor { chain ->
-                getAttempts++
-                if (getAttempts == 1) {
-                    throw java.io.EOFException("stale socket closed by peer")
-                }
-                Response.Builder()
-                    .request(chain.request())
-                    .protocol(Protocol.HTTP_1_1)
-                    .code(200)
-                    .message("OK")
-                    .body("""{"status":200,"data":{"totalUnreadCount":4}}""".toResponseBody("application/json; charset=UTF-8".toMediaType()))
-                    .build()
-            })
-            .build()
-        val flakyClient = CheryMessageClient(
-            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
-            bodyKeyBytes = keyBytes,
-            client = flakyGetHttp,
+        // 成功为空：清除错误并标记已加载，UI 才展示空态
+        val successEmpty = mergeNotificationCategoryResult(
+            current = failedEmpty,
+            category = NotificationCategory.Inbox,
+            result = Result.success(NotificationPageSlice(emptyList(), pageNum = 1, hasNext = false)),
+            append = false,
+            errorFormatter = { it.message ?: "请求失败" },
         )
-        val recovered = flakyClient.request(
-            path = "web/message/getInboxMessageUnreadCount",
-            method = "GET",
-            accessToken = "tok_demo_123",
-            query = mapOf("type" to "2"),
-            encrypted = true,
-        )
-        assertEquals(2, getAttempts)
-        assertEquals(4, parseNotificationUnreadCount(recovered))
+        assertTrue(successEmpty.itemsFor(NotificationCategory.Inbox).isEmpty())
+        assertNull(successEmpty.errorFor(NotificationCategory.Inbox))
+        assertTrue(NotificationCategory.Inbox in successEmpty.loadedCategories)
 
-        var postAttempts = 0
-        val flakyPostHttp = OkHttpClient.Builder()
-            .addInterceptor(Interceptor {
-                postAttempts++
-                throw java.io.EOFException("post connection reset")
-            })
-            .build()
-        val flakyPostClient = CheryMessageClient(
-            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
-            bodyKeyBytes = keyBytes,
-            client = flakyPostHttp,
+        // 已有条目后刷新失败：保留既有条目并保留错误提示
+        val withItem = mergeNotificationCategoryResult(
+            current = successEmpty.copy(unreadCount = 1, inboxUnreadCount = 1),
+            category = NotificationCategory.Inbox,
+            result = Result.success(inboxSlice),
+            append = false,
+            errorFormatter = { it.message ?: "请求失败" },
         )
-        try {
-            flakyPostClient.request(
-                path = "web/message/readInboxMessage",
-                method = "POST",
-                accessToken = "tok_demo_123",
-                query = mapOf("type" to "1"),
-                body = emptyMap(),
-                encrypted = true,
-            )
-            fail("Expected EOFException on POST without auto-retry")
-        } catch (_: java.io.EOFException) {
-            assertEquals(1, postAttempts)
-        }
+        assertEquals(1, withItem.inboxMessages.size)
+        assertTrue(withItem.hasNextFor(NotificationCategory.Inbox))
+
+        val failedRefresh = mergeNotificationCategoryResult(
+            current = withItem,
+            category = NotificationCategory.Inbox,
+            result = Result.failure(IllegalStateException("网络超时")),
+            append = false,
+            errorFormatter = { it.message ?: "请求失败" },
+        )
+        assertEquals(1, failedRefresh.inboxMessages.size)
+        assertEquals("网络超时", failedRefresh.errorFor(NotificationCategory.Inbox))
+
+        // 分页加载更多：追加去重并推进页码
+        val page2Slice = NotificationPageSlice(
+            items = listOf(
+                inboxSlice.items[0],
+                RuiNotificationItem(
+                    id = "msg_1002",
+                    category = NotificationCategory.Inbox,
+                    title = "第二页消息",
+                    content = "服务提醒",
+                    timeText = "12-04 09:00",
+                    isRead = true,
+                    canMarkRead = true,
+                ),
+            ),
+            pageNum = 2,
+            hasNext = false,
+        )
+        val afterPage2 = mergeNotificationCategoryResult(
+            current = failedRefresh,
+            category = NotificationCategory.Inbox,
+            result = Result.success(page2Slice),
+            append = true,
+            errorFormatter = { it.message ?: "请求失败" },
+        )
+        assertEquals(2, afterPage2.inboxMessages.size)
+        assertEquals(2, afterPage2.pageFor(NotificationCategory.Inbox))
+        assertFalse(afterPage2.hasNextFor(NotificationCategory.Inbox))
+        assertNull(afterPage2.errorFor(NotificationCategory.Inbox))
+
+        // 5. 标记已读失败时绝不假报成功或扣减未读数；仅服务端确认成功后再更新
+        val unreadItem = afterPage2.inboxMessages.first()
+        val failedMarkRead = applyMarkReadOutcome(
+            current = afterPage2,
+            item = unreadItem,
+            result = Result.failure(IllegalStateException("接口不可用")),
+            errorFormatter = { it.message ?: "失败" },
+        )
+        assertFalse(failedMarkRead.inboxMessages.first().isRead)
+        assertEquals(1, failedMarkRead.inboxUnreadCount)
+        assertEquals(1, failedMarkRead.unreadCount)
+        assertNotNull(failedMarkRead.errorFor(NotificationCategory.Inbox))
+        assertTrue(failedMarkRead.errorFor(NotificationCategory.Inbox)!!.contains("标记已读失败"))
+
+        val succeededMarkRead = applyMarkReadOutcome(
+            current = failedMarkRead,
+            item = unreadItem,
+            result = Result.success(Unit),
+            errorFormatter = { it.message ?: "失败" },
+        )
+        assertTrue(succeededMarkRead.inboxMessages.first().isRead)
+        assertEquals(0, succeededMarkRead.inboxUnreadCount)
+        assertEquals(0, succeededMarkRead.unreadCount)
+        assertNull(succeededMarkRead.errorFor(NotificationCategory.Inbox))
     }
 }

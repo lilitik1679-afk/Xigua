@@ -344,6 +344,10 @@ fun VehicleControlScreen(
                             RuiHaptics.click(view)
                             repository?.pollUncertainReceipt(ticket)
                         },
+                        onRefreshState = {
+                            RuiHaptics.click(view)
+                            repository?.refreshState(CacheMode.LIVE)
+                        },
                         onDismissNotice = {
                             repository?.dismissControlBanner(uiState.controlProgress)
                             repository?.clearBannerError(uiState.bannerMessage)
@@ -413,7 +417,7 @@ fun VehicleControlScreen(
                                     )
                                 } else {
                                     dispatchControl(
-                                        action = ControlAction.EngineStart(minutes = 10),
+                                        action = ControlAction.EngineStart(minutes = 15),
                                         label = "远程启动",
                                         highRisk = true,
                                         confirmMessage = "请确认车辆停放于通风良好处且位于 P 挡，确认远程启动发动机？",
@@ -647,24 +651,26 @@ fun VehicleControlScreen(
                     Text("微降留缝透气", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                 }
             }
-            FilledTonalButton(
-                onClick = {
-                    showWindowDialog = false
-                    dispatchControl(
-                        action = ControlAction.WindowOpen,
-                        label = "一键降窗",
-                        highRisk = true,
-                        confirmMessage = "降下全部车窗存在进雨或财物安全风险，确认执行？",
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp),
-                enabled = uiState.canRemoteControl,
-                shapes = ButtonDefaults.shapes(),
-                elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-            ) {
-                Text("一键降下车窗", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            if (uiState.controlCapabilities.windowOpen) {
+                FilledTonalButton(
+                    onClick = {
+                        showWindowDialog = false
+                        dispatchControl(
+                            action = ControlAction.WindowOpen,
+                            label = "一键降窗",
+                            highRisk = true,
+                            confirmMessage = "降下全部车窗存在进雨或财物安全风险，确认执行？",
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    enabled = uiState.canRemoteControl,
+                    shapes = ButtonDefaults.shapes(),
+                    elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+                ) {
+                    Text("一键降下车窗", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                }
             }
         }
     }
@@ -706,6 +712,7 @@ private fun StudioHeroStage(
     canSwitchVehicle: Boolean,
     onOpenVehiclePicker: () -> Unit,
     onPollReceipt: (com.chery.sdk.CommandTicket) -> Unit,
+    onRefreshState: () -> Unit,
     onDismissNotice: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -909,7 +916,7 @@ private fun StudioHeroStage(
                     )
 
                     val ticket = progress.ticket
-                    if (progress.uncertain && ticket != null) {
+                    if (progress.canQueryReceipt && ticket != null) {
                         Text(
                             text = "仅查回执",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -920,6 +927,19 @@ private fun StudioHeroStage(
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(scheme.errorContainer)
                                 .clickable(role = Role.Button) { onPollReceipt(ticket) }
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    } else if (progress.uncertain) {
+                        Text(
+                            text = "刷新车况",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = scheme.error,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(scheme.errorContainer)
+                                .clickable(role = Role.Button) { onRefreshState() }
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }

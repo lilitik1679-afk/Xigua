@@ -1160,15 +1160,12 @@ class PowertrainDetectionTest {
 
     @Test
     fun mapsLegacyV2WindowCloseToZeroAndFormatsCrypticReceiptCodes() {
-        val v2Close = resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose)
-        assertTrue(v2Close is ControlAction.Raw)
-        val raw = v2Close as ControlAction.Raw
-        assertEquals("windowState", raw.kindOrPath)
-        assertEquals(mapOf("windowState" to "0"), raw.params)
-
-        // 三代平台与二代其他指令保持原样
+        // SDK 1.6.0 已原生修复二代关窗 windowState="0"，宿主恢复直接透传强类型 ControlAction.WindowClose
+        assertEquals(ControlAction.WindowClose, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose))
         assertEquals(ControlAction.WindowClose, resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.WindowClose))
         assertEquals(ControlAction.WindowVent, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowVent))
+        val customRaw = ControlAction.Raw("customCommand", mapOf("mode" to "1"))
+        assertEquals(customRaw, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, customRaw))
 
         // 原始回执码 `[1] 1` 转为清晰中文，保留有语义中文错误
         assertEquals("一键关窗执行失败，请检查车辆状态后重试", formatControlFailureMessage("一键关窗", "[1] 1"))
@@ -1676,20 +1673,20 @@ class PowertrainDetectionTest {
         )
         assertTrue(v2Caps.lock)
         assertTrue(v2Caps.windows)
+        assertFalse(v2Caps.windowOpen)
         assertTrue(v2Caps.findCar)
         assertTrue(v2Caps.climate)
         assertFalse(v2Caps.sentinel)
         assertFalse(v2Caps.frontDefrost)
         assertFalse(v2Caps.chargeControl)
 
-        // 2. SDK 1.4.0 仍默认发 windowState="2"，二代关窗必须继续覆写为已实车验证成功的 "0"
-        val wiredClose = resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose)
-        assertTrue(wiredClose is ControlAction.Raw)
-        assertEquals("windowState", (wiredClose as ControlAction.Raw).kindOrPath)
-        assertEquals(mapOf("windowState" to "0"), wiredClose.params)
+        // 2. SDK 1.6.0 已在协议层原生修复二代关窗 windowState="0"，宿主直接透传强类型 ControlAction；保留独立 Raw 调用
+        assertEquals(ControlAction.WindowClose, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowClose))
         assertEquals(ControlAction.Lock, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.Lock))
         assertEquals(ControlAction.WindowOpen, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, ControlAction.WindowOpen))
         assertEquals(ControlAction.WindowClose, resolveWireControlAction(PlatformKind.NTSP_V3, ControlAction.WindowClose))
+        val customRaw = ControlAction.Raw("customV2", mapOf("flag" to "1"))
+        assertEquals(customRaw, resolveWireControlAction(PlatformKind.LEGACY_TSP_V2, customRaw))
 
         // 3. 精准区分二代 401 参数校验拒绝 vs 真正的令牌失效
         val paramErr = AuthExpiredException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确")

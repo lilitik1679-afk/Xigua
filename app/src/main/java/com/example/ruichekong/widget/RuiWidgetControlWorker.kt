@@ -29,7 +29,7 @@ internal enum class WidgetCommand(val label: String, val slot: QuickControlSlot,
     OpenTailgate("开尾门", QuickControlSlot.Tailgate, ControlAction.TailgateOpen),
     CloseTailgate("关尾门", QuickControlSlot.Tailgate, ControlAction.TailgateClose),
     FindCar("寻车", QuickControlSlot.FindCar, ControlAction.FindCar()),
-    EngineStart("远程启动", QuickControlSlot.EngineStart, ControlAction.EngineStart(minutes = 10)),
+    EngineStart("远程启动", QuickControlSlot.EngineStart, ControlAction.EngineStart(minutes = 15)),
     EngineStop("远程熄火", QuickControlSlot.EngineStart, ControlAction.EngineStop),
     SentinelOn("开哨兵", QuickControlSlot.Sentinel, ControlAction.SentinelMode(turnOn = true)),
     SentinelOff("关哨兵", QuickControlSlot.Sentinel, ControlAction.SentinelMode(turnOn = false)),
@@ -157,7 +157,11 @@ private suspend fun executeWidgetControlSingleShot(
         val result = repo.runControl(command.action, command.label, current)
         val (message, duration) = when {
             result == null -> "未发送，请查看车控" to ERROR_NOTICE_MS
-            result.uncertain -> "回执待确认，请打开车控" to 8_000L
+            result.uncertain -> if (result.ticket?.canQueryReceipt == true) {
+                "回执待确认，请打开车控" to 8_000L
+            } else {
+                "缺少流水号，请刷新车况" to 8_000L
+            }
             result.phase == ControlEventType.STATE_SYNCED || result.phase == ControlEventType.SUCCESS ->
                 ((if (demo) "演示 · " else "") + "${command.label}成功") to SUCCESS_NOTICE_MS
             repo.uiState.value.rateLimitRemainingSec > 0 -> "操作频繁，请稍后再试" to ERROR_NOTICE_MS

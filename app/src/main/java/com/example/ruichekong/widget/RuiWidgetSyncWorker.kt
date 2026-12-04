@@ -94,7 +94,10 @@ class RuiWidgetSyncWorker(
         val manual = source == WidgetSyncSource.Manual
         val settings = store.loadSettings()
         val hasWidgets = RuiCarWidgetUpdater.hasAnyActiveWidgets(context)
-        val loggedIn = sdk.session.hasNtspSdk || sdk.session.hasZhiyun
+        val loggedIn = sdk.session.hasNtspSdk ||
+            sdk.session.appAccessToken.isNotBlank() ||
+            sdk.session.refreshToken.isNotBlank() ||
+            sdk.session.hasZhiyun
         val snapshot = store.loadWidgetSnapshot()
 
         if (!loggedIn) {
@@ -298,7 +301,10 @@ object RuiWidgetScheduler {
     internal fun syncSchedule(context: Context, settings: RuiUserSettings, forceUpdate: Boolean = false) {
         val app = context.applicationContext
         val session = RuiXingApp.from(app).cherySdk.session
-        val loggedIn = session.hasNtspSdk || session.hasZhiyun
+        val loggedIn = session.hasNtspSdk ||
+            session.appAccessToken.isNotBlank() ||
+            session.refreshToken.isNotBlank() ||
+            session.hasZhiyun
         val active = loggedIn && settings.widgetAutoSyncActive && RuiCarWidgetUpdater.hasAnyActiveWidgets(app)
         if (!active) {
             cancelBackground(app)

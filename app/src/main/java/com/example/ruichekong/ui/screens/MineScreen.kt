@@ -45,7 +45,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,7 +72,6 @@ import coil.compose.rememberAsyncImagePainter
 import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.chery.sdk.BusinessRejectedException
-import com.chery.sdk.CommandTicket
 import com.chery.sdk.DeviceBindRequiredException
 import com.chery.sdk.PlatformKind
 import com.chery.sdk.RateLimitException
@@ -497,9 +495,9 @@ fun MineScreen(
                 )
                 RuiShowroomDivider()
                 RuiShowroomRow(
-                    title = "千里眼探测测试",
-                    summary = "先纯只读探测云端权限与房间协议，结果自动脱敏",
-                    trailingText = "测试",
+                    title = "千里眼只读检查",
+                    summary = "仅查云端只读权限与状态，不唤醒、不推流",
+                    trailingText = "检查",
                     showChevron = true,
                     onClick = { showEagleEyeDialog = true },
                 )
@@ -899,10 +897,7 @@ private fun EagleEyeTestDialog(
     val scope = rememberCoroutineScope()
 
     var probing by remember { mutableStateOf(false) }
-    var controlling by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf<EagleEyeProbeReport?>(null) }
-    val ctrlLogs = remember { mutableStateListOf<String>() }
-    var uncertainTicket by remember { mutableStateOf<CommandTicket?>(null) }
     var feedback by remember { mutableStateOf<String?>(null) }
     var feedbackIsError by remember { mutableStateOf(false) }
 
@@ -915,23 +910,20 @@ private fun EagleEyeTestDialog(
         }
     }
     val socPercent = uiState.vehicleState?.socPercent
-    val busy = probing || controlling
 
     RuiLiquidDialog(
         onDismissRequest = onDismiss,
-        title = "千里眼探测测试",
-        message = "先执行 3 项纯只读接口探测（0 副作用、不唤醒车机），确认云端支持后才开放推流测试。",
-        confirmText = if (report == null) "开始只读探测" else "重新探测",
-        confirmLoading = busy,
+        title = "千里眼只读检查",
+        message = "仅执行显式只读状态与权限检查，绝不唤醒车辆、不申请推流房间、不下发车控指令。",
+        confirmText = if (report == null) "开始只读检查" else "重新检查",
+        confirmLoading = probing,
         onConfirm = {
-            if (busy) return@RuiLiquidDialog
+            if (probing) return@RuiLiquidDialog
             RuiHaptics.click(view)
             scope.launch {
                 probing = true
                 feedback = null
                 feedbackIsError = false
-                uncertainTicket = null
-                ctrlLogs.clear()
                 report = repository.runEagleEyeReadOnlyProbe()
                 probing = false
             }
@@ -964,7 +956,7 @@ private fun EagleEyeTestDialog(
                     val socText = socPercent?.let { "电量 ${it}%" } ?: "电量 未知"
                     "平台：${selectedVehicle.platform.name} · $socText"
                 } else {
-                    "请先登录真实奇瑞账号并选择车辆后再执行探测"
+                    "请先登录真实奇瑞账号并选择车辆后再执行只读检查"
                 },
                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = scheme.onSurfaceVariant,
@@ -989,7 +981,7 @@ private fun EagleEyeTestDialog(
                     color = scheme.primary,
                 )
                 Text(
-                    text = "正在执行只读身份核验与补参探测（不会唤醒车机）…",
+                    text = "正在执行只读状态与权限检查（不唤醒车机、不推流）…",
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
                 )
@@ -1005,16 +997,15 @@ private fun EagleEyeTestDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "第一步将执行纯只读上下文与补参探测（v2）：",
+                    text = "将仅执行以下已知只读查询（0 副作用）：",
                     style = MaterialTheme.typography.labelMedium,
                     color = scheme.onSurface,
                 )
                 Text(
-                    text = "0) 只读拉取 TSP 用户档案 / 绑车数据 / 哨兵与 RNC 状态\n" +
-                        "1) 补齐 tuserId（Body 与 Header 对照）探测 room/apply\n" +
-                        "2) 补齐 tuserId / TuserID 探测 sbx/box/detail\n" +
-                        "3) getPermissions 权限树筛选\n" +
-                        "报告自动隐藏真实 VIN、用户 ID 及流地址中的 token / sig / key。",
+                    text = "1) getPermissions（筛选千里眼/影像/哨兵权限节点）\n" +
+                        "2) /asd/v1/sub/sentinel 与 /ast/v1/rnc/status（三代只读状态）\n" +
+                        "3) /ast/v1/sbx/box/detail（三代哨兵盒只读详情）\n" +
+                        "报告自动隐藏真实 VIN、用户 ID 及敏感字段；绝不唤醒或推流。",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
@@ -1064,7 +1055,7 @@ private fun EagleEyeTestDialog(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = "脱敏探测日志（可直接复制发送排查）",
+                    text = "脱敏只读报告（可直接复制发送排查）",
                     style = MaterialTheme.typography.labelMedium,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1084,19 +1075,10 @@ private fun EagleEyeTestDialog(
             FilledTonalButton(
                 onClick = {
                     RuiHaptics.click(view)
-                    val fullText = buildString {
-                        append(currentReport.reportText)
-                        if (ctrlLogs.isNotEmpty()) {
-                            appendLine()
-                            appendLine()
-                            appendLine("=== 第三步推流测试回执 ===")
-                            ctrlLogs.forEach { appendLine(it) }
-                        }
-                    }.trimEnd()
                     runCatching {
                         val cm = context.getSystemService(ClipboardManager::class.java)
                         checkNotNull(cm) { "clipboard unavailable" }
-                        cm.setPrimaryClip(ClipData.newPlainText("西瓜千里眼探测报告", fullText))
+                        cm.setPrimaryClip(ClipData.newPlainText("西瓜千里眼只读报告", currentReport.reportText))
                     }.onSuccess {
                         feedback = "已复制脱敏报告，可直接粘贴发送"
                         feedbackIsError = false
@@ -1105,7 +1087,7 @@ private fun EagleEyeTestDialog(
                         feedbackIsError = true
                     }
                 },
-                enabled = !busy,
+                enabled = !probing,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp),
@@ -1118,148 +1100,6 @@ private fun EagleEyeTestDialog(
                     maxLines = 1,
                     softWrap = false,
                 )
-            }
-
-            if (currentReport.verdict == EagleEyeVerdict.Ready && uiState.isLoggedIn && !uiState.isDemoMode) {
-                val lowBatteryBlocked = socPercent != null && socPercent <= 25
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(RuiRadius.md))
-                        .background(scheme.surfaceContainerLow)
-                        .border(0.75.dp, scheme.outlineVariant.copy(alpha = 0.35f), RoundedCornerShape(RuiRadius.md))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "第三步 · 车端唤醒推流测试",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = scheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = if (lowBatteryBlocked) {
-                            "当前电量 ${socPercent}%，需电量 > 25% 才允许测试唤醒推流。"
-                        } else {
-                            "请确认车辆停在安全位置、电量 > 25%、4G 信号正常；测完请立刻点击「立即关闭」。"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (lowBatteryBlocked) scheme.error else scheme.onSurfaceVariant,
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        FilledTonalButton(
-                            onClick = {
-                                if (busy || lowBatteryBlocked) return@FilledTonalButton
-                                RuiHaptics.click(view)
-                                scope.launch {
-                                    controlling = true
-                                    uncertainTicket = null
-                                    feedback = null
-                                    feedbackIsError = false
-                                    uncertainTicket = repository.runEagleEyeStreamControl(
-                                        turnOn = true,
-                                        roomId = currentReport.roomId,
-                                    ) { line ->
-                                        scope.launch { ctrlLogs.add(line) }
-                                    }
-                                    controlling = false
-                                }
-                            },
-                            enabled = !busy && !lowBatteryBlocked,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shapes = ButtonDefaults.shapes(),
-                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-                        ) {
-                            Text(
-                                text = "开启推流",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                        FilledTonalButton(
-                            onClick = {
-                                if (busy) return@FilledTonalButton
-                                RuiHaptics.click(view)
-                                scope.launch {
-                                    controlling = true
-                                    uncertainTicket = null
-                                    feedback = null
-                                    feedbackIsError = false
-                                    uncertainTicket = repository.runEagleEyeStreamControl(
-                                        turnOn = false,
-                                        roomId = null,
-                                    ) { line ->
-                                        scope.launch { ctrlLogs.add(line) }
-                                    }
-                                    controlling = false
-                                }
-                            },
-                            enabled = !busy,
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp),
-                            shapes = ButtonDefaults.shapes(),
-                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-                        ) {
-                            Text(
-                                text = "立即关闭",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-
-                    val pendingTicket = uncertainTicket
-                    if (pendingTicket != null) {
-                        FilledTonalButton(
-                            onClick = {
-                                if (busy) return@FilledTonalButton
-                                RuiHaptics.click(view)
-                                scope.launch {
-                                    controlling = true
-                                    repository.pollEagleEyeReceipt(pendingTicket) { line ->
-                                        scope.launch { ctrlLogs.add(line) }
-                                    }
-                                    controlling = false
-                                }
-                            },
-                            enabled = !busy,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp),
-                            shapes = ButtonDefaults.shapes(),
-                            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
-                        ) {
-                            Text(
-                                text = "仅查回执（不重发控车）",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-
-                    if (ctrlLogs.isNotEmpty()) {
-                        Text(
-                            text = ctrlLogs.joinToString("\n"),
-                            style = MaterialTheme.typography.bodySmall.copy(
-                                fontSize = 11.sp,
-                                lineHeight = 16.sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = scheme.onSurfaceVariant,
-                        )
-                    }
-                }
             }
         }
 

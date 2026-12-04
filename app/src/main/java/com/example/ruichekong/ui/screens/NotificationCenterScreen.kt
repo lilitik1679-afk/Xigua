@@ -234,7 +234,7 @@ fun NotificationCenterScreen(
         }
 
         val err = notifState.errorFor(selectedCategory)
-        if (!err.isNullOrBlank()) {
+        if (!err.isNullOrBlank() && currentItems.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -289,16 +289,30 @@ fun NotificationCenterScreen(
                 .fillMaxWidth(),
         ) {
             if (currentItems.isEmpty() && !notifState.isLoading) {
-                NotificationEmptyState(
-                    category = selectedCategory,
-                    onRefresh = {
-                        RuiHaptics.click(view)
-                        repository?.refreshNotifications(force = true)
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .navigationBarsPadding(),
-                )
+                if (!err.isNullOrBlank()) {
+                    NotificationErrorState(
+                        category = selectedCategory,
+                        errorMessage = err,
+                        onRetry = {
+                            RuiHaptics.click(view)
+                            repository?.refreshNotifications(force = true)
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding(),
+                    )
+                } else {
+                    NotificationEmptyState(
+                        category = selectedCategory,
+                        onRefresh = {
+                            RuiHaptics.click(view)
+                            repository?.refreshNotifications(force = true)
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .navigationBarsPadding(),
+                    )
+                }
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -321,9 +335,47 @@ fun NotificationCenterScreen(
                                 if (!item.isRead) {
                                     repository?.markNotificationRead(item)
                                 }
-                                inspectingItem = item.copy(isRead = true)
+                                inspectingItem = item
                             },
                         )
+                    }
+                    if (notifState.hasNextFor(selectedCategory)) {
+                        item(key = "loadMore_${selectedCategory.name}") {
+                            val loadingMore = notifState.loadingMoreCategory == selectedCategory
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        if (!loadingMore) {
+                                            RuiHaptics.click(view)
+                                            repository?.loadMoreNotifications(selectedCategory)
+                                        }
+                                    },
+                                    enabled = !loadingMore && !notifState.isLoading,
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                    shapes = ButtonDefaults.shapes(),
+                                    elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+                                ) {
+                                    if (loadingMore) {
+                                        LoadingIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            color = scheme.onSecondaryContainer,
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "加载更多",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            softWrap = false,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                     item(key = "navBottomSpacer") {
                         Spacer(modifier = Modifier.navigationBarsPadding())
@@ -515,6 +567,58 @@ private fun NotificationEmptyState(
             elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
         ) {
             Text("刷新查看", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun NotificationErrorState(
+    category: NotificationCategory,
+    errorMessage: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = modifier.padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .background(scheme.errorContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = RuiIcons.Bell,
+                contentDescription = null,
+                tint = scheme.onErrorContainer,
+                modifier = Modifier.size(24.dp),
+            )
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Text(
+            text = "${category.label}加载失败",
+            style = MaterialTheme.typography.titleSmall,
+            color = scheme.onSurface,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = errorMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(16.dp))
+        FilledTonalButton(
+            onClick = onRetry,
+            modifier = Modifier.heightIn(min = 44.dp),
+            shapes = ButtonDefaults.shapes(),
+            elevation = ButtonDefaults.filledTonalButtonElevation(0.dp, 0.dp, 0.dp, 0.dp),
+        ) {
+            Text("重新加载", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
         }
     }
 }

@@ -83,6 +83,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.chery.sdk.CacheMode
 import com.chery.sdk.CommandTicket
 import com.chery.sdk.ControlAction
 import com.chery.sdk.ControlEventType
@@ -293,18 +294,28 @@ fun CabinComfortBottomSheet(
                                 activeActionLabel = uiState.controlProgress.actionLabel,
                                 onSubmitClimate = { turnOn, tempC, minutes, frontDefrost, airPurify ->
                                     RuiHaptics.toggle(view, turnOn)
+                                    val customSupported = uiState.cabinCapabilities.supportsCustomClimateTemp
                                     repository?.executeControl(
-                                        action = ControlAction.Climate(
-                                            turnOn = turnOn,
-                                            temperatureC = tempC,
-                                            minutes = minutes,
-                                            frontDefrosting = frontDefrost,
-                                            airPurify = airPurify,
-                                        ),
-                                        actionLabel = if (turnOn) {
-                                            "开启空调 ${String.format(Locale.US, "%.1f", tempC)}°C"
+                                        action = if (customSupported) {
+                                            ControlAction.Climate(
+                                                turnOn = turnOn,
+                                                temperatureC = tempC,
+                                                minutes = minutes,
+                                                frontDefrosting = frontDefrost,
+                                                airPurify = airPurify,
+                                            )
                                         } else {
-                                            "关闭空调"
+                                            // 二代空调仅支持开关，严禁传自定义温度/时长/除霜/净化扩展项
+                                            ControlAction.Climate(
+                                                turnOn = turnOn,
+                                                temperatureC = 24.0,
+                                                minutes = 15,
+                                            )
+                                        },
+                                        actionLabel = when {
+                                            !turnOn -> "关闭空调"
+                                            customSupported -> "开启空调 ${String.format(Locale.US, "%.1f", tempC)}°C"
+                                            else -> "开启空调"
                                         },
                                     )
                                 },
@@ -368,6 +379,10 @@ fun CabinComfortBottomSheet(
                     onPollReceipt = { ticket ->
                         RuiHaptics.click(view)
                         repository?.pollUncertainReceipt(ticket)
+                    },
+                    onRefreshState = {
+                        RuiHaptics.click(view)
+                        repository?.refreshState(CacheMode.LIVE)
                     },
                     onDismiss = {
                         repository?.dismissControlBanner(uiState.controlProgress)
@@ -448,6 +463,7 @@ private fun CabinControlFeedbackStrip(
     progress: ControlProgressState,
     bannerMessage: String?,
     onPollReceipt: (CommandTicket) -> Unit,
+    onRefreshState: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -500,13 +516,26 @@ private fun CabinControlFeedbackStrip(
                 overflow = TextOverflow.Ellipsis,
             )
             val ticket = progress.ticket
-            if (progress.uncertain && ticket != null) {
+            if (progress.canQueryReceipt && ticket != null) {
                 TextButton(
                     onClick = { onPollReceipt(ticket) },
                     modifier = Modifier.heightIn(min = 36.dp),
                 ) {
                     Text(
                         text = "仅查回执",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            } else if (progress.uncertain) {
+                TextButton(
+                    onClick = onRefreshState,
+                    modifier = Modifier.heightIn(min = 36.dp),
+                ) {
+                    Text(
+                        text = "刷新车况",
                         style = MaterialTheme.typography.labelMedium,
                         color = contentColor,
                         maxLines = 1,
@@ -1114,68 +1143,86 @@ private fun CabinClimatePane(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // 温度步进主读数（轻点 0.5° / 按住连调）
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(22.dp, Alignment.CenterHorizontally),
-                ) {
-                    CabinTempStepButton(
-                        icon = RuiIcons.Minus,
-                        contentDescription = "降低温度",
-                        enabled = targetTemp > 16.0,
-                        onStep = {
-                            val next = (targetTemp - 0.5).coerceIn(16.0, 32.0)
-                            if (next != targetTemp) {
+                if (capabilities.supportsCustomClimateTemp) {
+                    // 温度步进主读数（轻点 0.5° / 按住连调）
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(22.dp, Alignment.CenterHorizontally),
+                    ) {
+                        CabinTempStepButton(
+                            icon = RuiIcons.Minus,
+                            contentDescription = "降低温度",
+                            enabled = targetTemp > 16.0,
+                            onStep = {
+                                val next = (targetTemp - 0.5).coerceIn(16.0, 32.0)
+                                if (next != targetTemp) {
+                                    RuiHaptics.tick(view)
+                                    targetTemp = next
+                                }
+                            },
+                        )
+                        Text(
+                            text = "${String.format(Locale.US, "%.1f", targetTemp)}°C",
+                            style = MaterialTheme.typography.displaySmall.copy(
+                                fontSize = 42.sp,
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = scheme.onSurface,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        CabinTempStepButton(
+                            icon = RuiIcons.Plus,
+                            contentDescription = "升高温度",
+                            enabled = targetTemp < 32.0,
+                            onStep = {
+                                val next = (targetTemp + 0.5).coerceIn(16.0, 32.0)
+                                if (next != targetTemp) {
+                                    RuiHaptics.tick(view)
+                                    targetTemp = next
+                                }
+                            },
+                        )
+                    }
+
+                    Slider(
+                        value = targetTemp.toFloat(),
+                        onValueChange = { raw ->
+                            val snapped = (raw * 2f).roundToInt() / 2.0
+                            if (abs(snapped - targetTemp) >= 0.25) {
                                 RuiHaptics.tick(view)
-                                targetTemp = next
+                                targetTemp = snapped.coerceIn(16.0, 32.0)
                             }
                         },
-                    )
-                    Text(
-                        text = "${String.format(Locale.US, "%.1f", targetTemp)}°C",
-                        style = MaterialTheme.typography.displaySmall.copy(
-                            fontSize = 42.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
+                        valueRange = 16f..32f,
+                        steps = 31,
+                        colors = SliderDefaults.colors(
+                            thumbColor = scheme.primary,
+                            activeTrackColor = scheme.primary,
+                            inactiveTrackColor = scheme.surfaceContainerHighest,
                         ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                    )
+                } else {
+                    Text(
+                        text = if (isAcOn) "空调已开启" else "空调已关闭",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Medium),
                         color = scheme.onSurface,
                         maxLines = 1,
                         softWrap = false,
                     )
-                    CabinTempStepButton(
-                        icon = RuiIcons.Plus,
-                        contentDescription = "升高温度",
-                        enabled = targetTemp < 32.0,
-                        onStep = {
-                            val next = (targetTemp + 0.5).coerceIn(16.0, 32.0)
-                            if (next != targetTemp) {
-                                RuiHaptics.tick(view)
-                                targetTemp = next
-                            }
-                        },
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "当前平台支持远程一键开关空调",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
-
-                Slider(
-                    value = targetTemp.toFloat(),
-                    onValueChange = { raw ->
-                        val snapped = (raw * 2f).roundToInt() / 2.0
-                        if (abs(snapped - targetTemp) >= 0.25) {
-                            RuiHaptics.tick(view)
-                            targetTemp = snapped.coerceIn(16.0, 32.0)
-                        }
-                    },
-                    valueRange = 16f..32f,
-                    steps = 31,
-                    colors = SliderDefaults.colors(
-                        thumbColor = scheme.primary,
-                        activeTrackColor = scheme.primary,
-                        inactiveTrackColor = scheme.surfaceContainerHighest,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                )
 
                 Image(
                     painter = painterResource(id = climateDrawable),
@@ -1187,20 +1234,22 @@ private fun CabinClimatePane(
                 )
             }
 
-            // 运行时长选择
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "运行时长",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-                RuiConnectedSelectorRow(
-                    options = durationLabels,
-                    selectedIndex = durationIdx,
-                    onSelect = { durationIdx = it },
-                )
+            if (capabilities.supportsCustomClimateTemp) {
+                // 运行时长选择
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "运行时长",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    RuiConnectedSelectorRow(
+                        options = durationLabels,
+                        selectedIndex = durationIdx,
+                        onSelect = { durationIdx = it },
+                    )
+                }
             }
 
             // 极速温控与除霜净化芯片（严格按本车能力显示）
@@ -1328,7 +1377,7 @@ private fun CabinClimatePane(
                 ) {
                     Text("关闭空调", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
                 }
-                if (hasPendingChange) {
+                if (capabilities.supportsCustomClimateTemp && hasPendingChange) {
                     Button(
                         onClick = {
                             onSubmitClimate(true, targetTemp, selectedDuration, frontDefrostDraft, airPurifyDraft)
@@ -1361,7 +1410,11 @@ private fun CabinClimatePane(
                     elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp, 0.dp, 0.dp),
                 ) {
                     Text(
-                        "开启空调 · ${String.format(Locale.US, "%.1f", targetTemp)}°C",
+                        if (capabilities.supportsCustomClimateTemp) {
+                            "开启空调 · ${String.format(Locale.US, "%.1f", targetTemp)}°C"
+                        } else {
+                            "开启空调"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         maxLines = 1,
                         softWrap = false,

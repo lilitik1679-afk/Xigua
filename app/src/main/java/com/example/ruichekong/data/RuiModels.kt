@@ -3,6 +3,7 @@ package com.example.ruichekong.data
 import androidx.compose.runtime.Immutable
 import com.chery.sdk.CapabilitySource
 import com.chery.sdk.CommandTicket
+import com.chery.sdk.ControlAction
 import com.chery.sdk.ControlEventType
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
@@ -593,6 +594,7 @@ data class CabinCapabilities(
     val airPurify: Boolean = false,
     val quickCool: Boolean = true,
     val quickHeat: Boolean = true,
+    val supportsCustomClimateTemp: Boolean = true,
     val knownFromVehicle: Boolean = false,
     val sourceLabel: String = "自动识别",
 ) {
@@ -886,18 +888,41 @@ fun resolveCabinCapabilities(
         return fromState || fromAir
     }
 
-    if (sdkAuthoritativeTree && sdkCapabilities != null) {
-        // 层级 1（SDK v1.5.0 权威权限树）：直接以 SDK VehicleCapabilities.seats 为基准，叠加官方数字 ID 节点与实车运行态
-        val sdkSeats = sdkCapabilities.seats
+    val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
+
+    if (sdkAuthoritativeTree) {
+        val sdkCaps = checkNotNull(sdkCapabilities)
+        // 层级 1（SDK v1.6.0 权威权限树）：优先以 sdkCapabilities.supports(具体动作) 为准，兼顾数字 ID 拒绝态与实车运行态
+        val useSupports = sdkCaps.remoteControl
         SeatPosition.entries.forEach { pos ->
-            if (sdkSeats.supportsHeating(pos.sdkPosition) && pos !in numericHeatDenied) {
+            val sdkHeatOk = if (useSupports) {
+                sdkCaps.supports(
+                    ControlAction.SeatThermal(pos.sdkPosition, SdkSeatThermalMode.HEATING, level = 1),
+                )
+            } else {
+                sdkCaps.seats.supportsHeating(pos.sdkPosition)
+            }
+            val sdkVentOk = if (useSupports) {
+                sdkCaps.supports(
+                    ControlAction.SeatThermal(pos.sdkPosition, SdkSeatThermalMode.VENTILATION, level = 1),
+                )
+            } else {
+                sdkCaps.seats.supportsVentilation(pos.sdkPosition)
+            }
+            if (sdkHeatOk && pos !in numericHeatDenied) {
                 heatFlags[pos] = true
+            } else if (pos !in numericHeatDenied && isLegacyV2 && pos != SeatPosition.Driver) {
+                heatFlags.remove(pos)
             }
-            if (sdkSeats.supportsVentilation(pos.sdkPosition) && pos !in numericVentDenied) {
+            if (sdkVentOk && pos !in numericVentDenied) {
                 ventFlags[pos] = true
+            } else if (pos !in numericVentDenied && isLegacyV2 && pos != SeatPosition.Driver) {
+                ventFlags.remove(pos)
             }
-            if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
-            if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+            if (!isLegacyV2 || pos == SeatPosition.Driver) {
+                if (isLiveActive(pos, SeatThermalMode.Heat)) heatFlags[pos] = true
+                if (isLiveActive(pos, SeatThermalMode.Vent)) ventFlags[pos] = true
+            }
         }
         seatSourceLabel = if (heatFlags.values.any { it } || ventFlags.values.any { it }) {
             "实车权限树"
@@ -938,9 +963,9 @@ fun resolveCabinCapabilities(
         val ventHasRearCenter = state != null &&
             (state.seatVentilating.containsKey("rear_mid") || state.seatVentilating.containsKey("rear_center"))
         val heatTemplateFlood = !isDemoMode && heatHasRearCenter &&
-            rearStateKeys.all { (state?.seatHeating?.get(it) ?: 0) <= 0 }
+            rearStateKeys.all { (state.seatHeating[it] ?: 0) <= 0 }
         val ventTemplateFlood = !isDemoMode && ventHasRearCenter &&
-            rearStateKeys.all { (state?.seatVentilating?.get(it) ?: 0) <= 0 }
+            rearStateKeys.all { (state.seatVentilating[it] ?: 0) <= 0 }
 
         val airHeatValid = airHints?.seatHeatPresent
             ?.filter { it != SeatPosition.RearCenter || isLiveActive(it, SeatThermalMode.Heat) }
@@ -1016,8 +1041,9 @@ fun resolveCabinCapabilities(
         }
     }
 
-    // 层级 3：应用单车座椅规格手动覆写（仅前排 / 前后四座 / 六座三排）
-    val seatCaps = buildMap {
+    // 层级 3：应用单车座椅规格手动覆写（仅前排 / 前后四座 / 六座三排）；
+    // 二代（platform=1）座椅协议无独立座位选择字段，严格只保留主驾，绝不提供未映射的副驾/后排入口。
+    val rawSeatCaps = buildMap {
         when (seatOverride) {
             SeatLayoutOverride.Auto -> {
                 SeatPosition.entries.forEach { pos ->
@@ -1078,6 +1104,11 @@ fun resolveCabinCapabilities(
             }
         }
     }
+    val seatCaps = if (isLegacyV2) {
+        rawSeatCaps.filterKeys { it == SeatPosition.Driver }
+    } else {
+        rawSeatCaps
+    }
 
     val knownFromVehicle = isDemoMode || state != null || hasPermissionsTree || airHints != null
 
@@ -1107,44 +1138,67 @@ fun resolveCabinCapabilities(
     }
 
     // 方向盘加热：权限树仅含只读 V_C_* 节点（如风云 A9L 39 节点）或为空时，保留实车已上报的 steeringHeatOn；
-    // 若 SDK v1.5.0 已判定权威权限树、或权限树已明确展开舒适控车节点且未包含方向盘、或单车运行期被 A00084 拒权，则自动隐藏。
-    val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
+    // 若 SDK v1.6.0 已判定权威权限树、或权限树已明确展开舒适控车节点且未包含方向盘、或单车运行期被 A00084/A08980 拒权，则自动隐藏。
     val permsDeclareExplicitComfort = sdkAuthoritativeTree || permsHaveExplicitCtlNodes || permsDeclareSeats || frontDefrostPerm || rearDefrostPerm
+    val sdkSupportsAction: (ControlAction) -> Boolean? = { action ->
+        if (!isDemoMode && sdkCapabilities != null && sdkCapabilities.remoteControl) {
+            sdkCapabilities.supports(action)
+        } else {
+            null
+        }
+    }
     val steeringDenied = seatOverride == SeatLayoutOverride.Auto &&
         STEERING_HEAT_DENIED_KEY in deniedSeatChannels &&
         state?.steeringHeatOn != true
     val steeringHeat = !steeringDenied && (
         steeringPerm ||
-            (sdkAuthoritativeTree && sdkCapabilities?.steeringWheelHeat == true) ||
+            (sdkAuthoritativeTree && (sdkSupportsAction(ControlAction.SteeringWheelHeat(turnOn = true)) ?: sdkCapabilities.steeringWheelHeat)) ||
             state?.steeringHeatOn == true ||
             airHints?.steeringHeatPresent == true ||
             (!permsDeclareExplicitComfort && state?.steeringHeatOn != null)
         )
     val frontDefrost = !isLegacyV2 && (
-        if (sdkAuthoritativeTree && sdkCapabilities != null) {
-            sdkCapabilities.frontDefrost || sdkCapabilities.frontWindshieldHeat || frontDefrostPerm || airHints?.frontDefrostPresent == true
+        if (sdkAuthoritativeTree) {
+            val caps = checkNotNull(sdkCapabilities)
+            (sdkSupportsAction(ControlAction.FrontWindshield(turnOn = true)) ?: (caps.frontDefrost || caps.frontWindshieldHeat)) ||
+                frontDefrostPerm || airHints?.frontDefrostPresent == true
         } else {
             frontDefrostPerm || state?.frontDefrostOn != null || airHints?.frontDefrostPresent == true || !permsHaveExplicitCtlNodes
         }
         )
     val rearDefrost = !isLegacyV2 && (
-        if (sdkAuthoritativeTree && sdkCapabilities != null) {
-            sdkCapabilities.rearDefrost || rearDefrostPerm || airHints?.rearDefrostPresent == true
+        if (sdkAuthoritativeTree) {
+            val caps = checkNotNull(sdkCapabilities)
+            (sdkSupportsAction(ControlAction.RearWindowDefrost(turnOn = true)) ?: caps.rearDefrost) ||
+                rearDefrostPerm || airHints?.rearDefrostPresent == true
         } else {
             rearDefrostPerm || state?.rearDefrostOn != null || airHints?.rearDefrostPresent == true || !permsHaveExplicitCtlNodes
         }
         )
-    val airPurify = (sdkAuthoritativeTree && sdkCapabilities?.airPurify == true) ||
-        airPurifyPerm ||
-        airHints?.airPurifyPresent == true ||
-        isDemoMode
+    val airPurify = !isLegacyV2 && (
+        (sdkAuthoritativeTree && checkNotNull(sdkCapabilities).airPurify) ||
+            airPurifyPerm ||
+            airHints?.airPurifyPresent == true ||
+            isDemoMode
+        )
     val quickCool = !isLegacyV2 && (
         isDemoMode ||
-            (if (sdkAuthoritativeTree && sdkCapabilities != null) sdkCapabilities.quickCool else (quickCoolPerm || !permsHaveExplicitCtlNodes))
+            (if (sdkAuthoritativeTree) {
+                sdkSupportsAction(ControlAction.QuickCool(turnOn = true)) ?: checkNotNull(sdkCapabilities).quickCool
+            } else {
+                quickCoolPerm || !permsHaveExplicitCtlNodes
+            })
         )
     val quickHeat = isDemoMode || (
-        if (sdkAuthoritativeTree && sdkCapabilities != null) sdkCapabilities.quickHeat
-        else (quickHeatPerm || (!isLegacyV2 && !permsHaveExplicitCtlNodes))
+        if (sdkAuthoritativeTree) {
+            sdkSupportsAction(ControlAction.QuickHeat(turnOn = true)) ?: checkNotNull(sdkCapabilities).quickHeat
+        } else {
+            quickHeatPerm || (!isLegacyV2 && !permsHaveExplicitCtlNodes)
+        }
+        )
+    val supportsCustomClimateTemp = isDemoMode || (
+        sdkSupportsAction(ControlAction.Climate(turnOn = true, temperatureC = 22.0, minutes = 10))
+            ?: !isLegacyV2
         )
 
     return CabinCapabilities(
@@ -1155,6 +1209,7 @@ fun resolveCabinCapabilities(
         airPurify = airPurify,
         quickCool = quickCool,
         quickHeat = quickHeat,
+        supportsCustomClimateTemp = supportsCustomClimateTemp,
         knownFromVehicle = knownFromVehicle,
         sourceLabel = seatSourceLabel,
     )
@@ -1247,6 +1302,7 @@ data class VehicleControlCapabilities(
     val findCar: Boolean = true,
     val windows: Boolean = true,
     val windowVent: Boolean = true,
+    val windowOpen: Boolean = true,
     val engineStart: Boolean = false,
     val steeringHeat: Boolean = false,
     val sentinel: Boolean = false,
@@ -1588,9 +1644,21 @@ fun resolveVehicleControlCapabilities(
 
     if (!isDemoMode && sdkCapabilities != null && sdkCapabilities.source == CapabilitySource.PERMISSION_TREE) {
         val trustTelemetryForOptional = powertrain != PowertrainType.ICE
-        val hasWindows = sdkCapabilities.windowControl || hasWindowsData
+        val useSupports = sdkCapabilities.remoteControl
+        fun sdkOk(action: ControlAction, flag: Boolean): Boolean =
+            if (useSupports) sdkCapabilities.supports(action) else flag
+
+        val hasWindows = sdkOk(ControlAction.WindowClose, sdkCapabilities.windowControl) || hasWindowsData
+        val hasWindowVent = sdkOk(ControlAction.WindowVent, sdkCapabilities.windowVent) || hasWindows
+        val hasWindowOpen = !isLegacyV2 && (
+            if (useSupports) {
+                sdkCapabilities.supports(ControlAction.WindowOpen) || (hasWindowsData && sdkCapabilities.supports(ControlAction.WindowClose))
+            } else {
+                hasWindows
+            }
+            )
         val hasCharge = powertrain != PowertrainType.ICE && (
-            sdkCapabilities.chargeStartStop ||
+            sdkOk(ControlAction.ChargeStartStop(start = true), sdkCapabilities.chargeStartStop) ||
                 chargePerm ||
                 state?.isCharging == true ||
                 state?.acGunConnected == true ||
@@ -1599,24 +1667,26 @@ fun resolveVehicleControlCapabilities(
                 (state?.packVoltageV ?: 0.0) > 50.0
             )
         return VehicleControlCapabilities(
-            lock = sdkCapabilities.lock || lockPerm || state?.doorLocked != null,
-            climate = sdkCapabilities.climate || climatePerm || state?.acOn != null,
-            tailgate = sdkCapabilities.tailgate || tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
-            findCar = sdkCapabilities.findCar || findCarPerm || sdkCapabilities.lock || lockPerm,
+            lock = sdkOk(ControlAction.Lock, sdkCapabilities.lock) || lockPerm || state?.doorLocked != null,
+            climate = sdkOk(ControlAction.Climate(turnOn = true), sdkCapabilities.climate) || climatePerm || state?.acOn != null,
+            tailgate = sdkOk(ControlAction.TailgateOpen, sdkCapabilities.tailgate) || tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
+            findCar = sdkOk(ControlAction.FindCar(), sdkCapabilities.findCar) || findCarPerm || sdkCapabilities.lock || lockPerm,
             windows = hasWindows,
-            windowVent = sdkCapabilities.windowVent || hasWindows,
+            windowVent = hasWindowVent,
+            windowOpen = hasWindowOpen,
             engineStart = powertrain != PowertrainType.BEV && (
-                sdkCapabilities.engineControl || engineStartPerm || (powertrain == PowertrainType.ICE && state?.engineRunning != null)
+                sdkOk(ControlAction.EngineStart(minutes = 15), sdkCapabilities.engineControl) ||
+                    engineStartPerm ||
+                    (powertrain == PowertrainType.ICE && state?.engineRunning != null)
                 ),
-            steeringHeat = sdkCapabilities.steeringWheelHeat || steeringPerm || state?.steeringHeatOn == true,
-            sentinel = if (isLegacyV2) {
-                sdkCapabilities.sentinelMode || sentinelPerm || state?.sentinelMode == true
-            } else {
-                sdkCapabilities.sentinelMode || sentinelPerm || state?.sentinelMode == true
-            },
+            steeringHeat = sdkOk(ControlAction.SteeringWheelHeat(turnOn = true), sdkCapabilities.steeringWheelHeat) ||
+                steeringPerm ||
+                state?.steeringHeatOn == true,
+            sentinel = sdkOk(ControlAction.SentinelMode(turnOn = true), sdkCapabilities.sentinelMode) ||
+                sentinelPerm ||
+                state?.sentinelMode == true,
             frontDefrost = !isLegacyV2 && (
-                sdkCapabilities.frontDefrost ||
-                    sdkCapabilities.frontWindshieldHeat ||
+                sdkOk(ControlAction.FrontWindshield(turnOn = true), sdkCapabilities.frontDefrost || sdkCapabilities.frontWindshieldHeat) ||
                     frontDefrostPerm ||
                     state?.frontDefrostOn == true
                 ),
@@ -1645,6 +1715,7 @@ fun resolveVehicleControlCapabilities(
             findCar = findCarPerm || lockPerm,
             windows = hasWindows,
             windowVent = hasWindows,
+            windowOpen = !isLegacyV2 && hasWindows,
             engineStart = powertrain != PowertrainType.BEV && (
                 engineStartPerm || (powertrain == PowertrainType.ICE && state?.engineRunning != null)
                 ),
@@ -1660,14 +1731,16 @@ fun resolveVehicleControlCapabilities(
         )
     }
 
-    // 演示模式、权限树为空或权限树编码未完整命中时的安全推断：基础项可用，选装硬件严格按车况与动力决定
+    // 演示模式、权限树为空或权限树读取失败时的安全推断：基础项可用，选装硬件与代际边界严格按车况与平台决定
+    val fallbackWindows = isDemoMode || state == null || windowPerm || hasWindowsData
     return VehicleControlCapabilities(
         lock = true,
         climate = true,
         tailgate = true,
         findCar = true,
-        windows = isDemoMode || state == null || windowPerm || hasWindowsData,
-        windowVent = isDemoMode || state == null || windowPerm || hasWindowsData,
+        windows = fallbackWindows,
+        windowVent = fallbackWindows,
+        windowOpen = !isLegacyV2 && fallbackWindows,
         engineStart = powertrain != PowertrainType.BEV && (
             engineStartPerm || (powertrain == PowertrainType.ICE && (isDemoMode || state == null || state.engineRunning != null))
             ),
@@ -1934,6 +2007,7 @@ data class ControlProgressState(
     val uncertain: Boolean = false,
     val inProgress: Boolean = false,
 ) {
+    val canQueryReceipt: Boolean get() = uncertain && ticket?.canQueryReceipt == true
     val isVisible: Boolean get() = actionLabel.isNotBlank() && (inProgress || message.isNotBlank() || uncertain)
 }
 

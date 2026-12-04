@@ -1,6 +1,7 @@
 package com.example.ruichekong.data
 
 import androidx.compose.runtime.Immutable
+import com.chery.sdk.MessagePage
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -37,9 +38,13 @@ data class NotificationCenterState(
     val tspUnreadCount: Int = 0,
     val inboxUnreadCount: Int = 0,
     val isLoading: Boolean = false,
+    val loadingMoreCategory: NotificationCategory? = null,
     val lastLoadedAtMs: Long = 0L,
     val errorMessage: String? = null,
     val categoryErrors: Map<NotificationCategory, String> = emptyMap(),
+    val pageByCategory: Map<NotificationCategory, Int> = emptyMap(),
+    val hasNextByCategory: Map<NotificationCategory, Boolean> = emptyMap(),
+    val loadedCategories: Set<NotificationCategory> = emptySet(),
     val vehicleAlerts: List<RuiNotificationItem> = emptyList(),
     val inboxMessages: List<RuiNotificationItem> = emptyList(),
     val operateRecords: List<RuiNotificationItem> = emptyList(),
@@ -51,6 +56,162 @@ data class NotificationCenterState(
     }
 
     fun errorFor(category: NotificationCategory): String? = categoryErrors[category] ?: errorMessage
+
+    fun pageFor(category: NotificationCategory): Int = pageByCategory[category] ?: 1
+
+    fun hasNextFor(category: NotificationCategory): Boolean = hasNextByCategory[category] == true
+}
+
+internal data class NotificationPageSlice(
+    val items: List<RuiNotificationItem>,
+    val pageNum: Int,
+    val hasNext: Boolean,
+)
+
+/**
+ * 将 SDK 1.6.0 [MessagePage] 转换为脱敏后的宿主通知列表与分页状态。
+ */
+internal fun mapSdkMessagePage(
+    page: MessagePage,
+    category: NotificationCategory,
+): NotificationPageSlice {
+    val defaultTitle = when (category) {
+        NotificationCategory.VehicleAlert -> "车辆提醒"
+        NotificationCategory.Inbox -> "官方通知"
+        NotificationCategory.OperateLog -> "远程控车"
+    }
+    val items = page.items.mapIndexed { idx, msg ->
+        val cleanTitle = redactNotificationPii(msg.title ?: msg.content ?: defaultTitle)
+        val cleanContent = redactNotificationPii(msg.content ?: msg.title ?: defaultTitle)
+        val rawId = msg.id?.trim().orEmpty()
+        val effectiveId = rawId.ifEmpty { "${category.name.lowercase(Locale.ROOT)}_p${page.pageNum}_$idx" }
+        RuiNotificationItem(
+            id = effectiveId,
+            category = category,
+            title = cleanTitle.ifBlank { defaultTitle },
+            content = cleanContent,
+            timeText = formatNotificationTime(msg.time),
+            isRead = msg.read ?: true,
+            statusTag = null,
+            canMarkRead = category == NotificationCategory.Inbox && rawId.isNotEmpty(),
+        )
+    }
+    return NotificationPageSlice(
+        items = items,
+        pageNum = page.pageNum,
+        hasNext = page.hasNext,
+    )
+}
+
+internal fun hasNextFromPagedPayload(
+    payload: Any?,
+    itemCount: Int,
+    pageNum: Int,
+    pageSize: Int,
+): Boolean {
+    if (itemCount <= 0 || pageSize <= 0) return false
+    val map = payload as? Map<*, *>
+    val total = (map?.get("total") ?: map?.get("totalCount") ?: map?.get("count"))
+        ?.toString()
+        ?.trim()
+        ?.toLongOrNull()
+        ?.takeIf { it >= 0L }
+    if (total != null) {
+        return pageNum.toLong() * pageSize < total
+    }
+    return itemCount >= pageSize
+}
+
+/**
+ * 合并单分类分页拉取结果：
+ * - 成功且为空：更新为空列表并清除该类错误，明确区分「成功为空」；
+ * - 失败：保留该类已有数据并写入该类错误，绝不覆盖为空或显示成「暂无消息」。
+ */
+internal fun mergeNotificationCategoryResult(
+    current: NotificationCenterState,
+    category: NotificationCategory,
+    result: Result<NotificationPageSlice>,
+    append: Boolean,
+    errorFormatter: (Throwable) -> String,
+): NotificationCenterState {
+    return result.fold(
+        onSuccess = { slice ->
+            val mergedItems = if (append) {
+                (current.itemsFor(category) + slice.items).distinctBy { it.id }
+            } else {
+                slice.items
+            }
+            val nextErrors = current.categoryErrors - category
+            val nextPages = current.pageByCategory + (category to slice.pageNum)
+            val nextHasNext = current.hasNextByCategory + (category to slice.hasNext)
+            val nextLoaded = current.loadedCategories + category
+            when (category) {
+                NotificationCategory.VehicleAlert -> current.copy(
+                    vehicleAlerts = mergedItems,
+                    categoryErrors = nextErrors,
+                    pageByCategory = nextPages,
+                    hasNextByCategory = nextHasNext,
+                    loadedCategories = nextLoaded,
+                )
+                NotificationCategory.Inbox -> current.copy(
+                    inboxMessages = mergedItems,
+                    categoryErrors = nextErrors,
+                    pageByCategory = nextPages,
+                    hasNextByCategory = nextHasNext,
+                    loadedCategories = nextLoaded,
+                )
+                NotificationCategory.OperateLog -> current.copy(
+                    operateRecords = mergedItems,
+                    categoryErrors = nextErrors,
+                    pageByCategory = nextPages,
+                    hasNextByCategory = nextHasNext,
+                    loadedCategories = nextLoaded,
+                )
+            }
+        },
+        onFailure = { err ->
+            current.copy(
+                categoryErrors = current.categoryErrors + (category to errorFormatter(err)),
+            )
+        },
+    )
+}
+
+/**
+ * 仅在服务端明确确认标记已读成功后更新本地已读态与未读计数；失败时保持原未读态并记录该类错误，绝不假报成功。
+ */
+internal fun applyMarkReadOutcome(
+    current: NotificationCenterState,
+    item: RuiNotificationItem,
+    result: Result<Any?>,
+    errorFormatter: (Throwable) -> String,
+): NotificationCenterState {
+    val err = result.exceptionOrNull()
+    if (err != null) {
+        return current.copy(
+            categoryErrors = current.categoryErrors + (item.category to "标记已读失败：${errorFormatter(err)}"),
+        )
+    }
+    val nextAlerts = if (item.category == NotificationCategory.VehicleAlert) {
+        current.vehicleAlerts.map { if (it.id == item.id) it.copy(isRead = true) else it }
+    } else current.vehicleAlerts
+    val nextInbox = if (item.category == NotificationCategory.Inbox) {
+        current.inboxMessages.map { if (it.id == item.id) it.copy(isRead = true) else it }
+    } else current.inboxMessages
+    val nextTspU = if (item.category == NotificationCategory.VehicleAlert) {
+        (current.tspUnreadCount - 1).coerceAtLeast(0)
+    } else current.tspUnreadCount
+    val nextInboxU = if (item.category == NotificationCategory.Inbox) {
+        (current.inboxUnreadCount - 1).coerceAtLeast(0)
+    } else current.inboxUnreadCount
+    return current.copy(
+        vehicleAlerts = nextAlerts,
+        inboxMessages = nextInbox,
+        tspUnreadCount = nextTspU,
+        inboxUnreadCount = nextInboxU,
+        unreadCount = (nextTspU + nextInboxU).coerceAtLeast(0),
+        categoryErrors = current.categoryErrors - item.category,
+    )
 }
 
 /**

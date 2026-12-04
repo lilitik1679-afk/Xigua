@@ -19,8 +19,10 @@ import com.chery.sdk.CommandUncertainException
 import com.chery.sdk.ControlAction
 import com.chery.sdk.ControlEventType
 import com.chery.sdk.DeviceBindRequiredException
+import com.chery.sdk.MessageFolder
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
+import com.chery.sdk.ProtocolFormatException
 import com.chery.sdk.RateLimitException
 import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
 import com.chery.sdk.TransportException
@@ -28,7 +30,6 @@ import com.chery.sdk.UnsupportedPlatformException
 import com.chery.sdk.VehicleInfo
 import com.chery.sdk.VehicleState
 import com.chery.sdk.crypto.CheryCrypto
-import com.chery.sdk.json.StrictJson
 import com.example.ruichekong.ui.components.RuiCarBitmapCache
 import com.example.ruichekong.ui.components.isIgnoringBatteryOptimizations
 import com.example.ruichekong.widget.RuiCarWidgetUpdater
@@ -55,16 +56,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.ConnectionPool
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONException
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /**
  * 全局统一车控数据仓库：
@@ -88,37 +83,11 @@ class VehicleRepository(
     val notifications: StateFlow<NotificationCenterState> = _notifications.asStateFlow()
 
     private val accountClient by lazy { CheryAccountClient(cherySdk.config.bffBase) }
-    private val consumerMessageClient by lazy {
-        CheryMessageClient(
-            baseUrl = OFFICIAL_CONSUMER_BFF_BASE,
-            bodyKeyBytes = cherySdk.config.bodyKeyBytes(),
-            appVersion = cherySdk.config.appVersion,
-            appVersionCode = cherySdk.config.appVersionCode,
-        )
-    }
-    private val sappMessageClient by lazy {
-        CheryMessageClient(
-            baseUrl = cherySdk.config.bffBase,
-            bodyKeyBytes = cherySdk.config.bodyKeyBytes(),
-            appVersion = cherySdk.config.appVersion,
-            appVersionCode = cherySdk.config.appVersionCode,
-        )
-    }
-    private val eagleEyeProbeHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(2, 1, TimeUnit.MINUTES))
-            .retryOnConnectionFailure(false)
-            .build()
-    }
     private val profileMutex = Mutex()
     private val notificationMutex = Mutex()
     private var profileRevision = -1L
     private var nextProfileReadAt = 0L
     private var lastUnreadCheckAtMs = 0L
-    private val preferredMessageModeByPath = ConcurrentHashMap<String, String>()
 
     // 接单、标记忙碌和处理回执在同一串行调度器上；等待网络时仍可处理后续点击。
     private val controlDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -492,7 +461,10 @@ class VehicleRepository(
         appScope.launch {
             val settings = preferencesStore.loadSettings()
             val session = cherySdk.session
-            val loggedIn = session.hasNtspSdk || session.hasZhiyun
+            val loggedIn = session.hasNtspSdk ||
+                session.appAccessToken.isNotBlank() ||
+                session.refreshToken.isNotBlank() ||
+                session.hasZhiyun
 
             if (loggedIn) {
                 val cachedVehicle = preferencesStore.loadSelectedVehicle()
@@ -836,7 +808,6 @@ class VehicleRepository(
                 probedLegacyV2PermsVinKeys.clear()
                 probedAirStatusVinKeys.clear()
                 airHintsByVin.clear()
-                preferredMessageModeByPath.clear()
                 lastUnreadCheckAtMs = 0L
                 _notifications.value = NotificationCenterState()
                 activeControlJob?.cancelAndJoin()
@@ -1027,19 +998,100 @@ class VehicleRepository(
             probeZhiyunUserInfoAsync(target)
             diagnosticLogger.info(
                 "SYNC",
-                "getDashboard start mode=${mode.name} ${describeVehicleForLog(target)} includeLoc=${_uiState.value.settings.includeLocation}",
+                "getVehicleOverview start mode=${mode.name} ${describeVehicleForLog(target)} includeLoc=${_uiState.value.settings.includeLocation}",
             )
 
             val settings = _uiState.value.settings
-            val dash = cherySdk.getDashboard(
+            val overview = cherySdk.getVehicleOverview(
                 vin = target.vin,
                 mode = mode,
                 includeLocation = settings.includeLocation,
-                includePermissions = target.platform == PlatformKind.NTSP_V3 || target.platform == PlatformKind.LEGACY_TSP_V2,
+                includePermissions = target.platform == PlatformKind.NTSP_V3 ||
+                    target.platform == PlatformKind.LEGACY_TSP_V2 ||
+                    target.platform == PlatformKind.ZHIYUN_V0300,
                 includeExtensions = emptyList(),
             )
-            var state = sanitizeVehicleState(dash.state)
-            // 若 rtData 未携带定位坐标但已开启定位预览，依次尝试奇瑞两个只读定位接口兜底（纯内存，绝不落盘）
+            val stateErr = overview.errors["state"]
+            val permsErr = overview.errors["permissions"]
+            val curSnap = _uiState.value
+            val sameVehicle = curSnap.selectedVehicle?.vinKey == target.vinKey
+            // 权限读取失败（overview.permissions == null）绝不当成“已确认无权限”：保留同车已有权限树，不覆盖磁盘缓存
+            val permsFetched = overview.permissions != null
+            val keepExistingPerms = sameVehicle &&
+                curSnap.permissions.isNotEmpty() &&
+                (
+                    !permsFetched ||
+                        (overview.permissions.isNullOrEmpty() && target.platform == PlatformKind.LEGACY_TSP_V2) ||
+                        (overview.permissions.isNullOrEmpty() && target.platform == PlatformKind.ZHIYUN_V0300)
+                    )
+            val effectivePermissions = if (keepExistingPerms) curSnap.permissions else overview.permissions.orEmpty()
+
+            if (overview.state == null) {
+                val effectiveErr = stateErr ?: IllegalStateException("车况读取失败")
+                val fallbackState = if (sameVehicle) curSnap.vehicleState else null
+                val fallbackSdkCaps = if (permsFetched || fallbackState != null) {
+                    if (keepExistingPerms) {
+                        cherySdk.resolveCapabilities(target, effectivePermissions, fallbackState)
+                    } else {
+                        overview.capabilities ?: cherySdk.resolveCapabilities(target, effectivePermissions, fallbackState)
+                    }
+                } else {
+                    if (sameVehicle) curSnap.sdkCapabilities else null
+                }
+                val fallbackPt = fallbackState?.let { detectPowertrain(it, effectivePermissions, target) }
+                    ?: inferPowertrainHintFromVehicle(target, curSnap.powertrain)
+                val fallbackControlCaps = resolveVehicleControlCapabilities(
+                    state = fallbackState,
+                    permissions = effectivePermissions,
+                    powertrain = fallbackPt,
+                    isDemoMode = false,
+                    vehiclePlatform = target.platform,
+                    sdkCapabilities = fallbackSdkCaps,
+                )
+                val isLegacyAuthMissing = effectiveErr.message?.contains("attachLegacyV2Capture") == true
+                val message = when {
+                    effectiveErr is RateLimitException -> "刷新过于频繁，请稍后再试"
+                    isLegacyAuthMissing -> "二代平台凭证缺失，请在「我的」重新使用奇瑞账号登录"
+                    effectiveErr is AuthExpiredException -> "登录已过期，请在「我的」重新登录"
+                    effectiveErr is TransportException -> "奇瑞云端响应超时，请切换网络或稍后下拉重试"
+                    else -> "暂时无法刷新车况，请稍后再试"
+                }
+                diagnosticLogger.warn(
+                    "SYNC",
+                    "getVehicleOverview partial/state-failed vin=${target.vinMasked} permsFetched=$permsFetched perms=${effectivePermissions.size} err=${RuiLogSanitizer.describeThrowable(effectiveErr)}",
+                )
+                _uiState.update {
+                    it.copy(
+                        isRefreshing = false,
+                        vehicles = vehicles,
+                        selectedVehicle = target,
+                        permissions = effectivePermissions,
+                        sdkCapabilities = fallbackSdkCaps,
+                        powertrain = fallbackPt,
+                        controlCapabilities = fallbackControlCaps,
+                        cabinCapabilities = resolveCabinCapabilities(
+                            state = fallbackState,
+                            permissions = effectivePermissions,
+                            isDemoMode = false,
+                            seatOverride = settings.seatLayoutOverrides[target.vinKey] ?: SeatLayoutOverride.Auto,
+                            vehiclePlatform = target.platform,
+                            airHints = airHintsByVin[target.vinKey],
+                            deniedSeatChannels = settings.deniedSeatChannels[target.vinKey].orEmpty(),
+                            sdkCapabilities = fallbackSdkCaps,
+                        ),
+                        rateLimitRemainingSec = (effectiveErr as? RateLimitException)?.retryAfterMs?.div(1000L)
+                            ?: it.rateLimitRemainingSec,
+                        bannerMessage = message,
+                    )
+                }
+                if (permsFetched && !keepExistingPerms) {
+                    preferencesStore.saveLastPermissions(effectivePermissions)
+                }
+                return message
+            }
+
+            var state = sanitizeVehicleState(overview.state!!)
+            // 若 rtData 未携带定位坐标但已开启定位预览，仅调用只读定位快照兜底（不触发 /asc/v1/vc/vehicleLocation 主动唤醒）
             if (settings.includeLocation &&
                 target.platform == PlatformKind.NTSP_V3 &&
                 state.gcj02Lat == null &&
@@ -1047,10 +1099,6 @@ class VehicleRepository(
             ) {
                 val locPair = runCatching {
                     extractCoordsFromLocationPayload(cherySdk.getLocationSnapshot(target.vin).first)
-                }.getOrNull() ?: runCatching {
-                    extractCoordsFromLocationPayload(
-                        cherySdk.queryReadonly("/asc/v1/vc/vehicleLocation", target.vin).first,
-                    )
                 }.getOrNull()
                 if (locPair != null) {
                     state = state.copy(gcj02Lat = locPair.first, gcj02Lon = locPair.second)
@@ -1071,7 +1119,6 @@ class VehicleRepository(
             } else if (!settings.includeLocation) {
                 state = state.copy(gcj02Lat = null, gcj02Lon = null, wgs84Lat = null, wgs84Lon = null)
             }
-            val curSnap = _uiState.value
             val rawModelCandidate = extractBestModelNameFromDetailPayload(state.rawRedacted)
             var latestTarget = curSnap.selectedVehicle?.takeIf {
                 it.vinKey == target.vinKey && shouldUpgradeVehicleModelName(target.vehicleName, it.vehicleName)
@@ -1081,21 +1128,11 @@ class VehicleRepository(
                 preferencesStore.saveSelectedVehicle(latestTarget)
                 preloadVehicleArtwork(latestTarget, settings)
             }
-            // 1) 新平台若本次权限树临时报错返回空，保留同车辆已有权限树；
-            // 2) 智云车辆保留已解析的 969 权限树；
-            // 3) 二代雄狮若 SDK 内置权限解析返回空，保留本仓库递归解析的 permissionList 权限树。
-            val keepExistingPerms = curSnap.selectedVehicle?.vinKey == latestTarget.vinKey &&
-                curSnap.permissions.isNotEmpty() &&
-                (
-                    (dash.permissions.isEmpty() && (dash.errors.containsKey("permissions") || latestTarget.platform == PlatformKind.LEGACY_TSP_V2)) ||
-                        latestTarget.platform == PlatformKind.ZHIYUN_V0300
-                    )
-            val effectivePermissions = if (keepExistingPerms) curSnap.permissions else dash.permissions
-            // 直接消费 SDK v1.5.0 getDashboard 内置能力矩阵（零额外 RTT）；若保留了旧权限树则即时离线重算对齐
+            // 直接消费 SDK v1.6.0 getVehicleOverview 内置能力矩阵（零额外 RTT）；若保留了旧权限树则即时离线重算对齐
             val sdkCaps = if (keepExistingPerms) {
                 cherySdk.resolveCapabilities(latestTarget, effectivePermissions, state)
             } else {
-                dash.capabilities ?: cherySdk.resolveCapabilities(latestTarget, effectivePermissions, state)
+                overview.capabilities ?: cherySdk.resolveCapabilities(latestTarget, effectivePermissions, state)
             }
             val pt = detectPowertrain(state, effectivePermissions, latestTarget)
             val controlCaps = resolveVehicleControlCapabilities(
@@ -1139,10 +1176,12 @@ class VehicleRepository(
                     controlCapabilities = controlCaps,
                 )
             }
-            if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && effectivePermissions.isEmpty()) {
+            if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && !permsFetched && effectivePermissions.isEmpty()) {
                 probeLegacyV2PermissionsAsync(latestTarget)
             }
-            preferencesStore.saveLastPermissions(effectivePermissions)
+            if (permsFetched || !keepExistingPerms) {
+                preferencesStore.saveLastPermissions(effectivePermissions)
+            }
             preferencesStore.saveLastVehicleState(
                 latestTarget,
                 state,
@@ -1150,9 +1189,10 @@ class VehicleRepository(
                 isDemo = false,
                 permissions = effectivePermissions,
             )
+            val errorMapSummary = overview.errors.mapValues { (_, err) -> RuiLogSanitizer.describeThrowable(err) }
             diagnosticLogger.info(
                 "SYNC",
-                "getDashboard ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} dashErr=${RuiLogSanitizer.sanitizePayload(dash.errors, maxChars = 400)}",
+                "getVehicleOverview ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} permsFetched=$permsFetched permsErr=${permsErr?.javaClass?.simpleName ?: "ok"} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} overviewErr=${RuiLogSanitizer.sanitizePayload(errorMapSummary, maxChars = 400)}",
             )
             diagnosticLogger.info(
                 "SDK_CAPS",
@@ -1398,7 +1438,7 @@ class VehicleRepository(
                                         controlCapabilities = controlCaps,
                                         controlProgress = it.controlProgress.copy(
                                             phase = ev.type,
-                                            message = "车况已更新",
+                                            message = "车况快照已更新",
                                             elapsedMs = ev.elapsedMs,
                                             inProgress = false,
                                         ),
@@ -1416,15 +1456,19 @@ class VehicleRepository(
                         }
 
                         ControlEventType.FAILED -> {
+                            val receiptDenied = ev.receipt?.isPermissionDenied == true
+                            val receiptCode = ev.receipt?.reasons?.firstOrNull { it.code.isNotBlank() }?.code
+                                ?: ev.receipt?.resultCode.orEmpty()
                             diagnosticLogger.warn(
                                 "CTRL",
-                                "FAILED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} msg=${ev.message}",
+                                "FAILED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} denied=$receiptDenied code=$receiptCode msg=${ev.message}",
                             )
                             val deniedMsg = recordDeniedSeatIfApplicable(
                                 vehicle = vehicle,
                                 action = action,
                                 rawMessage = ev.message,
-                                code = "",
+                                code = receiptCode,
+                                isPermissionDenied = receiptDenied,
                             )
                             _uiState.update {
                                 val reverted = if (appliedOptimistic && preControlState != null && it.selectedVehicle?.vinKey == vehicle.vinKey) {
@@ -1462,15 +1506,16 @@ class VehicleRepository(
                         }
 
                         ControlEventType.TIMEOUT -> {
+                            val canQuery = ev.ticket.canQueryReceipt
                             diagnosticLogger.warn(
                                 "CTRL",
-                                "TIMEOUT action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                                "TIMEOUT action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} canQueryReceipt=$canQuery",
                             )
                             _uiState.update {
                                 it.copy(
                                     controlProgress = it.controlProgress.copy(
                                         phase = ev.type,
-                                        message = "暂未等到最终回执，请勿重复发送，可点击仅查回执",
+                                        message = formatUncertainControlMessage(canQuery),
                                         elapsedMs = ev.elapsedMs,
                                         ticket = ev.ticket,
                                         uncertain = true,
@@ -1489,22 +1534,23 @@ class VehicleRepository(
                         inProgress = false,
                         uncertain = !snapshot.isDemoMode,
                         phase = ControlEventType.TIMEOUT,
-                        message = if (progress.ticket != null) "操作中断，可查回执" else "操作中断，请刷新车况",
+                        message = if (progress.ticket?.canQueryReceipt == true) "操作中断，可查回执" else "操作中断，请刷新车况",
                     ))
                 }
                 throw e
             } catch (e: CommandUncertainException) {
-                // 最高安全红线：绝不自动重发物理车控，仅保留 ticket 供用户主动查回执
+                // 最高安全红线：绝不自动重发物理车控；仅当 ticket.canQueryReceipt 为 true 时提供「仅查回执」，否则提示「请刷新车况」
+                val canQuery = e.ticket.canQueryReceipt
                 diagnosticLogger.warn(
                     "CTRL",
-                    "uncertain action=${action.javaClass.simpleName} ${RuiLogSanitizer.describeThrowable(e)}",
+                    "uncertain action=${action.javaClass.simpleName} canQueryReceipt=$canQuery ${RuiLogSanitizer.describeThrowable(e)}",
                 )
                 _uiState.update {
                     it.copy(
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
                             phase = ControlEventType.TIMEOUT,
-                            message = "暂未确认是否送达，可查回执",
+                            message = formatUncertainControlMessage(canQuery),
                             ticket = e.ticket,
                             uncertain = true,
                             inProgress = false,
@@ -1528,19 +1574,36 @@ class VehicleRepository(
                     )
                 }
             } catch (e: BusinessRejectedException) {
-                diagnosticLogger.error("CTRL", "rejected action=${action.javaClass.simpleName}", e)
-                val deniedMsg = recordDeniedSeatIfApplicable(
-                    vehicle = vehicle,
-                    action = action,
-                    rawMessage = e.serverMessage.ifBlank { e.message.orEmpty() },
-                    code = e.code,
-                )
+                diagnosticLogger.error("CTRL", "rejected action=${action.javaClass.simpleName} denied=${e.isPermissionDenied}", e)
+                val paramClassified = if (e.code == "401" && e.serverMessage.contains("请求参数格式不正确")) {
+                    classifyControlAuthFailure(e, action, vehicle.platform)
+                } else {
+                    null
+                }
+                val deniedMsg = if (paramClassified == null) {
+                    recordDeniedSeatIfApplicable(
+                        vehicle = vehicle,
+                        action = action,
+                        rawMessage = e.serverMessage.ifBlank { e.message.orEmpty() },
+                        code = e.code,
+                        isPermissionDenied = e.isPermissionDenied,
+                    )
+                } else null
+                val fallbackMsg = when {
+                    paramClassified != null -> paramClassified.userMessage
+                    e.isPermissionDenied -> {
+                        val reason = e.serverMessage.trim().ifBlank { "无操作权限" }
+                        val codeTag = e.code.trim().takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty()
+                        "无权执行${actionLabel}：$reason$codeTag"
+                    }
+                    else -> e.serverMessage.ifBlank { e.message ?: "指令被车端拒绝" }
+                }
                 _uiState.update {
                     it.copy(
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
                             phase = ControlEventType.FAILED,
-                            message = deniedMsg ?: e.serverMessage.ifBlank { e.message ?: "指令被车端拒绝" },
+                            message = deniedMsg ?: fallbackMsg,
                             inProgress = false,
                         ),
                     )
@@ -1555,7 +1618,7 @@ class VehicleRepository(
                         controlProgress = ControlProgressState(
                             actionLabel = actionLabel,
                             phase = ControlEventType.FAILED,
-                            message = "当前车型平台暂不支持该项远控",
+                            message = e.message?.trim()?.takeIf { it.isNotEmpty() } ?: "当前车型平台暂不支持该项远控",
                             inProgress = false,
                         ),
                     )
@@ -1618,6 +1681,18 @@ class VehicleRepository(
      * 仅查询回执（用于 CommandUncertainException / TIMEOUT 后确认真实结果，绝不重发控车）。
      */
     fun pollUncertainReceipt(ticket: CommandTicket) {
+        if (!ticket.canQueryReceipt) {
+            _uiState.update {
+                it.copy(
+                    controlProgress = it.controlProgress.copy(
+                        message = formatUncertainControlMessage(canQueryReceipt = false),
+                        uncertain = true,
+                        inProgress = false,
+                    ),
+                )
+            }
+            return
+        }
         val previousJob = activeControlJob
         appScope.launch(controlDispatcher) {
             val progress = _uiState.value.controlProgress
@@ -2105,6 +2180,9 @@ class VehicleRepository(
         level: Int,
     ) {
         val snapshot = _uiState.value
+        val isLegacyV2 = !snapshot.isDemoMode &&
+            snapshot.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
+        if (isLegacyV2 && position != SeatPosition.Driver) return
         val cap = snapshot.cabinCapabilities.seat(position)
         val curSeat = snapshot.cabinComfort.seat(position)
         val clampedLevel = if (mode == SeatThermalMode.Off) 0 else level.coerceIn(0, 3)
@@ -2126,7 +2204,7 @@ class VehicleRepository(
                     mode = offSdkMode,
                     level = 0,
                     minutes = 15,
-                    autoFallbackToAirOnNoPermission = true,
+                    autoFallbackToAirOnNoPermission = !isLegacyV2,
                 ),
                 actionLabel = "关闭${position.label}${modeLabel}",
             )
@@ -2136,8 +2214,6 @@ class VehicleRepository(
         val targetSdkMode = mode.toSdkModeOrNull() ?: return
         val label = "${position.label}${mode.label} ${clampedLevel}档"
         val curSdkMode = curSeat.mode.toSdkModeOrNull()
-        val isLegacyV2 = !_uiState.value.isDemoMode &&
-            _uiState.value.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         val action: ControlAction = if (!isLegacyV2 && curSeat.isActive && curSdkMode != null && curSdkMode != targetSdkMode) {
             // 加热 ↔ 通风直接切换时在单次指令中先置 0 旧模式再开启新模式，避免互斥冲突（二代平台仅支持单通道指令）
             ControlAction.MultiSeatThermal(
@@ -2154,7 +2230,7 @@ class VehicleRepository(
                 mode = targetSdkMode,
                 level = clampedLevel,
                 minutes = 15,
-                autoFallbackToAirOnNoPermission = true,
+                autoFallbackToAirOnNoPermission = !isLegacyV2,
             )
         }
         executeControl(action = action, actionLabel = label)
@@ -2189,14 +2265,16 @@ class VehicleRepository(
      */
     fun turnOffAllCabinSeats() {
         val snapshot = _uiState.value
+        val isLegacyV2 = !snapshot.isDemoMode &&
+            snapshot.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         val activeSeats = snapshot.cabinComfort.seats.entries
             .mapNotNull { (pos, st) ->
                 val sdkMode = st.mode.toSdkModeOrNull()
-                if (st.isActive && sdkMode != null) (pos to sdkMode) else null
+                if (st.isActive && sdkMode != null && (!isLegacyV2 || pos == SeatPosition.Driver)) {
+                    (pos to sdkMode)
+                } else null
             }
         if (activeSeats.isEmpty()) return
-        val isLegacyV2 = !snapshot.isDemoMode &&
-            snapshot.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         if (activeSeats.size == 1 || isLegacyV2) {
             val (pos, sdkMode) = activeSeats.first()
             val modeLabel = if (sdkMode == SdkSeatThermalMode.HEATING) "加热" else "通风"
@@ -2206,7 +2284,7 @@ class VehicleRepository(
                     mode = sdkMode,
                     level = 0,
                     minutes = 15,
-                    autoFallbackToAirOnNoPermission = true,
+                    autoFallbackToAirOnNoPermission = !isLegacyV2,
                 ),
                 actionLabel = "关闭${pos.label}${modeLabel}",
             )
@@ -2227,7 +2305,8 @@ class VehicleRepository(
     }
 
     /**
-     * 当云端明确返回无权限 / 不支持（如 A00084 / 你无权）时：
+     * 当云端明确返回无权限 / 不支持（如 A00084 / A08980 / 你无权）时：
+     * - 保留拒权原因，绝不换接口重发；
      * - 座椅单通道 / 方向盘加热在自动识别模式下自动隐藏该未配备通道，避免死按钮残留；
      * - 哨兵模式给出清晰可操作提示（未配备或需先在奇瑞官方 App 激活哨兵协议）。
      */
@@ -2236,12 +2315,17 @@ class VehicleRepository(
         action: ControlAction,
         rawMessage: String,
         code: String,
+        isPermissionDenied: Boolean = false,
     ): String? {
         val snap = _uiState.value
         if (snap.isDemoMode) return null
-        val combined = "$code $rawMessage".lowercase(java.util.Locale.ROOT)
-        val isNoPermission = code.equals("A00084", ignoreCase = true) ||
+        val normalizedCode = code.trim().uppercase(java.util.Locale.ROOT)
+        val combined = "$normalizedCode $rawMessage".lowercase(java.util.Locale.ROOT)
+        val isNoPermission = isPermissionDenied ||
+            normalizedCode == "A00084" ||
+            normalizedCode == "A08980" ||
             combined.contains("a00084") ||
+            combined.contains("a08980") ||
             combined.contains("无权") ||
             combined.contains("权限不足") ||
             combined.contains("不支持") ||
@@ -2251,13 +2335,19 @@ class VehicleRepository(
             combined.contains("not support")
         if (!isNoPermission) return null
 
+        val reasonDetail = rawMessage.trim().takeIf { it.isNotEmpty() && it.length <= 42 }
+        val codeSuffix = normalizedCode.takeIf { it.isNotEmpty() }?.let { "（$it）" }.orEmpty()
+
         if (action is ControlAction.SentinelMode) {
-            diagnosticLogger.warn("CTRL", "sentinel no-permission vin=${vehicle.vinMasked} platform=${vehicle.platform} code=$code")
-            return "当前车辆暂无远程哨兵权限（可能未配备，或需先在奇瑞官方 App 激活哨兵模式）"
+            diagnosticLogger.warn("CTRL", "sentinel no-permission vin=${vehicle.vinMasked} platform=${vehicle.platform} code=$normalizedCode")
+            val detail = reasonDetail?.let { "：$it" }.orEmpty()
+            return "当前车辆暂无远程哨兵权限$detail$codeSuffix"
         }
 
         val seatOverride = snap.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto
-        if (seatOverride != SeatLayoutOverride.Auto) return null
+        if (seatOverride != SeatLayoutOverride.Auto) {
+            return reasonDetail?.let { "无权执行：$it$codeSuffix" }
+        }
 
         if (action is ControlAction.SteeringWheelHeat) {
             updateSettings { cur ->
@@ -2265,8 +2355,8 @@ class VehicleRepository(
                 if (STEERING_HEAT_DENIED_KEY in existing) cur
                 else cur.copy(deniedSeatChannels = cur.deniedSeatChannels + (vehicle.vinKey to (existing + STEERING_HEAT_DENIED_KEY)))
             }
-            diagnosticLogger.info("CABIN", "auto-hide denied steering heat vin=${vehicle.vinMasked}")
-            return "方向盘加热无控车权限，已自动隐藏"
+            diagnosticLogger.info("CABIN", "auto-hide denied steering heat vin=${vehicle.vinMasked} code=$normalizedCode")
+            return "方向盘加热无控车权限$codeSuffix，已自动隐藏"
         }
 
         if (action !is ControlAction.SeatThermal) return null
@@ -2279,8 +2369,8 @@ class VehicleRepository(
             if (channelKey in existing) cur
             else cur.copy(deniedSeatChannels = cur.deniedSeatChannels + (vehicle.vinKey to (existing + channelKey)))
         }
-        diagnosticLogger.info("CABIN", "auto-hide denied seat channel=$channelKey vin=${vehicle.vinMasked}")
-        return "${pos.label}${mode.label}无控车权限，已自动隐藏"
+        diagnosticLogger.info("CABIN", "auto-hide denied seat channel=$channelKey vin=${vehicle.vinMasked} code=$normalizedCode")
+        return "${pos.label}${mode.label}无控车权限$codeSuffix，已自动隐藏"
     }
 
     /**
@@ -2363,110 +2453,224 @@ class VehicleRepository(
     }
 
     // ------------------------------------------------------------------
-    // 消息通知中心（「我的」右上角红点 + 车辆告警 / 官方收件箱 / 控车记录）
+    // 消息通知中心（统一走 SDK 1.6.0 BFF：getMessagePage / getMessageUnreadCount / markInboxMessageRead / getCarOperateRecords）
     // ------------------------------------------------------------------
 
-    /**
-     * 自适应调用奇瑞 BFF 消息接口：
-     * - 优先严格按官方 App 协议走 `https://mobile-consumer.chery.cn`（`encryptFlag: true` + `?encryptParam=...`）；
-     * - 遇网关信封/方式差异时按序回退至明文或 `mobile-consumer-sapp`；
-     * - 命中成功后按路径缓存通信方式，后续 1 RTT 直出；遇 429 / 401(802) / 网络超时立即停止，绝不放大请求。
-     */
-    private suspend fun callBffAdaptive(
-        path: String,
-        query: Map<String, String> = emptyMap(),
-        postBody: Map<String, Any?>? = null,
-        allowPost: Boolean = false,
-        forcePost: Boolean = false,
-    ): Result<Any?> {
-        val cacheKey = if (forcePost) "POST:$path" else path
-        val baseOrder = buildList {
-            preferredMessageModeByPath[cacheKey]?.let(::add)
-            if (forcePost) {
-                add("CONSUMER_POST_ENC")
-                add("CONSUMER_POST_PLAIN")
-                add("SAPP_POST_ENC")
-                add("SAPP_POST_PLAIN")
-            } else {
-                add("CONSUMER_GET_ENC")
-                add("CONSUMER_GET_PLAIN")
-                add("SAPP_GET_ENC")
-                add("SAPP_GET_PLAIN")
-                if (allowPost && postBody != null) {
-                    add("CONSUMER_POST_ENC")
-                    add("CONSUMER_POST_PLAIN")
-                    add("SAPP_POST_ENC")
-                }
-            }
-        }.distinct()
-
-        var lastError: Throwable? = null
-        for (mode in baseOrder) {
-            val attempt = runCatching {
-                val token = cherySdk.session.appAccessToken
-                if (token.isBlank()) throw AuthExpiredException("appAccessToken missing")
-                when (mode) {
-                    "CONSUMER_GET_ENC" -> consumerMessageClient.request(path, "GET", token, query = query, encrypted = true)
-                    "CONSUMER_GET_PLAIN" -> consumerMessageClient.request(path, "GET", token, query = query, encrypted = false)
-                    "SAPP_GET_ENC" -> sappMessageClient.request(path, "GET", token, query = query, encrypted = true)
-                    "SAPP_GET_PLAIN" -> sappMessageClient.request(path, "GET", token, query = query, encrypted = false)
-                    "CONSUMER_POST_ENC" -> consumerMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = true)
-                    "CONSUMER_POST_PLAIN" -> consumerMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = false)
-                    "SAPP_POST_ENC" -> sappMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = true)
-                    "SAPP_POST_PLAIN" -> sappMessageClient.request(path, "POST", token, query = query, body = postBody, encrypted = false)
-                    else -> null
-                }
-            }
-            if (attempt.isSuccess) {
-                if (preferredMessageModeByPath.put(cacheKey, mode) != mode) {
-                    diagnosticLogger.info("NOTIFY", "endpoint=$path resolved via=$mode")
-                }
-                return attempt
-            }
-            val err = attempt.exceptionOrNull() ?: continue
-            if (err is CancellationException) throw err
-            lastError = err
-            if (err is RateLimitException || err is AuthExpiredException || err is TransportException) {
-                return Result.failure(err)
-            }
-            if (err is BffMessageHttpException && (err.httpCode == 401 || err.httpCode == 429)) {
-                return Result.failure(err)
-            }
-            if (!isBffEnvelopeOrMethodMismatch(err)) {
-                return Result.failure(err)
-            }
-        }
-        return Result.failure(lastError ?: IOException("BFF message request failed"))
+    private fun hasCheryAppMessageSession(): Boolean {
+        val s = cherySdk.session
+        return s.hasNtspSdk || s.appAccessToken.isNotBlank() || s.refreshToken.isNotBlank()
     }
 
     private fun formatNotificationErrorCopy(err: Throwable?): String = when {
         err == null -> "消息拉取失败，请稍后重试"
-        err is AuthExpiredException || (err is BffMessageHttpException && err.httpCode == 401) ->
-            "登录态已过期，请在「我的」重新登录后重试"
-        err is RateLimitException || (err is BffMessageHttpException && err.httpCode == 429) ->
-            "请求过于频繁，请稍后再试"
+        err is AuthExpiredException -> "登录态已过期，请在「我的」重新登录后重试"
+        err is RateLimitException -> "请求过于频繁，请稍后再试"
         err is TransportException || err is java.net.SocketTimeoutException || err is java.net.UnknownHostException ->
             "网络连接不稳定，请下拉重试"
+        err is ProtocolFormatException -> "云端消息格式异常，请稍后重试"
         err is BusinessRejectedException -> {
             val detail = err.serverMessage.trim().takeIf { it.isNotEmpty() && it.length <= 28 }
             if (detail != null) "云端返回：$detail" else "云端消息接口暂不可用（${err.code}）"
         }
-        err is BffMessageHttpException -> {
-            val detail = err.serverMessage.trim().takeIf { it.isNotEmpty() && !it.startsWith("<") && it.length <= 28 }
-            when {
-                detail != null -> "云端返回：$detail"
-                err.bizCode.isNotBlank() && err.bizCode != err.httpCode.toString() ->
-                    "云端消息接口异常（状态码 ${err.bizCode}）"
-                else -> "云端消息接口暂不可用（HTTP ${err.httpCode}）"
+        else -> "消息拉取失败，请稍后重试"
+    }
+
+    private suspend fun fetchUnreadCountForFolder(
+        folder: MessageFolder,
+        selectedVin: String?,
+    ): Result<Int> {
+        val primary = runCatching { cherySdk.getMessageUnreadCount(folder) }
+        if (primary.isSuccess) return primary
+        val err = primary.exceptionOrNull()
+        if (err is CancellationException) throw err
+        if (err is AuthExpiredException || err is RateLimitException || err is TransportException) {
+            return Result.failure(err)
+        }
+        return when (folder) {
+            MessageFolder.VEHICLE -> if (!selectedVin.isNullOrBlank()) {
+                runCatching {
+                    val data = cherySdk.callBff(
+                        path = "web/chery/car-service/tsp-message/getUnread",
+                        method = "GET",
+                        query = mapOf("vin" to selectedVin),
+                    ).first
+                    parseNotificationUnreadCount(data)
+                }
+            } else {
+                primary
+            }
+            MessageFolder.INBOX -> runCatching {
+                val data = cherySdk.callBff(
+                    path = "web/message/getInboxMessageUnreadCount",
+                    method = "GET",
+                    query = mapOf("type" to "2"),
+                ).first
+                parseNotificationUnreadCount(data)
             }
         }
-        else -> "消息拉取失败，请稍后重试"
+    }
+
+    private suspend fun fetchVehicleAlertsPage(
+        pageNum: Int,
+        pageSize: Int,
+        selectedVin: String?,
+    ): Result<NotificationPageSlice> {
+        val primary = runCatching {
+            mapSdkMessagePage(
+                page = cherySdk.getMessagePage(MessageFolder.VEHICLE, pageNum = pageNum, pageSize = pageSize),
+                category = NotificationCategory.VehicleAlert,
+            )
+        }
+        if (primary.isSuccess) {
+            val slice = primary.getOrThrow()
+            if (slice.items.isNotEmpty() || pageNum > 1 || selectedVin.isNullOrBlank()) {
+                return primary
+            }
+            // 页 1 成功返回空且已绑定车辆时，补充查询该车哨兵/告警筛选列表；若补充查询失败仍保留主查询的成功空结果
+            val sentinelFiltered = runCatching {
+                val payload = cherySdk.callBff(
+                    path = "web/chery/car-service/tsp-message/list",
+                    method = "GET",
+                    query = mapOf(
+                        "messageTypeCode" to OFFICIAL_TSP_SENTINEL_TYPE_CODES,
+                        "isSetRead" to "false",
+                        "channel" to "2",
+                        "vin" to selectedVin,
+                        "pageNo" to pageNum.toString(),
+                        "pageNum" to pageNum.toString(),
+                        "pageSize" to pageSize.toString(),
+                    ),
+                ).first
+                val items = parseTspMessages(payload)
+                NotificationPageSlice(
+                    items = items,
+                    pageNum = pageNum,
+                    hasNext = hasNextFromPagedPayload(payload, items.size, pageNum, pageSize),
+                )
+            }.getOrNull()
+            return if (sentinelFiltered != null && sentinelFiltered.items.isNotEmpty()) {
+                Result.success(sentinelFiltered)
+            } else {
+                primary
+            }
+        }
+        val err = primary.exceptionOrNull()
+        if (err is CancellationException) throw err
+        if (err is AuthExpiredException || err is RateLimitException || err is TransportException) {
+            return Result.failure(err)
+        }
+        // 需要消息类型或车型筛选参数时，保留原业务参数走 SDK callBff
+        return runCatching {
+            val query = buildMap {
+                put("messageTypeCode", OFFICIAL_TSP_ALL_TYPE_CODES)
+                put("isSetRead", "false")
+                put("pageNo", pageNum.toString())
+                put("pageNum", pageNum.toString())
+                put("pageSize", pageSize.toString())
+                if (!selectedVin.isNullOrBlank()) put("vin", selectedVin)
+            }
+            val payload = cherySdk.callBff(
+                path = "web/chery/car-service/tsp-message/list",
+                method = "GET",
+                query = query,
+            ).first
+            val items = parseTspMessages(payload)
+            NotificationPageSlice(
+                items = items,
+                pageNum = pageNum,
+                hasNext = hasNextFromPagedPayload(payload, items.size, pageNum, pageSize),
+            )
+        }
+    }
+
+    private suspend fun fetchInboxPage(
+        pageNum: Int,
+        pageSize: Int,
+    ): Result<NotificationPageSlice> {
+        val primary = runCatching {
+            mapSdkMessagePage(
+                page = cherySdk.getMessagePage(MessageFolder.INBOX, pageNum = pageNum, pageSize = pageSize),
+                category = NotificationCategory.Inbox,
+            )
+        }
+        if (primary.isSuccess) return primary
+        val err = primary.exceptionOrNull()
+        if (err is CancellationException) throw err
+        if (err is AuthExpiredException || err is RateLimitException || err is TransportException) {
+            return Result.failure(err)
+        }
+        // 若云端要求按 messageTypeCode 分组筛选，通过 SDK callBff / getInboxMessages 保留原业务参数拉取
+        return runCatching {
+            val summaryRes = runCatching { cherySdk.callBff("web/message/getMessage", "GET").first }
+            val discoveredCodes = summaryRes.getOrNull()
+                ?.let(::parseInboxMessageTypeCodes)
+                .orEmpty()
+                .take(3)
+            val targetCodes = discoveredCodes.ifEmpty { listOf("SYSTEM_MESSAGE") }
+            val pagePayloads = coroutineScope {
+                targetCodes.map { code ->
+                    async {
+                        runCatching {
+                            cherySdk.getInboxMessages(
+                                pageNum = pageNum,
+                                pageSize = pageSize,
+                                extraParams = mapOf(
+                                    "messageTypeCode" to code,
+                                    "isSetRead" to "false",
+                                    "pageNo" to pageNum.toString(),
+                                ),
+                            ).first
+                        }
+                    }
+                }.map { it.await() }
+            }
+            val succeededPayloads = pagePayloads.mapNotNull { it.getOrNull() }
+            if (succeededPayloads.isEmpty()) {
+                val firstErr = pagePayloads.firstNotNullOfOrNull { it.exceptionOrNull() }
+                    ?: summaryRes.exceptionOrNull()
+                    ?: err
+                    ?: IOException("inbox failed")
+                throw firstErr
+            }
+            val items = succeededPayloads.flatMap(::parseInboxMessages).distinctBy { it.id }
+            val hasNext = succeededPayloads.any { payload ->
+                hasNextFromPagedPayload(payload, parseInboxMessages(payload).size, pageNum, pageSize)
+            }
+            NotificationPageSlice(items = items, pageNum = pageNum, hasNext = hasNext)
+        }
+    }
+
+    private suspend fun fetchOperateRecordsPage(
+        selectedVin: String?,
+        rawPhone: String,
+        pageNum: Int,
+        pageSize: Int,
+    ): Result<NotificationPageSlice>? {
+        if (selectedVin.isNullOrBlank()) return null
+        return runCatching {
+            val extra = buildMap {
+                put("pageNo", pageNum.toString())
+                if (rawPhone.isNotBlank()) put("phone", rawPhone)
+            }
+            val payload = cherySdk.getCarOperateRecords(
+                vin = selectedVin,
+                pageNum = pageNum,
+                pageSize = pageSize,
+                extraParams = extra,
+            ).first
+            val items = parseCarOperateRecords(payload)
+            NotificationPageSlice(
+                items = items,
+                pageNum = pageNum,
+                hasNext = hasNextFromPagedPayload(payload, items.size, pageNum, pageSize),
+            )
+        }
     }
 
     fun refreshNotificationUnreadCount(force: Boolean = false) {
         val snap = _uiState.value
         if (snap.isDemoMode || !snap.isLoggedIn) return
-        if (!cherySdk.session.hasNtspSdk) return
+        if (!hasCheryAppMessageSession()) return
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastUnreadCheckAtMs < 45_000L) return
         lastUnreadCheckAtMs = now
@@ -2475,17 +2679,8 @@ class VehicleRepository(
         appScope.launch(Dispatchers.IO) {
             try {
                 val (tspUnread, inboxUnread) = coroutineScope {
-                    val tspJob = async {
-                        val tspQuery = if (!selectedVin.isNullOrBlank()) mapOf("vin" to selectedVin) else emptyMap()
-                        callBffAdaptive("web/chery/car-service/tsp-message/getUnread", query = tspQuery)
-                            .getOrNull()?.let(::parseNotificationUnreadCount)
-                    }
-                    val inboxJob = async {
-                        callBffAdaptive(
-                            path = "web/message/getInboxMessageUnreadCount",
-                            query = mapOf("type" to "2"),
-                        ).getOrNull()?.let(::parseNotificationUnreadCount)
-                    }
+                    val tspJob = async { fetchUnreadCountForFolder(MessageFolder.VEHICLE, selectedVin).getOrNull() }
+                    val inboxJob = async { fetchUnreadCountForFolder(MessageFolder.INBOX, selectedVin).getOrNull() }
                     tspJob.await() to inboxJob.await()
                 }
                 if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@launch
@@ -2515,7 +2710,7 @@ class VehicleRepository(
             }
             return
         }
-        if (!cherySdk.session.hasNtspSdk) {
+        if (!hasCheryAppMessageSession()) {
             _notifications.update {
                 it.copy(
                     isLoading = false,
@@ -2533,113 +2728,14 @@ class VehicleRepository(
                 if (!force && nowMs - _notifications.value.lastLoadedAtMs < 15_000L && _notifications.value.lastLoadedAtMs > 0L) {
                     return@withLock
                 }
-                _notifications.update { it.copy(isLoading = true, errorMessage = null, categoryErrors = emptyMap()) }
+                _notifications.update { it.copy(isLoading = true, errorMessage = null) }
                 try {
-                    val tspPrimaryQuery = mapOf(
-                        "messageTypeCode" to OFFICIAL_TSP_ALL_TYPE_CODES,
-                        "isSetRead" to "false",
-                        "pageNo" to "1",
-                        "pageSize" to "40",
-                    )
-                    val opQuery = buildMap {
-                        put("pageNo", "1")
-                        put("pageSize", "20")
-                        if (!selectedVin.isNullOrBlank()) put("vin", selectedVin)
-                        if (rawPhone.isNotBlank()) put("phone", rawPhone)
-                    }
-                    val tspUnreadQuery = if (!selectedVin.isNullOrBlank()) mapOf("vin" to selectedVin) else emptyMap()
-
-                    val (tspOutcome, inboxOutcome, opRes, tspUnreadRes, inboxUnreadRes) = coroutineScope {
-                        val tspJob = async<Result<List<RuiNotificationItem>>> {
-                            val primaryRes = callBffAdaptive(
-                                path = "web/chery/car-service/tsp-message/list",
-                                query = tspPrimaryQuery,
-                            )
-                            val primaryItems = primaryRes.getOrNull()?.let(::parseTspMessages).orEmpty()
-                            if (primaryItems.isNotEmpty() || selectedVin.isNullOrBlank()) {
-                                if (primaryRes.isSuccess) Result.success(primaryItems)
-                                else Result.failure(primaryRes.exceptionOrNull() ?: IOException("tsp-message failed"))
-                            } else {
-                                val sentinelRes = callBffAdaptive(
-                                    path = "web/chery/car-service/tsp-message/list",
-                                    query = mapOf(
-                                        "messageTypeCode" to OFFICIAL_TSP_SENTINEL_TYPE_CODES,
-                                        "isSetRead" to "false",
-                                        "channel" to "2",
-                                        "vin" to selectedVin,
-                                        "pageNo" to "1",
-                                        "pageSize" to "20",
-                                    ),
-                                )
-                                val sentinelItems = sentinelRes.getOrNull()?.let(::parseTspMessages).orEmpty()
-                                when {
-                                    primaryRes.isSuccess || sentinelRes.isSuccess -> {
-                                        val merged = (primaryItems + sentinelItems).distinctBy { it.id }
-                                        Result.success(merged)
-                                    }
-                                    else -> Result.failure(primaryRes.exceptionOrNull() ?: sentinelRes.exceptionOrNull() ?: IOException("tsp-message failed"))
-                                }
-                            }
-                        }
-
-                        val inboxJob = async<Result<List<RuiNotificationItem>>> {
-                            val summaryRes = callBffAdaptive(path = "web/message/getMessage")
-                            val discoveredCodes = summaryRes.getOrNull()
-                                ?.let(::parseInboxMessageTypeCodes)
-                                .orEmpty()
-                                .take(3)
-                            val targetCodes = discoveredCodes.ifEmpty { listOf("SYSTEM_MESSAGE") }
-                            val pageResults = targetCodes.map { code ->
-                                async {
-                                    callBffAdaptive(
-                                        path = "web/message/inbox/pagingToC",
-                                        query = mapOf(
-                                            "messageTypeCode" to code,
-                                            "isSetRead" to "false",
-                                            "pageNo" to "1",
-                                            "pageSize" to "20",
-                                        ),
-                                    )
-                                }
-                            }.map { it.await() }
-                            val pagedItems = pageResults
-                                .mapNotNull { it.getOrNull() }
-                                .flatMap(::parseInboxMessages)
-                                .distinctBy { it.id }
-                            when {
-                                pagedItems.isNotEmpty() -> Result.success(pagedItems)
-                                pageResults.any { it.isSuccess } -> {
-                                    val fallbackSummary = summaryRes.getOrNull()?.let(::parseInboxMessages).orEmpty()
-                                    Result.success(fallbackSummary)
-                                }
-                                summaryRes.isSuccess -> Result.success(parseInboxMessages(summaryRes.getOrNull()))
-                                else -> Result.failure(
-                                    pageResults.firstNotNullOfOrNull { it.exceptionOrNull() }
-                                        ?: summaryRes.exceptionOrNull()
-                                        ?: IOException("inbox failed"),
-                                )
-                            }
-                        }
-
-                        val opJob = async {
-                            if (!selectedVin.isNullOrBlank()) {
-                                callBffAdaptive(
-                                    path = "web/chery/car-service/car-carshare/getOperateRecordList",
-                                    query = opQuery,
-                                )
-                            } else {
-                                null
-                            }
-                        }
-                        val tspUnreadJob = async {
-                            callBffAdaptive("web/chery/car-service/tsp-message/getUnread", query = tspUnreadQuery)
-                        }
-                        val inboxUnreadJob = async {
-                            callBffAdaptive(
-                                path = "web/message/getInboxMessageUnreadCount",
-                                query = mapOf("type" to "2"),
-                            )
-                        }
+                    val bundle = coroutineScope {
+                        val tspJob = async { fetchVehicleAlertsPage(pageNum = 1, pageSize = 20, selectedVin = selectedVin) }
+                        val inboxJob = async { fetchInboxPage(pageNum = 1, pageSize = 20) }
+                        val opJob = async { fetchOperateRecordsPage(selectedVin = selectedVin, rawPhone = rawPhone, pageNum = 1, pageSize = 20) }
+                        val tspUnreadJob = async { fetchUnreadCountForFolder(MessageFolder.VEHICLE, selectedVin) }
+                        val inboxUnreadJob = async { fetchUnreadCountForFolder(MessageFolder.INBOX, selectedVin) }
                         NotifyFetchBundle(
                             tsp = tspJob.await(),
                             inbox = inboxJob.await(),
@@ -2650,46 +2746,53 @@ class VehicleRepository(
                     }
                     if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@withLock
 
-                    val alerts = tspOutcome.getOrNull()
-                    val inbox = inboxOutcome.getOrNull()
-                    val ops = opRes?.getOrNull()?.let(::parseCarOperateRecords)
+                    val tspUnread = bundle.tspUnread.getOrNull()
+                        ?: bundle.tsp.getOrNull()?.items?.count { !it.isRead }
+                    val inboxUnread = bundle.inboxUnread.getOrNull()
+                        ?: bundle.inbox.getOrNull()?.items?.count { !it.isRead }
 
-                    val tspUnread = tspUnreadRes.getOrNull()?.let(::parseNotificationUnreadCount)
-                        ?: alerts?.count { !it.isRead }
-                    val inboxUnread = inboxUnreadRes.getOrNull()?.let(::parseNotificationUnreadCount)
-                        ?: inbox?.count { !it.isRead }
-
-                    val catErrors = buildMap {
-                        tspOutcome.exceptionOrNull()?.let { put(NotificationCategory.VehicleAlert, formatNotificationErrorCopy(it)) }
-                        inboxOutcome.exceptionOrNull()?.let { put(NotificationCategory.Inbox, formatNotificationErrorCopy(it)) }
-                        opRes?.exceptionOrNull()?.let { put(NotificationCategory.OperateLog, formatNotificationErrorCopy(it)) }
-                    }
-                    val allFailed = tspOutcome.isFailure && inboxOutcome.isFailure && (opRes == null || opRes.isFailure)
-                    val firstErr = tspOutcome.exceptionOrNull() ?: inboxOutcome.exceptionOrNull() ?: opRes?.exceptionOrNull()
+                    val allFailed = bundle.tsp.isFailure && bundle.inbox.isFailure && (bundle.op == null || bundle.op.isFailure)
+                    val firstErr = bundle.tsp.exceptionOrNull() ?: bundle.inbox.exceptionOrNull() ?: bundle.op?.exceptionOrNull()
                     val globalError = if (allFailed && firstErr != null) formatNotificationErrorCopy(firstErr) else null
 
                     diagnosticLogger.info(
                         "NOTIFY",
-                        "refresh alerts=${alerts?.size ?: -1} inbox=${inbox?.size ?: -1} ops=${ops?.size ?: -1} unread=(${tspUnread ?: -1},${inboxUnread ?: -1}) " +
-                            "tspErr=${tspOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
-                            "inboxErr=${inboxOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
-                            "opErr=${opRes?.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
+                        "refresh alerts=${bundle.tsp.getOrNull()?.items?.size ?: -1} inbox=${bundle.inbox.getOrNull()?.items?.size ?: -1} ops=${bundle.op?.getOrNull()?.items?.size ?: -1} unread=(${tspUnread ?: -1},${inboxUnread ?: -1}) " +
+                            "tspErr=${bundle.tsp.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
+                            "inboxErr=${bundle.inbox.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"} " +
+                            "opErr=${bundle.op?.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable) ?: "ok"}",
                     )
                     lastUnreadCheckAtMs = SystemClock.elapsedRealtime()
                     _notifications.update { cur ->
-                        val nextAlerts = alerts ?: cur.vehicleAlerts
-                        val nextInbox = inbox ?: cur.inboxMessages
-                        val nextOps = ops ?: cur.operateRecords
-                        val nextTspU = tspUnread ?: cur.tspUnreadCount
-                        val nextInboxU = inboxUnread ?: cur.inboxUnreadCount
-                        cur.copy(
+                        var merged = mergeNotificationCategoryResult(
+                            current = cur,
+                            category = NotificationCategory.VehicleAlert,
+                            result = bundle.tsp,
+                            append = false,
+                            errorFormatter = ::formatNotificationErrorCopy,
+                        )
+                        merged = mergeNotificationCategoryResult(
+                            current = merged,
+                            category = NotificationCategory.Inbox,
+                            result = bundle.inbox,
+                            append = false,
+                            errorFormatter = ::formatNotificationErrorCopy,
+                        )
+                        if (bundle.op != null) {
+                            merged = mergeNotificationCategoryResult(
+                                current = merged,
+                                category = NotificationCategory.OperateLog,
+                                result = bundle.op,
+                                append = false,
+                                errorFormatter = ::formatNotificationErrorCopy,
+                            )
+                        }
+                        val nextTspU = tspUnread ?: merged.tspUnreadCount
+                        val nextInboxU = inboxUnread ?: merged.inboxUnreadCount
+                        merged.copy(
                             isLoading = false,
                             lastLoadedAtMs = System.currentTimeMillis(),
                             errorMessage = globalError,
-                            categoryErrors = catErrors,
-                            vehicleAlerts = nextAlerts,
-                            inboxMessages = nextInbox,
-                            operateRecords = nextOps,
                             tspUnreadCount = nextTspU,
                             inboxUnreadCount = nextInboxU,
                             unreadCount = (nextTspU + nextInboxU).coerceAtLeast(0),
@@ -2705,60 +2808,135 @@ class VehicleRepository(
         }
     }
 
-    fun markNotificationRead(item: RuiNotificationItem) {
-        if (item.isRead) return
-        _notifications.update { cur ->
-            val nextAlerts = if (item.category == NotificationCategory.VehicleAlert) {
-                cur.vehicleAlerts.map { if (it.id == item.id) it.copy(isRead = true) else it }
-            } else cur.vehicleAlerts
-            val nextInbox = if (item.category == NotificationCategory.Inbox) {
-                cur.inboxMessages.map { if (it.id == item.id) it.copy(isRead = true) else it }
-            } else cur.inboxMessages
-            val nextTspU = if (item.category == NotificationCategory.VehicleAlert) (cur.tspUnreadCount - 1).coerceAtLeast(0) else cur.tspUnreadCount
-            val nextInboxU = if (item.category == NotificationCategory.Inbox) (cur.inboxUnreadCount - 1).coerceAtLeast(0) else cur.inboxUnreadCount
-            cur.copy(
-                vehicleAlerts = nextAlerts,
-                inboxMessages = nextInbox,
-                tspUnreadCount = nextTspU,
-                inboxUnreadCount = nextInboxU,
-                unreadCount = (nextTspU + nextInboxU).coerceAtLeast(0),
-            )
-        }
+    /** 加载指定通知分类的下一页（失败时保留已有列表并仅展示该类错误）。 */
+    fun loadMoreNotifications(category: NotificationCategory) {
         val snap = _uiState.value
-        if (!snap.isDemoMode && snap.isLoggedIn && item.category == NotificationCategory.Inbox && item.canMarkRead) {
-            appScope.launch(Dispatchers.IO) {
-                callBffAdaptive(
-                    path = "web/message/readInboxMessage",
-                    query = mapOf("type" to "1", "id" to item.id),
-                    postBody = emptyMap(),
-                    forcePost = true,
-                ).onFailure {
-                    diagnosticLogger.warn("NOTIFY", "markInboxMessageRead failed ${RuiLogSanitizer.describeThrowable(it)}")
+        if (snap.isDemoMode || !snap.isLoggedIn || !hasCheryAppMessageSession()) return
+        val curNotif = _notifications.value
+        if (curNotif.isLoading || curNotif.loadingMoreCategory != null || !curNotif.hasNextFor(category)) return
+        val nextPage = curNotif.pageFor(category) + 1
+        val accountRev = snap.accountRevision
+        val selectedVin = snap.selectedVehicle?.vin?.trim()?.uppercase(java.util.Locale.ROOT)
+        val rawPhone = cherySdk.session.phone.trim()
+        appScope.launch(Dispatchers.IO) {
+            notificationMutex.withLock {
+                if (_notifications.value.loadingMoreCategory != null || !_notifications.value.hasNextFor(category)) {
+                    return@withLock
+                }
+                _notifications.update { it.copy(loadingMoreCategory = category) }
+                try {
+                    val pageResult = when (category) {
+                        NotificationCategory.VehicleAlert -> fetchVehicleAlertsPage(nextPage, 20, selectedVin)
+                        NotificationCategory.Inbox -> fetchInboxPage(nextPage, 20)
+                        NotificationCategory.OperateLog ->
+                            fetchOperateRecordsPage(selectedVin, rawPhone, nextPage, 20)
+                                ?: Result.success(NotificationPageSlice(emptyList(), nextPage, hasNext = false))
+                    }
+                    if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@withLock
+                    _notifications.update { cur ->
+                        mergeNotificationCategoryResult(
+                            current = cur,
+                            category = category,
+                            result = pageResult,
+                            append = true,
+                            errorFormatter = ::formatNotificationErrorCopy,
+                        ).copy(loadingMoreCategory = null)
+                    }
+                } catch (e: CancellationException) {
+                    _notifications.update { it.copy(loadingMoreCategory = null) }
+                    throw e
+                } catch (e: Exception) {
+                    diagnosticLogger.warn("NOTIFY", "loadMore $category failed ${RuiLogSanitizer.describeThrowable(e)}")
+                    _notifications.update { cur ->
+                        cur.copy(
+                            loadingMoreCategory = null,
+                            categoryErrors = cur.categoryErrors + (category to formatNotificationErrorCopy(e)),
+                        )
+                    }
                 }
             }
         }
     }
 
-    fun markAllInboxRead() {
-        val unreadInbox = _notifications.value.inboxMessages.filter { !it.isRead }
-        if (unreadInbox.isEmpty() && _notifications.value.inboxUnreadCount <= 0) return
-        _notifications.update { cur ->
-            cur.copy(
-                inboxMessages = cur.inboxMessages.map { it.copy(isRead = true) },
-                inboxUnreadCount = 0,
-                unreadCount = cur.tspUnreadCount.coerceAtLeast(0),
-            )
-        }
+    fun markNotificationRead(item: RuiNotificationItem) {
+        if (item.isRead) return
         val snap = _uiState.value
-        if (!snap.isDemoMode && snap.isLoggedIn) {
-            appScope.launch(Dispatchers.IO) {
-                callBffAdaptive(
+        if (snap.isDemoMode || !snap.isLoggedIn || !item.canMarkRead) {
+            // 演示模式或无云端标记已读接口的本地项仅做本地预览态更新
+            if (snap.isDemoMode) {
+                _notifications.update { cur ->
+                    applyMarkReadOutcome(cur, item, Result.success(Unit), ::formatNotificationErrorCopy)
+                }
+            }
+            return
+        }
+        if (item.category != NotificationCategory.Inbox) return
+        val accountRev = snap.accountRevision
+        appScope.launch(Dispatchers.IO) {
+            val outcome = runCatching {
+                cherySdk.markInboxMessageRead(
+                    messageId = item.id,
+                    extraParams = mapOf("type" to "1"),
+                ).first
+            }
+            if (outcome.isFailure) {
+                diagnosticLogger.warn(
+                    "NOTIFY",
+                    "markInboxMessageRead failed ${outcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                )
+            }
+            if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@launch
+            _notifications.update { cur ->
+                applyMarkReadOutcome(cur, item, outcome, ::formatNotificationErrorCopy)
+            }
+        }
+    }
+
+    fun markAllInboxRead() {
+        val curState = _notifications.value
+        val unreadInbox = curState.inboxMessages.filter { !it.isRead }
+        if (unreadInbox.isEmpty() && curState.inboxUnreadCount <= 0) return
+        val snap = _uiState.value
+        if (snap.isDemoMode || !snap.isLoggedIn) {
+            if (snap.isDemoMode) {
+                _notifications.update { cur ->
+                    cur.copy(
+                        inboxMessages = cur.inboxMessages.map { it.copy(isRead = true) },
+                        inboxUnreadCount = 0,
+                        unreadCount = cur.tspUnreadCount.coerceAtLeast(0),
+                    )
+                }
+            }
+            return
+        }
+        val accountRev = snap.accountRevision
+        appScope.launch(Dispatchers.IO) {
+            val outcome = runCatching {
+                cherySdk.callBff(
                     path = "web/message/readInboxMessage",
+                    method = "POST",
                     query = mapOf("type" to "1"),
-                    postBody = emptyMap(),
-                    forcePost = true,
-                ).onFailure {
-                    diagnosticLogger.warn("NOTIFY", "markAllInboxRead failed ${RuiLogSanitizer.describeThrowable(it)}")
+                    body = mapOf("type" to "1"),
+                ).first
+            }
+            if (_uiState.value.accountRevision != accountRev || !_uiState.value.isLoggedIn) return@launch
+            outcome.onSuccess {
+                _notifications.update { cur ->
+                    cur.copy(
+                        inboxMessages = cur.inboxMessages.map { it.copy(isRead = true) },
+                        inboxUnreadCount = 0,
+                        unreadCount = cur.tspUnreadCount.coerceAtLeast(0),
+                        categoryErrors = cur.categoryErrors - NotificationCategory.Inbox,
+                    )
+                }
+            }.onFailure { err ->
+                diagnosticLogger.warn("NOTIFY", "markAllInboxRead failed ${RuiLogSanitizer.describeThrowable(err)}")
+                _notifications.update { cur ->
+                    cur.copy(
+                        categoryErrors = cur.categoryErrors + (
+                            NotificationCategory.Inbox to "全部已读失败：${formatNotificationErrorCopy(err)}"
+                            ),
+                    )
                 }
             }
         }
@@ -2769,33 +2947,40 @@ class VehicleRepository(
         val caps = stateSnap.cabinCapabilities
         val isLegacyV2 = !stateSnap.isDemoMode &&
             stateSnap.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
+        // 二代平台（platform=1）无一键极速降温与自定义温度映射，不误发自定义 18°C 空调
+        if (isLegacyV2 || !caps.quickCool) return
         executeControl(
-            action = if (isLegacyV2) {
-                ControlAction.Climate(turnOn = turnOn, temperatureC = 18.0, minutes = minutes)
-            } else {
-                ControlAction.QuickCool(
-                    turnOn = turnOn,
-                    minutes = minutes,
-                    temperatureC = 18.0,
-                    seatVentPositions = caps.equippedVentSdkSeats,
-                )
-            },
+            action = ControlAction.QuickCool(
+                turnOn = turnOn,
+                minutes = minutes,
+                temperatureC = 18.0,
+                seatVentPositions = caps.equippedVentSdkSeats,
+            ),
             actionLabel = if (turnOn) "一键极速降温" else "关闭极速降温",
         )
     }
 
     fun triggerQuickHeat(turnOn: Boolean = true, minutes: Int = 15) {
-        val caps = _uiState.value.cabinCapabilities
+        val stateSnap = _uiState.value
+        val caps = stateSnap.cabinCapabilities
+        if (!caps.quickHeat) return
+        val isLegacyV2 = !stateSnap.isDemoMode &&
+            stateSnap.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         executeControl(
-            action = ControlAction.QuickHeat(
-                turnOn = turnOn,
-                minutes = minutes,
-                temperatureC = 28.0,
-                frontWindshield = caps.frontDefrost,
-                rearDefrost = caps.rearDefrost,
-                steeringWheel = caps.steeringHeat,
-                seatHeatPositions = caps.equippedHeatSdkSeats,
-            ),
+            action = if (isLegacyV2) {
+                // 二代平台 oneClickHeating 仅支持纯开关，不携带三代自定义温度/时长/座椅/除霜扩展项
+                ControlAction.QuickHeat(turnOn = turnOn)
+            } else {
+                ControlAction.QuickHeat(
+                    turnOn = turnOn,
+                    minutes = minutes,
+                    temperatureC = 28.0,
+                    frontWindshield = caps.frontDefrost,
+                    rearDefrost = caps.rearDefrost,
+                    steeringWheel = caps.steeringHeat,
+                    seatHeatPositions = caps.equippedHeatSdkSeats,
+                )
+            },
             actionLabel = if (turnOn) "一键极速制热" else "关闭极速制热",
         )
     }
@@ -3112,364 +3297,66 @@ class VehicleRepository(
     }
 
     // ------------------------------------------------------------------
-    // 千里眼远程影像三步实验探测（先纯只读探路，仅确认支持后可手动测唤醒推流）
+    // 千里眼与哨兵显式只读检查（严禁唤醒车机、严禁申请推流房间、严禁发实车控车指令）
     // ------------------------------------------------------------------
 
     /**
-     * 第一步（v2 补参纯只读探针）：
-     * 1) 并发拉取只读身份与绑车上下文（getTspUserInfoV2 / bindData / bindList / sentinelStatus / rncStatus / permissions），
-     *    自动识别可用 tuserId / dtspUserId / sdkUserId（严格脱敏，永不输出明文 ID）；
-     * 2) 分别用 Body 参数与 Header 补全后只读探测 /ast/v1/sbx/box/detail 与 /ast/clairvoyance/room/apply，
-     *    0 副作用、不会唤醒车机、遇 429 立即止步。
+     * 显式只读状态与权限检查：
+     * 仅调用 SDK 1.6.0 已知只读查询（权限树、哨兵状态、哨兵盒详情、RNC 状态与账号只读上下文），
+     * 绝不调用 /ast/clairvoyance/room/apply，绝不调用 /asc/v1/vc/eagle/eye 唤醒或推流。
      */
     suspend fun runEagleEyeReadOnlyProbe(): EagleEyeProbeReport = withContext(Dispatchers.IO) {
         val snap = _uiState.value
         val vehicle = snap.selectedVehicle
         if (!snap.isLoggedIn || snap.isDemoMode || vehicle == null || vehicle.vin.isBlank()) {
-            val tip = "请先在「我的」登录真实奇瑞账号并选定车辆后再执行千里眼探测。"
+            val tip = "请先在「我的」登录真实奇瑞账号并选定车辆后再执行只读检查。"
             return@withContext EagleEyeProbeReport(
                 vehicleMasked = vehicle?.vinMasked ?: "未登录",
                 platformLabel = vehicle?.platform?.name ?: "-",
                 verdict = EagleEyeVerdict.NetworkOrOther,
                 verdictDetail = tip,
-                roomApplySummary = "未执行（当前为演示或未登录状态）",
+                roomApplySummary = "已按只读规范跳过（不申请房间、不唤醒、不推流）",
                 sbxDetailSummary = "未执行",
                 eyePermsSummary = "未执行",
-                reportText = "=== 西瓜千里眼只读探测报告 v2（已自动脱敏） ===\n状态: $tip",
+                reportText = "=== 西瓜千里眼显式只读检查报告（已自动脱敏） ===\n状态: $tip",
             )
         }
         val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
-        val session = cherySdk.session
-        val sdkJwt = runCatching { CheryCrypto.parseJwtMeta(session.sdkToken) }.getOrNull()
-        val appJwt = runCatching { CheryCrypto.parseJwtMeta(session.appAccessToken) }.getOrNull()
+        val isNtsp = vehicle.platform == PlatformKind.NTSP_V3
 
-        // 阶段一：纯只读上下文探测（0 副作用）
-        val (tspUserInfoRes, bindDataRes, bindListRes, sentinelRes, rncRes, permsRes) = coroutineScope {
-            val tspUserJob = async { runCatching { cherySdk.getTspUserInfoV2().first } }
-            val bindDataJob = async { runCatching { cherySdk.getBindData(vin).first } }
-            val bindListJob = async { runCatching { cherySdk.getBindList(vin).first } }
-            val sentinelJob = async { runCatching { cherySdk.getSentinelStatus(vin).first } }
-            val rncJob = async { runCatching { cherySdk.getRncStatus(vin).first } }
+        val (permsRes, sentinelRes, rncRes, sbxRes) = coroutineScope {
             val permsJob = async { runCatching { cherySdk.getPermissions(vin) } }
-            EagleEyeContextBundle(
-                tspUserInfo = tspUserJob.await(),
-                bindData = bindDataJob.await(),
-                bindList = bindListJob.await(),
-                sentinelStatus = sentinelJob.await(),
-                rncStatus = rncJob.await(),
-                permissions = permsJob.await(),
-            )
+            val sentinelJob = async {
+                if (isNtsp) runCatching { cherySdk.getSentinelStatus(vin).first }
+                else Result.failure(UnsupportedPlatformException("仅三代 NTSP 平台提供 /asd/v1/sub/sentinel 只读查询"))
+            }
+            val rncJob = async {
+                if (isNtsp) runCatching { cherySdk.getRncStatus(vin).first }
+                else Result.failure(UnsupportedPlatformException("仅三代 NTSP 平台提供 /ast/v1/rnc/status 只读查询"))
+            }
+            val sbxJob = async {
+                if (isNtsp) runCatching { cherySdk.getSentinelBoxDetail(vin).first }
+                else Result.failure(UnsupportedPlatformException("仅三代 NTSP 平台提供 /ast/v1/sbx/box/detail 只读查询"))
+            }
+            listOf(permsJob.await(), sentinelJob.await(), rncJob.await(), sbxJob.await())
         }
-
-        val candidates = extractEagleEyeIdentityCandidates(
-            sdkUserId = session.sdkUserId,
-            sdkJwtUserId = sdkJwt?.userId,
-            sdkJwtDtspUserId = sdkJwt?.dtspUserId,
-            appJwtUserId = appJwt?.userId,
-            appJwtDtspUserId = appJwt?.dtspUserId,
-            tspUserInfo = tspUserInfoRes.getOrNull(),
-            bindData = bindDataRes.getOrNull(),
-            bindList = bindListRes.getOrNull(),
-        )
-        val identityTags = candidates.map { (src, raw) -> "$src(len=${raw.length})" }
-
-        // 阶段二：带参/带头只读对照探测（仅白名单只读路径，遇成功或 429 立即止步）
-        val sbxAttempts = mutableListOf<EagleEyeAttemptResult>()
-        val roomAttempts = mutableListOf<EagleEyeAttemptResult>()
-        var hitRateLimit = false
-
-        val primary = candidates.firstOrNull()
-        val secondary = candidates.getOrNull(1)
-
-        if (primary != null) {
-            val s1 = runCatching {
-                cherySdk.callNtsp("/ast/v1/sbx/box/detail", vin, mapOf("tuserId" to primary.second)).first
-            }
-            sbxAttempts += EagleEyeAttemptResult("body(tuserId@${primary.first})", s1)
-            if (s1.exceptionOrNull() is RateLimitException) hitRateLimit = true
-
-            if (s1.isFailure && !hitRateLimit) {
-                val s2 = runCatching {
-                    cherySdk.callNtsp(
-                        "/ast/v1/sbx/box/detail",
-                        vin,
-                        mapOf(
-                            "tuserId" to primary.second,
-                            "tUserId" to primary.second,
-                            "TuserID" to primary.second,
-                            "userId" to primary.second,
-                        ),
-                    ).first
-                }
-                sbxAttempts += EagleEyeAttemptResult("body(multiKey@${primary.first})", s2)
-                if (s2.exceptionOrNull() is RateLimitException) hitRateLimit = true
-
-                if (s2.isFailure && !hitRateLimit) {
-                    val s3 = runCatching {
-                        postNtspReadOnlyWithExtraHeaders(
-                            path = "/ast/v1/sbx/box/detail",
-                            body = linkedMapOf(
-                                "vin" to vin,
-                                "tuserId" to primary.second,
-                                "userId" to primary.second,
-                            ),
-                            headerUserId = primary.second,
-                            extraHeaders = linkedMapOf(
-                                "TuserID" to primary.second,
-                                "tuserId" to primary.second,
-                                "tUserId" to primary.second,
-                            ),
-                        )
-                    }
-                    sbxAttempts += EagleEyeAttemptResult("hdr(TuserID+tuserId@${primary.first})", s3)
-                    if (s3.exceptionOrNull() is RateLimitException) hitRateLimit = true
-
-                    if (s3.isFailure && !hitRateLimit && secondary != null) {
-                        val s4 = runCatching {
-                            postNtspReadOnlyWithExtraHeaders(
-                                path = "/ast/v1/sbx/box/detail",
-                                body = linkedMapOf(
-                                    "vin" to vin,
-                                    "tuserId" to secondary.second,
-                                    "userId" to secondary.second,
-                                ),
-                                headerUserId = secondary.second,
-                                extraHeaders = linkedMapOf(
-                                    "TuserID" to secondary.second,
-                                    "tuserId" to secondary.second,
-                                    "tUserId" to secondary.second,
-                                ),
-                            )
-                        }
-                        sbxAttempts += EagleEyeAttemptResult("altHdr+body(@${secondary.first})", s4)
-                        if (s4.exceptionOrNull() is RateLimitException) hitRateLimit = true
-                    }
-                }
-            }
-
-            if (!hitRateLimit) {
-                val r1 = runCatching {
-                    cherySdk.applyClairvoyanceRoom(
-                        vin,
-                        mapOf("tuserId" to primary.second, "userId" to primary.second),
-                    ).first
-                }
-                roomAttempts += EagleEyeAttemptResult("body(tuserId+userId@${primary.first})", r1)
-                if (r1.exceptionOrNull() is RateLimitException) hitRateLimit = true
-
-                if (r1.isFailure && !hitRateLimit) {
-                    val r2 = runCatching {
-                        postNtspReadOnlyWithExtraHeaders(
-                            path = "/ast/clairvoyance/room/apply",
-                            body = linkedMapOf(
-                                "vin" to vin,
-                                "vinCode" to vin,
-                                "tuserId" to primary.second,
-                                "userId" to primary.second,
-                            ),
-                            headerUserId = primary.second,
-                            extraHeaders = linkedMapOf(
-                                "TuserID" to primary.second,
-                                "tuserId" to primary.second,
-                                "tUserId" to primary.second,
-                            ),
-                        )
-                    }
-                    roomAttempts += EagleEyeAttemptResult("hdr+vinCode(@${primary.first})", r2)
-                    if (r2.exceptionOrNull() is RateLimitException) hitRateLimit = true
-
-                    if (r2.isFailure && !hitRateLimit && secondary != null) {
-                        val r3 = runCatching {
-                            postNtspReadOnlyWithExtraHeaders(
-                                path = "/ast/clairvoyance/room/apply",
-                                body = linkedMapOf(
-                                    "vin" to vin,
-                                    "vinCode" to vin,
-                                    "tuserId" to secondary.second,
-                                    "userId" to secondary.second,
-                                ),
-                                headerUserId = secondary.second,
-                                extraHeaders = linkedMapOf(
-                                    "TuserID" to secondary.second,
-                                    "tuserId" to secondary.second,
-                                    "tUserId" to secondary.second,
-                                ),
-                            )
-                        }
-                        roomAttempts += EagleEyeAttemptResult("altHdr+body(@${secondary.first})", r3)
-                    }
-                }
-            }
-        } else {
-            val s0 = runCatching { cherySdk.getSentinelBoxDetail(vin).first }
-            sbxAttempts += EagleEyeAttemptResult("default(noUid)", s0)
-            if (s0.exceptionOrNull() !is RateLimitException) {
-                val r0 = runCatching { cherySdk.applyClairvoyanceRoom(vin).first }
-                roomAttempts += EagleEyeAttemptResult("default(noUid)", r0)
-            }
-        }
+        @Suppress("UNCHECKED_CAST")
+        val typedPermsRes = permsRes as Result<List<PermissionNode>>
 
         val report = buildEagleEyeProbeReport(
             vehicleMasked = vehicle.vinMasked,
             platformLabel = "${vehicle.platform}(raw=${vehicle.platformRaw})",
-            roomAttempts = roomAttempts,
-            sbxAttempts = sbxAttempts,
-            permissionsResult = permsRes,
-            identityTags = identityTags,
-            tspUserInfoResult = tspUserInfoRes,
-            bindDataResult = bindDataRes,
-            bindListResult = bindListRes,
+            roomAttempts = emptyList(),
+            sbxAttempts = listOf(EagleEyeAttemptResult("readonly(sbxDetail)", sbxRes)),
+            permissionsResult = typedPermsRes,
             sentinelStatusResult = sentinelRes,
             rncStatusResult = rncRes,
         )
         diagnosticLogger.info(
-            "EAGLE_EYE_TEST",
-            "vin=${vehicle.vinMasked} verdict=${report.verdict.name} ids=$identityTags protocols=${report.detectedProtocols} " +
-                "room=${report.roomApplySummary.take(460)} sbx=${report.sbxDetailSummary.take(420)} perms=${report.eyePermsSummary.take(220)}",
+            "EAGLE_EYE_READONLY",
+            "vin=${vehicle.vinMasked} verdict=${report.verdict.name} sbx=${report.sbxDetailSummary.take(360)} perms=${report.eyePermsSummary.take(220)}",
         )
         report
-    }
-
-    /**
-     * 仅限白名单只读路径（/ast/v1/sbx/box/detail 与 /ast/clairvoyance/room/apply）的补充 Header 签名探测。
-     * 严禁触碰任何 /asc/ 控车或写入路径；POST 严禁自动重试。
-     */
-    private fun postNtspReadOnlyWithExtraHeaders(
-        path: String,
-        body: Map<String, Any?>,
-        headerUserId: String,
-        extraHeaders: Map<String, String>,
-    ): Any? {
-        require(path == "/ast/v1/sbx/box/detail" || path == "/ast/clairvoyance/room/apply") {
-            "仅允许只读白名单路径: $path"
-        }
-        val session = cherySdk.session
-        if (!session.hasNtspSdk) {
-            throw AuthExpiredException("缺少 NTSP sdk_token 或 userId，请重新登录")
-        }
-        val cfg = cherySdk.config
-        val ts = System.currentTimeMillis().toString()
-        val nonce = CheryCrypto.randomNonce()
-        val sign = CheryCrypto.ntspSign(body, cfg.ntspAppSecret, nonce, ts, cfg.brand)
-        val url = "${cfg.ntspBase.trimEnd('/')}$path"
-        val jsonBody = StrictJson.compact(body)
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .post(jsonBody.toRequestBody("application/json; charset=UTF-8".toMediaType()))
-            .header("Content-Type", "application/json; charset=UTF-8")
-            .header("userId", headerUserId.ifBlank { session.sdkUserId })
-            .header("Authorization", session.sdkToken)
-            .header("x-App-Id", cfg.brand)
-            .header("x-App-Sys", "Android")
-            .header("x-App-Sys-Version", "33")
-            .header("x-Mobile-Model", "Pixel 5")
-            .header("timestamp", ts)
-            .header("nonce", nonce)
-            .header("sign", sign)
-        for ((k, v) in extraHeaders) {
-            if (v.isNotBlank()) reqBuilder.header(k, v)
-        }
-        eagleEyeProbeHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw TransportException("$path HTTP ${resp.code}", resp.code, null)
-            }
-            val parsed = runCatching { StrictJson.parseObject(raw) }.getOrElse { err ->
-                throw TransportException("$path JSON 解析失败: ${err.message}", resp.code, err)
-            }
-            val code = parsed["code"]?.toString()?.trim().orEmpty()
-            val msg = (parsed["message"] ?: parsed["msg"] ?: parsed["description"])?.toString()?.trim().orEmpty()
-            return when {
-                code in setOf("401", "A00401", "A01001", "A01002", "TOKEN_EXPIRED") ->
-                    throw AuthExpiredException("$path 认证失效 ($code): $msg")
-                code in setOf("429", "A00429") ->
-                    throw RateLimitException("$path 触发限流 ($code): $msg", 30_000L)
-                code.isEmpty() || code in setOf("000000", "0", "200") ->
-                    parsed["data"] ?: parsed
-                else ->
-                    throw BusinessRejectedException(code = code, serverMessage = msg, operation = path)
-            }
-        }
-    }
-
-    /**
-     * 第三步：仅在第一步确认云端已返回房间后，由用户手动触发单发不重试的唤醒/关闭推流测试。
-     * 严守单发不重试安全红线，且开启前强制校验电量 > 25%。
-     */
-    suspend fun runEagleEyeStreamControl(
-        turnOn: Boolean,
-        roomId: String?,
-        onEvent: (String) -> Unit,
-    ): CommandTicket? = withContext(Dispatchers.IO) {
-        val snap = _uiState.value
-        val vehicle = snap.selectedVehicle
-        if (!snap.isLoggedIn || snap.isDemoMode || vehicle == null || vehicle.vin.isBlank()) {
-            onEvent("错误：请先登录真实奇瑞账号")
-            return@withContext null
-        }
-        if (turnOn) {
-            val soc = snap.vehicleState?.socPercent
-            if (soc != null && soc <= 25) {
-                onEvent("安全拦截：当前电量 ${soc}%，需大于 25% 才可测试唤醒推流")
-                return@withContext null
-            }
-        }
-        val vin = vehicle.vin.trim().uppercase(java.util.Locale.ROOT)
-        val params = buildMap<String, Any?> {
-            put("state", if (turnOn) "1" else "0")
-            if (turnOn && !roomId.isNullOrBlank()) {
-                put("roomId", roomId)
-            }
-        }
-        val actionText = if (turnOn) "开启推流 (state=1${if (!roomId.isNullOrBlank()) ", 携带 roomId" else ""})" else "关闭推流 (state=0)"
-        onEvent("下发: /asc/v1/vc/eagle/eye · $actionText")
-        diagnosticLogger.info("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} start turnOn=$turnOn hasRoomId=${!roomId.isNullOrBlank()}")
-        var uncertainTicket: CommandTicket? = null
-        try {
-            cherySdk.controlFlow(
-                vin = vin,
-                action = ControlAction.Raw("/asc/v1/vc/eagle/eye", params),
-            ).collect { ev ->
-                val cleanMsg = RuiLogSanitizer.sanitizeStreamText(ev.message)
-                val line = "回执[${ev.type}] (${ev.elapsedMs}ms) ${cleanMsg.ifBlank { "-" }}"
-                onEvent(line)
-                diagnosticLogger.info("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} $line")
-            }
-        } catch (e: CommandUncertainException) {
-            uncertainTicket = e.ticket
-            val line = "状态不确定（严禁盲目重发，可点「仅查回执」核验）：${RuiLogSanitizer.describeThrowable(e)}"
-            onEvent(line)
-            diagnosticLogger.warn("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} uncertain $line")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val line = "失败：${RuiLogSanitizer.describeThrowable(e)}"
-            onEvent(line)
-            diagnosticLogger.warn("EAGLE_EYE_CTRL", "vin=${vehicle.vinMasked} failed $line")
-        }
-        uncertainTicket
-    }
-
-    /** 针对千里眼不确定态回执执行单次只读查询（绝不重新发控）。 */
-    suspend fun pollEagleEyeReceipt(
-        ticket: CommandTicket,
-        onEvent: (String) -> Unit,
-    ) = withContext(Dispatchers.IO) {
-        onEvent("仅查回执中…")
-        try {
-            cherySdk.pollReceiptFlow(ticket).collect { ev ->
-                val cleanMsg = RuiLogSanitizer.sanitizeStreamText(ev.message)
-                val line = "查回执[${ev.type}] (${ev.elapsedMs}ms) ${cleanMsg.ifBlank { "-" }}"
-                onEvent(line)
-                diagnosticLogger.info("EAGLE_EYE_CTRL", "poll $line")
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val line = "查回执失败：${RuiLogSanitizer.describeThrowable(e)}"
-            onEvent(line)
-            diagnosticLogger.warn("EAGLE_EYE_CTRL", "poll failed $line")
-        }
     }
 }
 
@@ -3749,31 +3636,37 @@ internal fun buildEagleEyeProbeReport(
             combined.contains("no permission")
     }
 
+    val succeededRoom = succeededRoomAttempt
+    val succeededSbx = succeededSbxAttempt
     val (verdict, detail) = when {
-        succeededRoomAttempt != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
-            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoomAttempt!!.label} 返回千里眼房间或流地址字段，可在下方谨慎测试第三步推流（请确保电量 > 25%，测完立即关闭）。"
+        succeededRoom != null && (detectedRoomId != null || allProtocols.isNotEmpty() || hasStreamOrRoomField) -> {
+            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoom.label} 返回千里眼字段（仅作只读检查，不代表存在可播放视频流，绝不唤醒或推流）。"
         }
-        succeededRoomAttempt != null -> {
-            EagleEyeVerdict.Ready to "房间申请接口通过 ${succeededRoomAttempt!!.label} 返回成功，请复制下方脱敏报告核对返回字段。"
+        succeededRoom != null -> {
+            EagleEyeVerdict.Ready to "云端已通过 ${succeededRoom.label} 返回数据，请复制下方脱敏报告核对字段。"
         }
-        isNoPermErr(lastRoomErr) -> {
-            val rej = lastRoomErr as BusinessRejectedException
+        roomAttempts.isEmpty() && (succeededSbx != null || eyePerms.isNotEmpty()) -> {
+            EagleEyeVerdict.Ready to "只读检查已完成（不唤醒、不申请房间、不推流）；即使命中权限或盒详情也不等于有可播放视频流。"
+        }
+        isNoPermErr(lastRoomErr) || (roomAttempts.isEmpty() && isNoPermErr(lastSbxErr)) -> {
+            val rej = (if (isNoPermErr(lastRoomErr)) lastRoomErr else lastSbxErr) as BusinessRejectedException
             EagleEyeVerdict.NotSupported to "云端返回无权限或车型不支持（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage).ifBlank { "无权限" }}），该车未开通千里眼。"
         }
-        isMissingParamErr(lastRoomErr) || (succeededSbxAttempt == null && isMissingParamErr(lastSbxErr)) -> {
+        isMissingParamErr(lastRoomErr) || (succeededSbx == null && isMissingParamErr(lastSbxErr)) -> {
             val rej = (if (isMissingParamErr(lastRoomErr)) lastRoomErr else lastSbxErr) as BusinessRejectedException
-            EagleEyeVerdict.MissingParams to "接口已通但仍缺少或未识别必填参数（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage)}），复制报告发给我即可核对协议。"
+            EagleEyeVerdict.MissingParams to "只读接口已通但提示缺少参数（${rej.code}: ${RuiLogSanitizer.sanitizeText(rej.serverMessage)}），复制脱敏报告即可核对协议。"
         }
         lastRoomErr is BusinessRejectedException -> {
-            val sbxNote = if (succeededSbxAttempt != null) {
-                "哨兵盒接口已通过 ${succeededSbxAttempt!!.label} 返回数据；"
+            val sbxNote = if (succeededSbx != null) {
+                "哨兵盒只读接口已通过 ${succeededSbx.label} 返回数据；"
             } else {
                 ""
             }
-            EagleEyeVerdict.NetworkOrOther to "${sbxNote}房间申请返回（${lastRoomErr.code}: ${RuiLogSanitizer.sanitizeText(lastRoomErr.serverMessage).ifBlank { "未通过" }}），复制下方脱敏报告即可继续判断。"
+            EagleEyeVerdict.NetworkOrOther to "${sbxNote}接口返回（${lastRoomErr.code}: ${RuiLogSanitizer.sanitizeText(lastRoomErr.serverMessage).ifBlank { "未通过" }}），可复制下方脱敏报告排查。"
         }
         else -> {
-            EagleEyeVerdict.NetworkOrOther to "请求未成功（${lastRoomErr?.javaClass?.simpleName ?: "未知错误"}），请检查网络或复制下方脱敏报告排查。"
+            val errRef = lastRoomErr ?: lastSbxErr
+            EagleEyeVerdict.NetworkOrOther to "只读检查未通过（${errRef?.javaClass?.simpleName ?: "未知错误"}），可复制下方脱敏报告排查。"
         }
     }
 
@@ -3790,8 +3683,12 @@ internal fun buildEagleEyeProbeReport(
             appendLine("0) 身份与绑车只读上下文:")
             contextLines.forEach { appendLine("   - $it") }
         }
-        appendLine("1) roomApply (/ast/clairvoyance/room/apply):")
-        appendLine("   $roomSummary")
+        if (roomAttempts.isNotEmpty()) {
+            appendLine("1) roomApply (/ast/clairvoyance/room/apply):")
+            appendLine("   $roomSummary")
+        } else {
+            appendLine("1) 房间申请/唤醒/推流: 已禁用（严格只读检查）")
+        }
         appendLine("2) sbxDetail (/ast/v1/sbx/box/detail):")
         appendLine("   $boxSummary")
         appendLine("3) eyePerms (权限树筛选):")
@@ -3817,50 +3714,29 @@ private const val OFFICIAL_TSP_ALL_TYPE_CODES =
 private const val OFFICIAL_TSP_SENTINEL_TYPE_CODES = "14,15,996,997"
 
 private data class NotifyFetchBundle(
-    val tsp: Result<List<RuiNotificationItem>>,
-    val inbox: Result<List<RuiNotificationItem>>,
-    val op: Result<Any?>?,
-    val tspUnread: Result<Any?>,
-    val inboxUnread: Result<Any?>,
+    val tsp: Result<NotificationPageSlice>,
+    val inbox: Result<NotificationPageSlice>,
+    val op: Result<NotificationPageSlice>?,
+    val tspUnread: Result<Int>,
+    val inboxUnread: Result<Int>,
 )
 
 /**
- * 将逻辑控车指令映射到当前平台云端真实协议参数（严格对齐奇瑞官方 NTSP/DTSP 反编译定义）：
- * - 三代 NTSP_V3 哨兵模式：官方 `/asc/v1/vc/sentinel/mode` 要求 `controlType` 为 JSON 整数 `1`/`0`（SDK 默认发送字符串 `"1"`/`"0"`）；
- * - 二代 LEGACY_TSP_V2 哨兵模式：官方 `/vehicleRemoteControl/vehicleCommand/sentinelSwitch` 字段名为 `switchState`（SDK 默认误发 `sentinelSwitch`）；
- * - 二代 LEGACY_TSP_V2 方向盘加热：官方 `/vehicleRemoteControl/vehicleCommand/steeringWheelHeat` 字段名为 `switchState`（SDK 默认误发 `steeringWheelHeat`）；
- * - 二代 LEGACY_TSP_V2 关窗：实测 `windowState="0"` 与同协议其他开关一致（SDK 默认 `"2"` 必被拒码 `[1] 1`）。
+ * SDK 1.6.0 已原生修复三代哨兵（整数 controlType）、二代哨兵（switchState）、
+ * 二代方向盘加热（switchState）与二代关窗（windowState="0"），四类动作直接传强类型 ControlAction；
+ * 其他具有独立用途的 ControlAction.Raw 调用原样保留。
  */
 internal fun resolveWireControlAction(
     platform: PlatformKind,
     action: ControlAction,
-): ControlAction = when {
-    platform == PlatformKind.NTSP_V3 && action is ControlAction.SentinelMode -> {
-        ControlAction.Raw(
-            kindOrPath = "/asc/v1/vc/sentinel/mode",
-            params = mapOf("controlType" to if (action.turnOn) 1 else 0),
-        )
+): ControlAction = action
+
+internal fun formatUncertainControlMessage(canQueryReceipt: Boolean): String =
+    if (canQueryReceipt) {
+        "暂未确认结果，请勿重发，可点击「仅查回执」"
+    } else {
+        "缺少回执流水号，请勿重发，请刷新车况"
     }
-    platform == PlatformKind.LEGACY_TSP_V2 && action is ControlAction.SentinelMode -> {
-        ControlAction.Raw(
-            kindOrPath = "sentinelSwitch",
-            params = mapOf("switchState" to if (action.turnOn) 1 else 0),
-        )
-    }
-    platform == PlatformKind.LEGACY_TSP_V2 && action is ControlAction.SteeringWheelHeat -> {
-        ControlAction.Raw(
-            kindOrPath = "steeringWheelHeat",
-            params = mapOf("switchState" to if (action.turnOn) 1 else 0),
-        )
-    }
-    platform == PlatformKind.LEGACY_TSP_V2 && action === ControlAction.WindowClose -> {
-        ControlAction.Raw(
-            kindOrPath = "windowState",
-            params = mapOf("windowState" to "0"),
-        )
-    }
-    else -> action
-}
 
 internal data class ControlAuthFailure(
     val isParamFormatRejected: Boolean,
