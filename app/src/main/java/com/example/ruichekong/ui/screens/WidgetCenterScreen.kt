@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -71,6 +72,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -593,8 +595,9 @@ fun WidgetCenterScreen(
                         }
 
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
-                            val cols = if (maxWidth.value / LocalDensity.current.fontScale < 300f) 4 else 5
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            // 统一采用与上方自定义材质档位一致的每行 4 格均衡排布，多行自然换行不拥挤
+                            val cols = if (maxWidth.value / LocalDensity.current.fontScale < 235f) 3 else 4
+                            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                                 supportedSlots.chunked(cols).forEach { rowSlots ->
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -623,7 +626,7 @@ fun WidgetCenterScreen(
                                                 modifier = Modifier.weight(1f),
                                             )
                                         }
-                                        // 末行不足一整行时补空位，保证每个按钮与上一行等宽对齐
+                                        // 末行不足 4 格时补空位，保证每个按钮与上方整行严格等宽对齐
                                         repeat(cols - rowSlots.size) { Spacer(Modifier.weight(1f)) }
                                     }
                                 }
@@ -881,21 +884,25 @@ private fun WidgetSlotTile(
 ) {
     val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
-    val contentColor = if (selected) scheme.onPrimary else scheme.onSurfaceVariant
-    val tileShape = RoundedCornerShape(17.dp)
+    val bgColor by animateColorAsState(
+        targetValue = if (selected) scheme.primary else scheme.surfaceContainer,
+        animationSpec = tween(170),
+        label = "widgetSlotBg",
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) scheme.onPrimary else scheme.onSurfaceVariant,
+        animationSpec = tween(170),
+        label = "widgetSlotFg",
+    )
+    val tileShape = RoundedCornerShape(13.dp)
 
     Box(
         modifier = modifier
-            .height(66.dp)
+            .height(48.dp)
             .alpha(if (enabled || selected) 1f else 0.42f)
-            .ruiPressScale(interaction, pressedScale = 0.92f, enabled = enabled)
+            .ruiPressScale(interaction, pressedScale = 0.94f, enabled = enabled)
             .clip(tileShape)
-            .background(if (selected) scheme.primary else scheme.surfaceContainer)
-            .border(
-                width = 0.75.dp,
-                color = if (selected) Color.Transparent else scheme.outlineVariant.copy(alpha = 0.38f),
-                shape = tileShape,
-            )
+            .background(bgColor)
             .toggleable(
                 value = selected,
                 interactionSource = interaction,
@@ -903,18 +910,19 @@ private fun WidgetSlotTile(
                 enabled = enabled,
                 role = Role.Checkbox,
                 onValueChange = { onClick() },
-            ),
+            )
+            .padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterVertically),
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.5.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = contentColor,
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(14.5.dp),
             )
             Text(
                 text = label,
@@ -924,6 +932,7 @@ private fun WidgetSlotTile(
                 color = contentColor,
                 maxLines = 1,
                 softWrap = false,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

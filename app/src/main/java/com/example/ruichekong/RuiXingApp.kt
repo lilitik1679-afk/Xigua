@@ -4,7 +4,10 @@ import android.app.Application
 import android.content.Context
 import com.chery.sdk.CheryConfig
 import com.chery.sdk.CherySdk
+import com.chery.sdk.storage.AndroidKeystoreSessionStore
+import com.chery.sdk.transport.FastOkHttpTransport
 import com.example.ruichekong.data.DemoVehicleFactory
+import com.example.ruichekong.data.RuiDiagnosticHttpTransport
 import com.example.ruichekong.data.RuiDiagnosticLogger
 import com.example.ruichekong.data.RuiPreferencesStore
 import com.example.ruichekong.data.VehicleRepository
@@ -35,19 +38,24 @@ class RuiXingApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        // 沿用 SDK v1.6.0 移动端抗弱网默认配置（15s 建连 / 20s 读 / 15s 写 / 尊重系统代理 / 双栈 DNS / 读断连 HTTP/1.1 自愈），
-        // 并将读超时微调至 22s 兼顾奇瑞二代老网关；开启车型能力自动适配，使用具名参数保持向前兼容
-        cherySdk = CherySdk.create(
-            context = this,
-            config = CheryConfig(
-                readTimeoutMs = 22_000L,
-                autoAdaptControlToCapabilities = true,
-                enforceCapabilityCheck = false,
-            ),
-        )
         preferencesStore = RuiPreferencesStore(this)
         diagnosticLogger = RuiDiagnosticLogger.create(this)
         installCrashRecorder(diagnosticLogger)
+        // 沿用 SDK v1.6.0 移动端抗弱网默认配置（15s 建连 / 20s 读 / 15s 写 / 尊重系统代理 / 双栈 DNS / 读断连 HTTP/1.1 自愈），
+        // 并将读超时微调至 22s 兼顾奇瑞二代老网关；通过 RuiDiagnosticHttpTransport 透明包裹底层传输以抓取全链路脱敏接口日志
+        val sdkConfig = CheryConfig(
+            readTimeoutMs = 22_000L,
+            autoAdaptControlToCapabilities = true,
+            enforceCapabilityCheck = false,
+        )
+        cherySdk = CherySdk(
+            config = sdkConfig,
+            sessionStore = AndroidKeystoreSessionStore(applicationContext),
+            transport = RuiDiagnosticHttpTransport(
+                delegate = FastOkHttpTransport(sdkConfig),
+                logger = diagnosticLogger,
+            ),
+        )
         vehicleRepository = VehicleRepository(
             context = this,
             cherySdk = cherySdk,

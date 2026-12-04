@@ -233,6 +233,7 @@ data class AirStatusCabinHints(
     val rearDefrostOn: Boolean? = null,
     val airPurifyPresent: Boolean = false,
     val airPurifyOn: Boolean? = null,
+    val fetchedAtMs: Long = 0L,
 ) {
     val hasAnySeatHint: Boolean get() = seatHeatPresent.isNotEmpty() || seatVentPresent.isNotEmpty()
 }
@@ -780,7 +781,10 @@ fun parseCarOperateRecords(payload: Any?): List<RuiNotificationItem> {
  * 解析 `/asd/v1/vehicle/air` 载荷中的座椅加热/通风、方向盘加热、前后除霜与空气净化能力及当前状态，
  * 自动过滤 CAN 哨兵值（null / 255 / 65535 / 0xFF / -1）。
  */
-fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
+fun parseAirStatusCabinSnapshot(
+    payload: Any?,
+    fetchedAtMs: Long = System.currentTimeMillis(),
+): AirStatusCabinHints {
     if (payload == null) return AirStatusCabinHints()
     val flat = LinkedHashMap<String, Any?>()
     fun collect(node: Any?, depth: Int) {
@@ -811,11 +815,15 @@ fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
         if (text.isEmpty() || text in setOf("null", "none", "ff", "0xff", "ffff", "0xffff", "255", "65535", "-1")) {
             return null
         }
-        if (text == "true" || text == "on") return 1
+        if (text == "true" || text == "on" || text == "low") return 1
+        if (text == "mid" || text == "medium") return 2
+        if (text == "high") return 3
         if (text == "false" || text == "off") return 0
         val n = when (raw) {
             is Number -> raw.toInt()
-            else -> text.toIntOrNull()
+            else -> text.toIntOrNull() ?: text.toDoubleOrNull()?.let { d ->
+                if (d.isFinite() && d == kotlin.math.floor(d)) d.toInt() else null
+            }
         } ?: return null
         return if (n in 0..3) n else null
     }
@@ -844,24 +852,35 @@ fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
     var airPurifyPresent = false
     var airPurifyOn: Boolean? = null
 
-    val seatHeatKeyMap = mapOf(
-        SeatPosition.Driver to listOf("mseatheating", "driverseatheat", "driverheating", "flseatheat", "mainseatheat", "leftfrontseatheat"),
-        SeatPosition.Passenger to listOf("pseatheating", "passengerseatheat", "passengerheating", "frseatheat", "copilotsseatheat", "rightfrontseatheat"),
-        SeatPosition.RearLeft to listOf("blseatheating", "rlseatheat", "rearleftseatheat", "secondleftseatheat"),
-        SeatPosition.RearCenter to listOf("bmseatheating", "rmseatheat", "rearmidseatheat", "rearcenterseatheat"),
-        SeatPosition.RearRight to listOf("brseatheating", "rrseatheat", "rearrightseatheat", "secondrightseatheat"),
-        SeatPosition.ThirdLeft to listOf("thrleftseatheating", "thirdleftseatheat"),
-        SeatPosition.ThirdRight to listOf("thrrightseatheating", "thirdrightseatheat"),
+    // 优先匹配三排/二排带排号后缀键（如 mSeatHeatingState2 / lSeatVentilateState2），防止被前排 mSeat* 前缀误吞
+    val seatHeatKeyMap = linkedMapOf(
+        SeatPosition.ThirdLeft to listOf("thrleftseatheating", "thrleftseatheat", "lseatheatingstate3", "lseatheat3", "thirdleftseatheat"),
+        SeatPosition.ThirdRight to listOf("thrrightseatheating", "thrrightseatheat", "rseatheatingstate3", "rseatheat3", "thirdrightseatheat"),
+        SeatPosition.RearCenter to listOf("mseatheatingstate2", "mseatheatstate2", "bmseatheating", "bmseatheat", "rmseatheat", "rearmidseatheat", "rearcenterseatheat"),
+        SeatPosition.RearLeft to listOf("lseatheatingstate2", "lseatheatstate2", "blseatheating", "blseatheat", "rlseatheat", "rearleftseatheat", "secondleftseatheat"),
+        SeatPosition.RearRight to listOf("rseatheatingstate2", "rseatheatstate2", "brseatheating", "brseatheat", "rrseatheat", "rearrightseatheat", "secondrightseatheat"),
+        SeatPosition.Passenger to listOf("pseatheating", "pseatheat", "fseatheating", "fseatheat", "passengerseatheat", "passengerheating", "frseatheat", "copilotsseatheat", "copilotseatheat", "rightfrontseatheat"),
+        SeatPosition.Driver to listOf("dseatheating", "dseatheat", "mseatheating", "mseatheat", "driverseatheat", "driverheating", "flseatheat", "mainseatheat", "leftfrontseatheat"),
     )
-    val seatVentKeyMap = mapOf(
-        SeatPosition.Driver to listOf("mseatairy", "mseatvent", "driverseatvent", "drivervent", "flseatvent", "mainseatvent", "leftfrontseatvent"),
-        SeatPosition.Passenger to listOf("pseatairy", "pseatvent", "passengerseatvent", "passengervent", "frseatvent", "rightfrontseatvent"),
-        SeatPosition.RearLeft to listOf("blseatairy", "blseatvent", "rlseatvent", "rearleftseatvent", "secondleftseatvent"),
-        SeatPosition.RearCenter to listOf("bmseatairy", "bmseatvent", "rmseatvent", "rearmidseatvent"),
-        SeatPosition.RearRight to listOf("brseatairy", "brseatvent", "rrseatvent", "rearrightseatvent", "secondrightseatvent"),
-        SeatPosition.ThirdLeft to listOf("thrleftseatairy", "thrleftseatvent", "thirdleftseatvent"),
-        SeatPosition.ThirdRight to listOf("thrrightseatairy", "thrrightseatvent", "thirdrightseatvent"),
+    val seatVentKeyMap = linkedMapOf(
+        SeatPosition.ThirdLeft to listOf("thrleftseatairy", "thrleftseatvent", "lseatventilatestate3", "lseatventilationstate3", "lseatvent3", "thirdleftseatvent"),
+        SeatPosition.ThirdRight to listOf("thrrightseatairy", "thrrightseatvent", "rseatventilatestate3", "rseatventilationstate3", "rseatvent3", "thirdrightseatvent"),
+        SeatPosition.RearCenter to listOf("mseatventilatestate2", "mseatventilationstate2", "mseatventstate2", "bmseatairy", "bmseatvent", "rmseatvent", "rearmidseatvent", "rearcenterseatvent"),
+        SeatPosition.RearLeft to listOf("lseatventilatestate2", "lseatventilationstate2", "lseatventstate2", "blseatairy", "blseatvent", "rlseatvent", "rearleftseatvent", "secondleftseatvent"),
+        SeatPosition.RearRight to listOf("rseatventilatestate2", "rseatventilationstate2", "rseatventstate2", "brseatairy", "brseatvent", "rrseatvent", "rearrightseatvent", "secondrightseatvent"),
+        SeatPosition.Passenger to listOf("pseatairy", "fseatairy", "pseatvent", "fseatvent", "pseatcool", "passengerseatvent", "passengervent", "frseatvent", "copilotseatvent", "copilotsseatvent", "rightfrontseatvent"),
+        SeatPosition.Driver to listOf("dseatairy", "mseatairy", "dseatvent", "mseatvent", "dseatcool", "mseatcool", "driverseatvent", "drivervent", "flseatvent", "mainseatvent", "leftfrontseatvent"),
     )
+    val genericDriverHeatExact = setOf("seatheatingstate", "seatheatstate", "seatheating")
+    val genericDriverVentExact = setOf("seatventilatestate", "seatventilationstate", "seatventstate", "seatairystate", "seatairy", "seatvent")
+
+    fun recordSeat(map: MutableMap<SeatPosition, Int>, present: MutableSet<SeatPosition>, pos: SeatPosition, lv: Int) {
+        present += pos
+        val prev = map[pos]
+        if (prev == null || (prev == 0 && lv > 0)) {
+            map[pos] = lv
+        }
+    }
 
     for ((rawKey, rawVal) in flat) {
         val normKey = rawKey.lowercase(Locale.ROOT).replace("_", "").replace("-", "")
@@ -869,25 +888,27 @@ fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
         for ((pos, aliases) in seatHeatKeyMap) {
             if (aliases.any { normKey == it || normKey.startsWith(it) }) {
                 val lv = parseValidLevel(rawVal)
-                if (lv != null) {
-                    heatPresent += pos
-                    heatLevels[pos] = lv
-                }
+                if (lv != null) recordSeat(heatLevels, heatPresent, pos, lv)
                 matchedSeat = true
                 break
             }
+        }
+        if (!matchedSeat && normKey in genericDriverHeatExact) {
+            parseValidLevel(rawVal)?.let { recordSeat(heatLevels, heatPresent, SeatPosition.Driver, it) }
+            matchedSeat = true
         }
         if (matchedSeat) continue
         for ((pos, aliases) in seatVentKeyMap) {
             if (aliases.any { normKey == it || normKey.startsWith(it) }) {
                 val lv = parseValidLevel(rawVal)
-                if (lv != null) {
-                    ventPresent += pos
-                    ventLevels[pos] = lv
-                }
+                if (lv != null) recordSeat(ventLevels, ventPresent, pos, lv)
                 matchedSeat = true
                 break
             }
+        }
+        if (!matchedSeat && normKey in genericDriverVentExact) {
+            parseValidLevel(rawVal)?.let { recordSeat(ventLevels, ventPresent, SeatPosition.Driver, it) }
+            matchedSeat = true
         }
         if (matchedSeat) continue
 
@@ -932,6 +953,7 @@ fun parseAirStatusCabinSnapshot(payload: Any?): AirStatusCabinHints {
         rearDefrostOn = rearDefrostOn,
         airPurifyPresent = airPurifyPresent,
         airPurifyOn = airPurifyOn,
+        fetchedAtMs = fetchedAtMs,
     )
 }
 

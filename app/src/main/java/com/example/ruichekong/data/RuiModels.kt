@@ -211,6 +211,37 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         }
     }
 
+    // 从原始遥测补充 SDK 未映射的座椅加热/通风别名键（如 mSeatAiry / dSeatAiryState / dSeatVentilationState / seatVentilateState 等）
+    val rawCabinSupplement = if (state.rawRedacted.isNotEmpty()) {
+        parseAirStatusCabinSnapshot(state.rawRedacted, fetchedAtMs = state.fetchedAtMs)
+    } else {
+        null
+    }
+    val cleanedSeatHeating = buildMap<String, Int> {
+        state.seatHeating.forEach { (k, v) ->
+            if (v in 0..3) put(k, v)
+        }
+        rawCabinSupplement?.seatHeatLevels?.forEach { (pos, lv) ->
+            val key = pos.sdkPosition.stateKey
+            val existing = this[key]
+            if (existing == null || (existing == 0 && lv > 0)) {
+                put(key, lv.coerceIn(0, 3))
+            }
+        }
+    }
+    val cleanedSeatVentilating = buildMap<String, Int> {
+        state.seatVentilating.forEach { (k, v) ->
+            if (v in 0..3) put(k, v)
+        }
+        rawCabinSupplement?.seatVentLevels?.forEach { (pos, lv) ->
+            val key = pos.sdkPosition.stateKey
+            val existing = this[key]
+            if (existing == null || (existing == 0 && lv > 0)) {
+                put(key, lv.coerceIn(0, 3))
+            }
+        }
+    }
+
     fun cleanRange(v: Double?): Double? = v?.takeIf { it.isFinite() && it in 0.0..3000.0 }
 
     fun parseRawPositiveRange(maxValue: Double, vararg keys: String): Double? {
@@ -383,6 +414,8 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         afterOilKm = cleanedAfterOil,
         engineRunning = cleanedEngineRunning,
         windowsState = cleanedWindows,
+        seatHeating = cleanedSeatHeating,
+        seatVentilating = cleanedSeatVentilating,
         cabinTempC = cleanedCabinTemp,
         acTargetTempC = cleanedAcTargetTemp,
         tyres = cleanedTyres,
@@ -1240,6 +1273,12 @@ fun resolveCabinCapabilities(
 
 /**
  * 将实时车况中的座椅加热/通风档位、方向盘加热与后挡除霜状态同步到座舱 UI 状态。
+ *
+ * 重点处理三代实车中 `/asd/v1/vehicle/rtData` 与 `/asd/v1/vehicle/air` 不同步的问题：
+ * - 若 `rtData` 对应座位报 `0` 或缺省，而 `/asd/v1/vehicle/air`（较新或同窗）已报有效开启档位（1..3），
+ *   绝不被 `0 ?: air` 短路抹平；
+ * - 若 `/asd/v1/vehicle/air` 比 `rtData` 更新，以更近的 `/asd/v1/vehicle/air` 为准；
+ * - 若同一座位同时报出加热与通风非零（旧帧滞留切换模式），优先保留与当前模式或较新源一致的方向。
  */
 fun syncCabinComfortFromState(
     state: VehicleState?,
@@ -1247,22 +1286,407 @@ fun syncCabinComfortFromState(
     airHints: AirStatusCabinHints? = null,
 ): CabinComfortState {
     if (state == null && airHints == null) return current
+    val stateTs = state?.fetchedAtMs ?: 0L
+    val airTs = airHints?.fetchedAtMs ?: 0L
+    val airIsNewer = airHints != null && (state == null || (airTs > 0L && (stateTs <= 0L || airTs >= stateTs)))
+    val airNotStale = airHints != null && (airTs <= 0L || stateTs <= 0L || airTs >= stateTs - 20_000L)
+
+    fun pickLevel(rtVal: Int?, airVal: Int?): Int {
+        val rt = rtVal?.coerceIn(0, 3)
+        val air = airVal?.coerceIn(0, 3)
+        return when {
+            rt == null -> air ?: 0
+            air == null -> rt
+            airIsNewer -> air
+            rt == 0 && air > 0 && airNotStale -> air
+            else -> rt
+        }
+    }
+
     val seats = buildMap {
         SeatPosition.entries.forEach { pos ->
             val key = pos.sdkPosition.stateKey
-            val heatLv = (state?.seatHeating?.get(key) ?: airHints?.seatHeatLevels?.get(pos) ?: 0).coerceIn(0, 3)
-            val ventLv = (state?.seatVentilating?.get(key) ?: airHints?.seatVentLevels?.get(pos) ?: 0).coerceIn(0, 3)
+            val rtHeat = state?.seatHeating?.get(key)
+            val rtVent = state?.seatVentilating?.get(key)
+            val airHeat = airHints?.seatHeatLevels?.get(pos)
+            val airVent = airHints?.seatVentLevels?.get(pos)
+            val heatLv = pickLevel(rtHeat, airHeat)
+            val ventLv = pickLevel(rtVent, airVent)
             when {
-                heatLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Heat, heatLv))
+                heatLv > 0 && ventLv > 0 -> {
+                    val preferVent = when {
+                        airIsNewer && (airVent ?: 0) > 0 && (airHeat ?: 0) == 0 -> true
+                        airIsNewer && (airHeat ?: 0) > 0 && (airVent ?: 0) == 0 -> false
+                        current.seat(pos).mode == SeatThermalMode.Vent -> true
+                        else -> false
+                    }
+                    if (preferVent) {
+                        put(pos, SeatThermalState(SeatThermalMode.Vent, ventLv))
+                    } else {
+                        put(pos, SeatThermalState(SeatThermalMode.Heat, heatLv))
+                    }
+                }
                 ventLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Vent, ventLv))
+                heatLv > 0 -> put(pos, SeatThermalState(SeatThermalMode.Heat, heatLv))
             }
         }
     }
+    val airSteer = airHints?.steeringHeatOn
+    val stateSteer = state?.steeringHeatOn
+    val resolvedSteering = when {
+        airIsNewer && airSteer != null -> airSteer
+        stateSteer != null -> stateSteer
+        airSteer != null -> airSteer
+        else -> current.steeringHeatOn
+    }
+    val airRear = airHints?.rearDefrostOn
+    val stateRear = state?.rearDefrostOn
+    val resolvedRearDefrost = when {
+        airIsNewer && airRear != null -> airRear
+        stateRear != null -> stateRear
+        airRear != null -> airRear
+        else -> current.rearDefrostOn
+    }
     return current.copy(
         seats = seats,
-        steeringHeatOn = state?.steeringHeatOn ?: airHints?.steeringHeatOn ?: current.steeringHeatOn,
-        rearDefrostOn = state?.rearDefrostOn ?: airHints?.rearDefrostOn ?: current.rearDefrostOn,
+        steeringHeatOn = resolvedSteering,
+        rearDefrostOn = resolvedRearDefrost,
         airPurifyOn = airHints?.airPurifyOn ?: current.airPurifyOn,
+    )
+}
+
+/**
+ * 车端已受理 / 确认执行成功后的短时座舱遥测滞后保护覆盖层（默认 45 秒自动过期）：
+ * 解决奇瑞实车在座椅通风/加热、方向盘加热、除霜、空调执行 `SUCCESS` 后，
+ * 紧随其后的 `STATE_SYNCED` 查回的 `rtData` 仍滞留执行前旧值（如 `dSeatVentilateState=0`）导致图标瞬间回灰的问题。
+ * 只要云端回读值已追平目标态或变化为新的真实值，该字段覆盖立即自动释放。
+ */
+internal data class ConfirmedCabinOverlay(
+    val updatedAtMs: Long,
+    val seatHeatTargets: Map<String, Int> = emptyMap(),
+    val seatHeatPre: Map<String, Int?> = emptyMap(),
+    val seatVentTargets: Map<String, Int> = emptyMap(),
+    val seatVentPre: Map<String, Int?> = emptyMap(),
+    val steeringHeatTarget: Boolean? = null,
+    val steeringHeatPre: Boolean? = null,
+    val frontDefrostTarget: Boolean? = null,
+    val frontDefrostPre: Boolean? = null,
+    val rearDefrostTarget: Boolean? = null,
+    val rearDefrostPre: Boolean? = null,
+    val acOnTarget: Boolean? = null,
+    val acOnPre: Boolean? = null,
+    val acTargetTempC: Double? = null,
+) {
+    val isEmpty: Boolean
+        get() = seatHeatTargets.isEmpty() &&
+            seatVentTargets.isEmpty() &&
+            steeringHeatTarget == null &&
+            frontDefrostTarget == null &&
+            rearDefrostTarget == null &&
+            acOnTarget == null
+}
+
+internal const val CONFIRMED_CABIN_OVERLAY_TTL_MS = 45_000L
+
+/** 根据已受理/成功执行的座舱指令构建或叠加短时覆盖层。 */
+internal fun mergeCabinOverlayForControl(
+    existing: ConfirmedCabinOverlay?,
+    action: ControlAction,
+    preState: VehicleState?,
+    nowMs: Long,
+): ConfirmedCabinOverlay? {
+    val base = existing?.takeIf { nowMs - it.updatedAtMs <= CONFIRMED_CABIN_OVERLAY_TTL_MS }
+    val heatTargets = (base?.seatHeatTargets ?: emptyMap()).toMutableMap()
+    val heatPre = (base?.seatHeatPre ?: emptyMap()).toMutableMap()
+    val ventTargets = (base?.seatVentTargets ?: emptyMap()).toMutableMap()
+    val ventPre = (base?.seatVentPre ?: emptyMap()).toMutableMap()
+    var steerTarget = base?.steeringHeatTarget
+    var steerPre = base?.steeringHeatPre
+    var frontDefrostTarget = base?.frontDefrostTarget
+    var frontDefrostPre = base?.frontDefrostPre
+    var rearDefrostTarget = base?.rearDefrostTarget
+    var rearDefrostPre = base?.rearDefrostPre
+    var acOnTarget = base?.acOnTarget
+    var acOnPre = base?.acOnPre
+    var acTempTarget = base?.acTargetTempC
+    var touched = false
+
+    fun applySeat(key: String, mode: SdkSeatThermalMode, rawLevel: Int) {
+        val lv = rawLevel.coerceIn(0, 3)
+        if (mode == SdkSeatThermalMode.HEATING) {
+            if (key !in heatPre) heatPre[key] = preState?.seatHeating?.get(key)
+            heatTargets[key] = lv
+            if (lv > 0) {
+                if (key !in ventPre) ventPre[key] = preState?.seatVentilating?.get(key)
+                ventTargets[key] = 0
+            }
+        } else {
+            if (key !in ventPre) ventPre[key] = preState?.seatVentilating?.get(key)
+            ventTargets[key] = lv
+            if (lv > 0) {
+                if (key !in heatPre) heatPre[key] = preState?.seatHeating?.get(key)
+                heatTargets[key] = 0
+            }
+        }
+        touched = true
+    }
+
+    when (action) {
+        is ControlAction.SeatThermal -> applySeat(action.position.stateKey, action.mode, action.level)
+        is ControlAction.MultiSeatThermal -> {
+            action.seats.forEach { (pair, lv) -> applySeat(pair.first.stateKey, pair.second, lv) }
+        }
+        is ControlAction.SteeringWheelHeat -> {
+            if (steerTarget == null) steerPre = preState?.steeringHeatOn
+            steerTarget = action.turnOn
+            touched = true
+        }
+        is ControlAction.FrontWindshield -> {
+            if (frontDefrostTarget == null) frontDefrostPre = preState?.frontDefrostOn
+            frontDefrostTarget = action.turnOn
+            touched = true
+        }
+        is ControlAction.RearWindowDefrost -> {
+            if (rearDefrostTarget == null) rearDefrostPre = preState?.rearDefrostOn
+            rearDefrostTarget = action.turnOn
+            touched = true
+        }
+        is ControlAction.Climate -> {
+            if (acOnTarget == null) acOnPre = preState?.acOn
+            acOnTarget = action.turnOn
+            acTempTarget = action.temperatureC
+            if (action.frontDefrosting || !action.turnOn) {
+                if (frontDefrostTarget == null) frontDefrostPre = preState?.frontDefrostOn
+                frontDefrostTarget = if (action.turnOn) action.frontDefrosting else false
+            }
+            if (action.backDefrosting || !action.turnOn) {
+                if (rearDefrostTarget == null) rearDefrostPre = preState?.rearDefrostOn
+                rearDefrostTarget = if (action.turnOn) action.backDefrosting else false
+            }
+            action.seatThermal.forEach { (pair, lv) -> applySeat(pair.first.stateKey, pair.second, lv) }
+            touched = true
+        }
+        is ControlAction.QuickCool -> {
+            if (acOnTarget == null) acOnPre = preState?.acOn
+            acOnTarget = action.turnOn
+            acTempTarget = action.temperatureC
+            action.seatVentPositions.forEach { pos -> applySeat(pos.stateKey, SdkSeatThermalMode.VENTILATION, if (action.turnOn) 3 else 0) }
+            touched = true
+        }
+        is ControlAction.QuickHeat -> {
+            if (acOnTarget == null) acOnPre = preState?.acOn
+            acOnTarget = action.turnOn
+            acTempTarget = action.temperatureC
+            if (action.frontWindshield || !action.turnOn) {
+                if (frontDefrostTarget == null) frontDefrostPre = preState?.frontDefrostOn
+                frontDefrostTarget = if (action.turnOn) action.frontWindshield else false
+            }
+            if (action.rearDefrost || !action.turnOn) {
+                if (rearDefrostTarget == null) rearDefrostPre = preState?.rearDefrostOn
+                rearDefrostTarget = if (action.turnOn) action.rearDefrost else false
+            }
+            if (action.steeringWheel || (!action.turnOn && preState?.steeringHeatOn == true)) {
+                if (steerTarget == null) steerPre = preState?.steeringHeatOn
+                steerTarget = if (action.turnOn) action.steeringWheel else false
+            }
+            action.seatHeatPositions.forEach { pos -> applySeat(pos.stateKey, SdkSeatThermalMode.HEATING, if (action.turnOn) 3 else 0) }
+            touched = true
+        }
+        else -> return base
+    }
+    if (!touched) return base
+    return ConfirmedCabinOverlay(
+        updatedAtMs = nowMs,
+        seatHeatTargets = heatTargets.toMap(),
+        seatHeatPre = heatPre.toMap(),
+        seatVentTargets = ventTargets.toMap(),
+        seatVentPre = ventPre.toMap(),
+        steeringHeatTarget = steerTarget,
+        steeringHeatPre = steerPre,
+        frontDefrostTarget = frontDefrostTarget,
+        frontDefrostPre = frontDefrostPre,
+        rearDefrostTarget = rearDefrostTarget,
+        rearDefrostPre = rearDefrostPre,
+        acOnTarget = acOnTarget,
+        acOnPre = acOnPre,
+        acTargetTempC = acTempTarget,
+    )
+}
+
+/**
+ * 将云端回读的 [VehicleState] 与短时确认覆盖层对齐：
+ * - 若云端已反映目标态或发生变化，自动释放对应项覆盖；
+ * - 若云端仍滞留执行前旧值（或缺失该键），保留车端已确认执行成功的目标态，防止图标闪烁回灰。
+ * 返回 `(对齐后的状态, 剩余未追平覆盖层或 null, 被保护的字段描述列表)`。
+ */
+internal fun reconcileVehicleStateWithCabinOverlay(
+    state: VehicleState,
+    overlay: ConfirmedCabinOverlay?,
+    nowMs: Long,
+): Triple<VehicleState, ConfirmedCabinOverlay?, List<String>> {
+    if (overlay == null || nowMs - overlay.updatedAtMs > CONFIRMED_CABIN_OVERLAY_TTL_MS || overlay.isEmpty) {
+        return Triple(state, null, emptyList())
+    }
+    val preserved = mutableListOf<String>()
+    val hMut = state.seatHeating.toMutableMap()
+    val vMut = state.seatVentilating.toMutableMap()
+    val nextHeatTargets = mutableMapOf<String, Int>()
+    val nextHeatPre = mutableMapOf<String, Int?>()
+    val nextVentTargets = mutableMapOf<String, Int>()
+    val nextVentPre = mutableMapOf<String, Int?>()
+
+    overlay.seatHeatTargets.forEach { (key, target) ->
+        val live = hMut[key]
+        val pre = overlay.seatHeatPre[key]
+        val isStale = live == null || (live != target && (live == pre || (target > 0 && live == 0)))
+        if (isStale) {
+            hMut[key] = target
+            nextHeatTargets[key] = target
+            nextHeatPre[key] = pre
+            preserved += "heat:$key=$target"
+        }
+    }
+    overlay.seatVentTargets.forEach { (key, target) ->
+        val live = vMut[key]
+        val pre = overlay.seatVentPre[key]
+        val isStale = live == null || (live != target && (live == pre || (target > 0 && live == 0)))
+        if (isStale) {
+            vMut[key] = target
+            nextVentTargets[key] = target
+            nextVentPre[key] = pre
+            preserved += "vent:$key=$target"
+        }
+    }
+
+    var nextSteer = state.steeringHeatOn
+    var remainSteerTarget: Boolean? = null
+    var remainSteerPre: Boolean? = null
+    overlay.steeringHeatTarget?.let { target ->
+        val live = state.steeringHeatOn
+        if (live == null || (live != target && live == overlay.steeringHeatPre)) {
+            nextSteer = target
+            remainSteerTarget = target
+            remainSteerPre = overlay.steeringHeatPre
+            preserved += "steer=$target"
+        }
+    }
+
+    var nextFrontDefrost = state.frontDefrostOn
+    var remainFrontTarget: Boolean? = null
+    var remainFrontPre: Boolean? = null
+    overlay.frontDefrostTarget?.let { target ->
+        val live = state.frontDefrostOn
+        if (live == null || (live != target && live == overlay.frontDefrostPre)) {
+            nextFrontDefrost = target
+            remainFrontTarget = target
+            remainFrontPre = overlay.frontDefrostPre
+            preserved += "frontDefrost=$target"
+        }
+    }
+
+    var nextRearDefrost = state.rearDefrostOn
+    var remainRearTarget: Boolean? = null
+    var remainRearPre: Boolean? = null
+    overlay.rearDefrostTarget?.let { target ->
+        val live = state.rearDefrostOn
+        if (live == null || (live != target && live == overlay.rearDefrostPre)) {
+            nextRearDefrost = target
+            remainRearTarget = target
+            remainRearPre = overlay.rearDefrostPre
+            preserved += "rearDefrost=$target"
+        }
+    }
+
+    var nextAcOn = state.acOn
+    var nextAcTemp = state.acTargetTempC
+    var remainAcTarget: Boolean? = null
+    var remainAcPre: Boolean? = null
+    var remainAcTemp: Double? = null
+    overlay.acOnTarget?.let { target ->
+        val live = state.acOn
+        if (live == null || (live != target && live == overlay.acOnPre)) {
+            nextAcOn = target
+            if (target && overlay.acTargetTempC != null) nextAcTemp = overlay.acTargetTempC
+            remainAcTarget = target
+            remainAcPre = overlay.acOnPre
+            remainAcTemp = overlay.acTargetTempC
+            preserved += "ac=$target"
+        }
+    }
+
+    val nextOverlay = ConfirmedCabinOverlay(
+        updatedAtMs = overlay.updatedAtMs,
+        seatHeatTargets = nextHeatTargets,
+        seatHeatPre = nextHeatPre,
+        seatVentTargets = nextVentTargets,
+        seatVentPre = nextVentPre,
+        steeringHeatTarget = remainSteerTarget,
+        steeringHeatPre = remainSteerPre,
+        frontDefrostTarget = remainFrontTarget,
+        frontDefrostPre = remainFrontPre,
+        rearDefrostTarget = remainRearTarget,
+        rearDefrostPre = remainRearPre,
+        acOnTarget = remainAcTarget,
+        acOnPre = remainAcPre,
+        acTargetTempC = remainAcTemp,
+    ).takeIf { !it.isEmpty }
+
+    val reconciled = if (preserved.isEmpty()) {
+        state
+    } else {
+        state.copy(
+            seatHeating = hMut.toMap(),
+            seatVentilating = vMut.toMap(),
+            steeringHeatOn = nextSteer,
+            frontDefrostOn = nextFrontDefrost,
+            rearDefrostOn = nextRearDefrost,
+            acOn = nextAcOn,
+            acTargetTempC = nextAcTemp,
+        )
+    }
+    return Triple(reconciled, nextOverlay, preserved)
+}
+
+/** 同步更新内存缓存的 `/asd/v1/vehicle/air` 快照，避免控车后残留旧 0 值覆盖最新已确认档位。 */
+internal fun patchAirHintsWithCabinOverlay(
+    hints: AirStatusCabinHints?,
+    overlay: ConfirmedCabinOverlay?,
+    nowMs: Long,
+): AirStatusCabinHints? {
+    if (hints == null || overlay == null || nowMs - overlay.updatedAtMs > CONFIRMED_CABIN_OVERLAY_TTL_MS || overlay.isEmpty) {
+        return hints
+    }
+    val hLevels = hints.seatHeatLevels.toMutableMap()
+    val vLevels = hints.seatVentLevels.toMutableMap()
+    val hPresent = hints.seatHeatPresent.toMutableSet()
+    val vPresent = hints.seatVentPresent.toMutableSet()
+
+    overlay.seatHeatTargets.forEach { (key, target) ->
+        val pos = SeatPosition.fromStateKey(key) ?: return@forEach
+        val live = hLevels[pos]
+        val pre = overlay.seatHeatPre[key]
+        if (live == null || (live != target && (live == pre || (target > 0 && live == 0)))) {
+            hLevels[pos] = target
+            if (target > 0) hPresent += pos
+        }
+    }
+    overlay.seatVentTargets.forEach { (key, target) ->
+        val pos = SeatPosition.fromStateKey(key) ?: return@forEach
+        val live = vLevels[pos]
+        val pre = overlay.seatVentPre[key]
+        if (live == null || (live != target && (live == pre || (target > 0 && live == 0)))) {
+            vLevels[pos] = target
+            if (target > 0) vPresent += pos
+        }
+    }
+    return hints.copy(
+        seatHeatPresent = hPresent,
+        seatVentPresent = vPresent,
+        seatHeatLevels = hLevels,
+        seatVentLevels = vLevels,
+        steeringHeatOn = overlay.steeringHeatTarget ?: hints.steeringHeatOn,
+        frontDefrostOn = overlay.frontDefrostTarget ?: hints.frontDefrostOn,
+        rearDefrostOn = overlay.rearDefrostTarget ?: hints.rearDefrostOn,
     )
 }
 

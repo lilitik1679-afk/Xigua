@@ -732,18 +732,21 @@ private fun DiagnosticLogDialog(
     }
     val previewText = remember(recentLines) {
         if (recentLines.isEmpty()) {
-            "暂无事件记录；仍可发送或复制当前账号与车辆状态快照。"
+            "暂无事件记录；建议先点击异常或缺失的功能再导出完整日志。"
         } else {
             recentLines.takeLast(8).joinToString("\n") { line ->
                 if (line.length > 140) line.take(140) + "…" else line
             }
         }
     }
+    val approxSizeKb = remember(recentLines) {
+        repository.diagnosticLogger.estimateSizeKb()
+    }
 
     RuiLiquidDialog(
         onDismissRequest = onDismiss,
         title = "上传与导出日志",
-        message = "已自动隐藏手机号、完整车架号、密码、令牌与定位，仅保留接口状态、车型平台与报错信息。",
+        message = "导出前请先点一次异常或缺失的功能。日志已完整抓取接口诊断信息，并彻底脱敏隐藏发动机号（零数字残留）、手机号、车牌、完整车架号、密码、令牌与定位。",
         confirmText = "发送文件",
         confirmLoading = exporting,
         onConfirm = {
@@ -797,9 +800,9 @@ private fun DiagnosticLogDialog(
         ) {
             Text(
                 text = if (uiState.isLoggedIn) {
-                    "当前车辆：$vehicleLabel · 共 ${recentLines.size} 条记录"
+                    "当前车辆：$vehicleLabel · ${recentLines.size} 条（约 ${approxSizeKb} KB）"
                 } else {
-                    "演示模式 · 共 ${recentLines.size} 条记录"
+                    "演示模式 · ${recentLines.size} 条（约 ${approxSizeKb} KB）"
                 },
                 style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                 color = scheme.onSurface,
@@ -859,14 +862,24 @@ private fun DiagnosticLogDialog(
                         feedbackIsError = false
                         runCatching {
                             val report = repository.buildDiagnosticReport()
+                            val reportBytes = report.toByteArray(Charsets.UTF_8).size
+                            if (reportBytes > 320_000) {
+                                error("report_too_large:${(reportBytes + 1023) / 1024}")
+                            }
                             val cm = context.getSystemService(ClipboardManager::class.java)
                             checkNotNull(cm) { "clipboard unavailable" }
                             cm.setPrimaryClip(ClipData.newPlainText("西瓜诊断日志", report))
                         }.onSuccess {
                             feedback = "已复制完整日志，可直接粘贴发送"
                             feedbackIsError = false
-                        }.onFailure {
-                            feedback = "复制失败，请改用下方「发送文件」"
+                        }.onFailure { err ->
+                            val msg = err.message.orEmpty()
+                            feedback = if (msg.startsWith("report_too_large:")) {
+                                val kb = msg.substringAfter(':')
+                                "日志完整内容约 ${kb} KB，超出剪贴板上限，请点击下方「发送文件」"
+                            } else {
+                                "复制失败，请改用下方「发送文件」"
+                            }
                             feedbackIsError = true
                         }
                         exporting = false

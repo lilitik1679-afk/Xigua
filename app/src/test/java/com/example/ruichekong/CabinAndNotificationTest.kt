@@ -5,7 +5,10 @@ import com.chery.sdk.ControlAction
 import com.chery.sdk.MessagePage
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.PlatformKind
+import com.chery.sdk.SeatPosition as SdkSeatPosition
+import com.chery.sdk.SeatThermalMode as SdkSeatThermalMode
 import com.chery.sdk.VehicleState
+import com.example.ruichekong.data.CONFIRMED_CABIN_OVERLAY_TTL_MS
 import com.example.ruichekong.data.CabinCapabilities
 import com.example.ruichekong.data.CabinComfortState
 import com.example.ruichekong.data.CarModelPreset
@@ -23,8 +26,12 @@ import com.example.ruichekong.data.SeatThermalState
 import com.example.ruichekong.data.applyMarkReadOutcome
 import com.example.ruichekong.data.cleanNotificationBody
 import com.example.ruichekong.data.mapSdkMessagePage
+import com.example.ruichekong.data.mergeCabinOverlayForControl
 import com.example.ruichekong.data.mergeNotificationCategoryResult
+import com.example.ruichekong.data.patchAirHintsWithCabinOverlay
+import com.example.ruichekong.data.reconcileVehicleStateWithCabinOverlay
 import com.example.ruichekong.data.sanitizeNotificationText
+import com.example.ruichekong.data.sanitizeVehicleState
 import com.example.ruichekong.data.parseAirStatusCabinSnapshot
 import com.example.ruichekong.data.parseCarOperateRecords
 import com.example.ruichekong.data.parseInboxMessageTypeCodes
@@ -724,5 +731,111 @@ class CabinAndNotificationTest {
         )
         assertEquals(SeatPosition.Passenger, resolveDefaultSelectedSeat(caps, passengerActive))
         assertNull(resolveDefaultSelectedSeat(CabinCapabilities(), CabinComfortState()))
+    }
+
+    @Test
+    fun seatVentilationActivePersistsAcrossStaleRtDataRawAliasesAndAirSync() {
+        val t0 = 1_796_300_000_000L
+
+        // 1. rtData 原始字段中的座椅通风别名（mSeatAiry / pSeatVentilationState / lSeatVentilateState2）自动补全，且 mSeatVentilateState2 不误吞主驾
+        val rawState = VehicleState(
+            vinKey = "v1",
+            vinMasked = "LNNA*********2165",
+            platform = PlatformKind.NTSP_V3,
+            dataTime = "2026-12-04 19:50:00",
+            fetchedAtMs = t0,
+            seatVentilating = mapOf("driver" to 0),
+            rawRedacted = mapOf(
+                "mSeatAiry" to 3,
+                "pSeatVentilationState" to "2.0",
+                "lSeatVentilateState2" to "1",
+                "mSeatVentilateState2" to 0,
+            ),
+        )
+        val cleaned = sanitizeVehicleState(rawState)
+        assertEquals(3, cleaned.seatVentilating["driver"])
+        assertEquals(2, cleaned.seatVentilating["passenger"])
+        assertEquals(1, cleaned.seatVentilating["rear_left"])
+        assertEquals(0, cleaned.seatVentilating["rear_mid"])
+
+        // 2. rtData 报 0 而 /asd/v1/vehicle/air 已报通风 3 档：syncCabinComfortFromState 绝不被 0 ?: air 短路归零
+        val staleRtZero = VehicleState(
+            vinKey = "v1",
+            vinMasked = "LNNA*********2165",
+            platform = PlatformKind.NTSP_V3,
+            dataTime = "2026-12-04 19:50:00",
+            fetchedAtMs = t0,
+            seatHeating = mapOf("driver" to 0),
+            seatVentilating = mapOf("driver" to 0),
+        )
+        val freshAirVent = parseAirStatusCabinSnapshot(
+            payload = mapOf("mSeatAiry" to 3, "mSeatHeating" to 0),
+            fetchedAtMs = t0 + 1_000L,
+        )
+        val comfortFromAir = syncCabinComfortFromState(staleRtZero, CabinComfortState(), freshAirVent)
+        assertEquals(SeatThermalMode.Vent, comfortFromAir.seat(SeatPosition.Driver).mode)
+        assertEquals(3, comfortFromAir.seat(SeatPosition.Driver).level)
+
+        // 3. 点开座椅通风执行 SUCCESS 后，STATE_SYNCED 回读到滞后 0 值时保持开启态，再次点击正常降到 2 档；云端追平或超时后自动释放
+        val ventAction = ControlAction.SeatThermal(
+            position = SdkSeatPosition.DRIVER,
+            mode = SdkSeatThermalMode.VENTILATION,
+            level = 3,
+            minutes = 15,
+        )
+        val overlay = mergeCabinOverlayForControl(
+            existing = null,
+            action = ventAction,
+            preState = staleRtZero,
+            nowMs = t0 + 2_000L,
+        )
+        assertNotNull(overlay)
+
+        val (reconciledLag, remainingLag, preservedLag) = reconcileVehicleStateWithCabinOverlay(
+            state = staleRtZero.copy(fetchedAtMs = t0 + 4_000L),
+            overlay = overlay,
+            nowMs = t0 + 4_000L,
+        )
+        assertEquals(3, reconciledLag.seatVentilating["driver"])
+        assertNotNull(remainingLag)
+        assertTrue(preservedLag.contains("vent:driver=3"))
+        val patchedHints = patchAirHintsWithCabinOverlay(
+            hints = parseAirStatusCabinSnapshot(mapOf("mSeatAiry" to 0), fetchedAtMs = t0),
+            overlay = remainingLag,
+            nowMs = t0 + 4_000L,
+        )
+        val syncedComfort = syncCabinComfortFromState(reconciledLag, CabinComfortState(), patchedHints)
+        assertEquals(SeatThermalMode.Vent, syncedComfort.seat(SeatPosition.Driver).mode)
+        assertEquals(3, syncedComfort.seat(SeatPosition.Driver).level)
+        assertEquals(2, nextSeatThermalLevel(syncedComfort.seat(SeatPosition.Driver), SeatThermalMode.Vent))
+
+        // 云端追平为 3 后自动释放覆盖层
+        val (caughtUpState, remainingCaughtUp, preservedCaughtUp) = reconcileVehicleStateWithCabinOverlay(
+            state = staleRtZero.copy(seatVentilating = mapOf("driver" to 3), fetchedAtMs = t0 + 10_000L),
+            overlay = remainingLag,
+            nowMs = t0 + 10_000L,
+        )
+        assertEquals(3, caughtUpState.seatVentilating["driver"])
+        assertNull(remainingCaughtUp)
+        assertTrue(preservedCaughtUp.isEmpty())
+
+        // 超过 45s TTL 后完全尊重云端 0 值
+        val (expiredState, remainingExpired, _) = reconcileVehicleStateWithCabinOverlay(
+            state = staleRtZero.copy(fetchedAtMs = t0 + 2_000L + CONFIRMED_CABIN_OVERLAY_TTL_MS + 1_000L),
+            overlay = overlay,
+            nowMs = t0 + 2_000L + CONFIRMED_CABIN_OVERLAY_TTL_MS + 1_000L,
+        )
+        assertEquals(0, expiredState.seatVentilating["driver"])
+        assertNull(remainingExpired)
+
+        // 4. 连带保护：主驾加热 2 档直接切换通风 3 档，即便滞后帧仍报 heating=2/vent=0，也能干净切到通风 3 档且关闭加热
+        val preHeatState = staleRtZero.copy(seatHeating = mapOf("driver" to 2), seatVentilating = mapOf("driver" to 0))
+        val switchOverlay = mergeCabinOverlayForControl(null, ventAction, preHeatState, t0 + 5_000L)
+        val (switchedState, _, _) = reconcileVehicleStateWithCabinOverlay(preHeatState, switchOverlay, t0 + 7_000L)
+        assertEquals(0, switchedState.seatHeating["driver"])
+        assertEquals(3, switchedState.seatVentilating["driver"])
+        val switchedComfort = syncCabinComfortFromState(switchedState)
+        assertEquals(SeatThermalMode.Vent, switchedComfort.seat(SeatPosition.Driver).mode)
+        assertEquals(3, switchedComfort.seat(SeatPosition.Driver).level)
     }
 }

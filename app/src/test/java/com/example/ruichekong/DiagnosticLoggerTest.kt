@@ -3,15 +3,22 @@ package com.example.ruichekong
 import com.chery.sdk.BusinessRejectedException
 import com.chery.sdk.PermissionNode
 import com.chery.sdk.RateLimitException
+import com.chery.sdk.TransportException
+import com.chery.sdk.transport.CheryHttpTransport
+import com.chery.sdk.transport.HostDiagnostic
+import com.chery.sdk.transport.RawHttpResponse
 import com.example.ruichekong.data.EagleEyeAttemptResult
 import com.example.ruichekong.data.EagleEyeVerdict
+import com.example.ruichekong.data.RuiDiagnosticHttpTransport
 import com.example.ruichekong.data.RuiDiagnosticLogger
 import com.example.ruichekong.data.RuiLogSanitizer
 import com.example.ruichekong.data.buildEagleEyeProbeReport
 import com.example.ruichekong.data.extractEagleEyeIdentityCandidates
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.nio.file.Files
 
@@ -558,5 +565,287 @@ class DiagnosticLoggerTest {
         assertEquals(EagleEyeVerdict.Unconfirmed, explicitPermNoRoom.verdict)
         assertTrue(explicitPermNoRoom.eyePermsSummary.contains("matched=1"))
         assertTrue(explicitPermNoRoom.videoLinkSummary.contains("视频链路未测试"))
+    }
+
+    @Test
+    fun engineNumberZeroDigitLeakAcrossAllFormatsAndKeys() {
+        val rawText = buildString {
+            append("""{"engineNo":"SQRF4J20C24081234","engineNumber":"E4T15C654321","engineCode":"SQRH4J1525019876",""")
+            append(""""engineSn":"ENG55667788","engineModel":"F4J20C334455","engNo":"AB998877","motorNo":"TZ210XS112233",""")
+            append(""""driveMotorNo":"DM77889900","fdj":"FDJ445566","fdjh":"99112233","batteryPackSn":"PACK88776655",""")
+            append(""""tboxSn":"TB20269988","iccid":"89860412345678901234","imei":"861234567890123","imsi":"460001234567890",""")
+            append(""""engine":"SQRF4J16C007788","engineState":"0","engineRunning":false,"vehicleTypeId":"13846288"} """)
+            append("发动机号：SQRF4J20C24081234 发动机编号: 99663311 电机号 TZ210XSA123456 ")
+            append("裸露 SQRF4J16C001234 F4J20C24085566 SQRF4J20C****4321 ")
+            append("正常报错: 发动机号不能为空 ")
+            append("车型: T28PHEV_SQRH4J15舒适型 T26MY_F4J20C_7DCT400标准型 M1E_SQRF4J20_7DCT400_豪华型")
+        }
+
+        val clean = RuiLogSanitizer.sanitizeText(rawText)
+
+        // 发动机号 / 电机号 / 电池包号 / TBox / SIM 等任何数字碎片均不得泄露
+        val forbiddenSnippets = listOf(
+            "2408", "1234", "6543", "4321", "2501", "9876", "5566", "7788", "3344",
+            "9988", "1122", "8899", "4455", "9911", "8877", "9966", "3311", "0077",
+            "898604", "861234", "460001", "SQRF4J20C", "SQRF4J16C", "E4T15C", "TZ210XS",
+        )
+        for (secret in forbiddenSnippets) {
+            assertFalse("不应泄露敏感碎片 '$secret'，实际: $clean", clean.contains(secret))
+        }
+
+        // 保留排障必须字段、正常中文提示与车型代号
+        assertTrue(clean.contains("\"engineState\":\"0\""))
+        assertTrue(clean.contains("\"engineRunning\":false"))
+        assertTrue(clean.contains("\"vehicleTypeId\":\"13846288\""))
+        assertTrue(clean.contains("发动机号不能为空"))
+        assertTrue(clean.contains("T28PHEV_SQRH4J15舒适型"))
+        assertTrue(clean.contains("T26MY_F4J20C_7DCT400标准型"))
+        assertTrue(clean.contains("M1E_SQRF4J20_7DCT400_豪华型"))
+
+        // 结构化 Payload 同样零数字泄露，同时保留 boolean 型 engine 能力标记
+        val payload = linkedMapOf<String, Any?>(
+            "engineNo" to "SQRF4J20C24081234",
+            "engineNumber" to "24081234",
+            "engineCode" to "F4J20C998877",
+            "engine" to "SQRF4J16C001234",
+            "fdjh" to "77665544",
+            "motorNo" to "TZ210XS889900",
+            "engineState" to "0",
+            "capabilities" to mapOf("engine" to true, "climate" to true),
+            "vehicleName" to "T26MY_F4J20C_7DCT400标准型",
+        )
+        val safePayload = RuiLogSanitizer.sanitizePayload(payload)
+        for (secret in listOf("2408", "1234", "9988", "0012", "7766", "5544", "8899")) {
+            assertFalse("Payload 不应泄露 '$secret': $safePayload", safePayload.contains(secret))
+        }
+        assertTrue(safePayload.contains("\"engineNo\":\"[REDACTED]\""))
+        assertTrue(safePayload.contains("\"engine\":\"[REDACTED]\""))
+        assertTrue(safePayload.contains("\"capabilities\":{\"engine\":true,\"climate\":true}"))
+        assertTrue(safePayload.contains("\"vehicleName\":\"T26MY_F4J20C_7DCT400标准型\""))
+    }
+
+    @Test
+    fun quotedSpacesAddressPlateTrackAndHttpUrlZeroLeak() {
+        val rawJson = """{"address":"安徽省 芜湖市 中山路 88号","startPlace":"合肥南站 东广场","endPlace":"芜湖 镜湖区","ownerName":"张 三","engineNo":"SQRF4J20C 24081234","plateNo":"皖B12345","airState":"1","temperature":"24"}"""
+        val cleanText = RuiLogSanitizer.sanitizeText(rawJson)
+        for (secret in listOf("安徽省", "芜湖市", "中山路", "88号", "合肥南站", "东广场", "镜湖区", "张 三", "2408", "1234", "皖B", "12345")) {
+            assertFalse("带空格敏感值不应泄露 '$secret': $cleanText", cleanText.contains(secret))
+        }
+        assertTrue(cleanText.contains("\"airState\":\"1\""))
+        assertTrue(cleanText.contains("\"temperature\":\"24\""))
+
+        // 裸车牌完全脱敏（不保留省市简称与字母）
+        val plateClean = RuiLogSanitizer.sanitizeText("车牌 皖B12345 与 沪AD88888")
+        assertFalse(plateClean.contains("皖B"))
+        assertFalse(plateClean.contains("沪A"))
+        assertTrue(plateClean.contains("[REDACTED_PLATE]"))
+
+        // 轨迹数组直接折叠为点数，绝不泄露坐标
+        val trackPayload = mapOf(
+            "distance" to "12.8",
+            "points" to listOf(
+                mapOf("lat" to 31.230416, "lon" to 121.473701),
+                mapOf("lat" to 31.231000, "lon" to 121.474200),
+            ),
+            "startPlace" to "安徽省 芜湖市",
+        )
+        val safeTrack = RuiLogSanitizer.sanitizePayload(trackPayload)
+        assertTrue(safeTrack.contains("\"[REDACTED_TRACK pts=2]\""))
+        assertFalse(safeTrack.contains("31.23"))
+        assertFalse(safeTrack.contains("121.47"))
+        assertFalse(safeTrack.contains("芜湖"))
+
+        // HTTP URL 脱敏保留非敏感查询键与值，彻底隐藏敏感参数
+        val safeUrl = RuiLogSanitizer.sanitizeHttpUrl(
+            "https://cloudrivechery.mychery.com/cheryAppData/vehicleTripRecord/oneDay?vin=LVTD1234567898603&engineNo=SQRF4J20C24081234&token=tok_xyz&searchDate=2026-12-04",
+        )
+        assertTrue(safeUrl.contains("cloudrivechery.mychery.com/cheryAppData/vehicleTripRecord/oneDay"))
+        assertTrue(safeUrl.contains("vin=LVTD*********8603"))
+        assertTrue(safeUrl.contains("engineNo=[REDACTED]"))
+        assertTrue(safeUrl.contains("token=[REDACTED]"))
+        assertTrue(safeUrl.contains("searchDate=2026-12-04"))
+        assertFalse(safeUrl.contains("2408"))
+        assertFalse(safeUrl.contains("tok_xyz"))
+        assertFalse(safeUrl.contains("LVTD1234567898603"))
+    }
+
+    @Test
+    fun diagnosticHttpTransportCapturesGen2ErrorsDedupsPollAndRedactsSecrets() = runBlocking {
+        val logger = RuiDiagnosticLogger(logDir = null, maxEntries = 200)
+        val responses = ArrayDeque<Result<RawHttpResponse>>()
+        val fakeDelegate = object : CheryHttpTransport {
+            override suspend fun requestJson(
+                method: String,
+                url: String,
+                headers: Map<String, String>,
+                queryParams: Map<String, String>,
+                bodyBytes: ByteArray?,
+                readTimeoutMs: Long?,
+                operation: String,
+                allowConnectionRetry: Boolean,
+            ): RawHttpResponse = responses.removeFirst().getOrThrow()
+
+            override suspend fun warmup(hosts: List<String>): Map<String, Long> = emptyMap()
+            override suspend fun diagnose(hosts: List<String>): List<HostDiagnostic> = emptyList()
+            override fun tripRateLimit(url: String, retryAfterMs: Long?) = Unit
+            override fun clearRateLimits() = Unit
+            override fun close() = Unit
+        }
+        val transport = RuiDiagnosticHttpTransport(fakeDelegate, logger)
+
+        // 1. 二代空调 401 参数校验失败：完整抓取路径、请求头键名（不含值）、脱敏请求参数与业务报错，零敏感值泄露
+        responses.addLast(
+            Result.success(
+                RawHttpResponse(
+                    statusCode = 200,
+                    data = mapOf("code" to 401, "msg" to "请求参数格式不正确", "engineNo" to "SQRF4J20C24081234"),
+                    elapsedMs = 128L,
+                    protocol = "http/1.1",
+                    url = "https://cloudrivechery.mychery.com/cheryAppControl/vehicleCommand/airState",
+                ),
+            ),
+        )
+        transport.requestJson(
+            method = "POST",
+            url = "https://cloudrivechery.mychery.com/cheryAppControl/vehicleCommand/airState",
+            headers = mapOf("sign" to "TOP_SECRET_SIGN", "access_token" to "SECRET_TOK_999", "userid" to "UID_888777"),
+            queryParams = emptyMap(),
+            bodyBytes = """{"vin":"LVTD1234567898603","airState":"1","temperature":"24","engineNo":"SQRF4J20C24081234"}""".toByteArray(),
+            readTimeoutMs = 15_000L,
+            operation = "dtsp:airState",
+            allowConnectionRetry = false,
+        )
+
+        // 2. 二代 MQTT 接口：绝不泄露 broker 密码或账号
+        responses.addLast(
+            Result.success(
+                RawHttpResponse(
+                    statusCode = 200,
+                    data = mapOf("code" to 200, "data" to mapOf("username" to "mqtt_u1", "password" to "mqtt_secret_pw", "host" to "mqtt.internal")),
+                    elapsedMs = 88L,
+                    protocol = "http/1.1",
+                    url = "https://cloudrivechery.mychery.com/cheryAppData/baseData/mqttData",
+                ),
+            ),
+        )
+        transport.requestJson(
+            method = "POST",
+            url = "https://cloudrivechery.mychery.com/cheryAppData/baseData/mqttData",
+            headers = mapOf("access_token" to "SECRET_TOK_999"),
+            queryParams = emptyMap(),
+            bodyBytes = """{"vin":"LVTD1234567898603"}""".toByteArray(),
+            readTimeoutMs = 10_000L,
+            operation = "dtsp:mqttData",
+            allowConnectionRetry = true,
+        )
+
+        // 3. 登录鉴权接口：彻底隐藏请求体与响应体中的密码和令牌
+        responses.addLast(
+            Result.success(
+                RawHttpResponse(
+                    statusCode = 200,
+                    data = mapOf("code" to 200, "access_token" to "LIVE_ACCESS_XYZ", "refresh_token" to "LIVE_REFRESH_XYZ"),
+                    elapsedMs = 190L,
+                    protocol = "h2",
+                    url = "https://uaa2c.chery.cn/api/v1/uaa/mobile/token/secret/app",
+                ),
+            ),
+        )
+        transport.requestJson(
+            method = "POST",
+            url = "https://uaa2c.chery.cn/api/v1/uaa/mobile/token/secret/app",
+            headers = mapOf("Authorization" to "Basic SECRET_BASIC"),
+            queryParams = mapOf("phone" to "13812345678"),
+            bodyBytes = """{"phone":"13812345678","password":"MySuperPassword!"}""".toByteArray(),
+            readTimeoutMs = 10_000L,
+            operation = "uaa:login",
+            allowConnectionRetry = false,
+        )
+
+        // 4. 二代控车 HTTP 404 抛错：完整记录 [HTTP_ERR] 并原样重抛异常
+        responses.addLast(Result.failure(TransportException("HTTP 状态异常：404", 404)))
+        try {
+            transport.requestJson(
+                method = "POST",
+                url = "https://cloudrivechery.mychery.com/cheryAppControl/vehicleCommand/seatHeating",
+                headers = mapOf("sign" to "TOP_SECRET_SIGN"),
+                queryParams = emptyMap(),
+                bodyBytes = """{"vin":"LVTD1234567898603","seatHeating":"3"}""".toByteArray(),
+                readTimeoutMs = 15_000L,
+                operation = "dtsp:seatHeating",
+                allowConnectionRetry = false,
+            )
+            fail("应当原样抛出 TransportException")
+        } catch (expected: TransportException) {
+            assertEquals(404, expected.statusCode)
+        }
+
+        // 5. 连续相同二代回执轮询 1008 去重，状态变为 200 时重新记录
+        val pollResp1008 = RawHttpResponse(
+            statusCode = 200,
+            data = mapOf("code" to 1008, "msg" to "执行中"),
+            elapsedMs = 60L,
+            protocol = "http/1.1",
+            url = "https://cloudrivechery.mychery.com/cheryAppControl/remoteResult/find",
+        )
+        val pollRespDone = RawHttpResponse(
+            statusCode = 200,
+            data = mapOf("code" to 200, "msg" to "执行成功"),
+            elapsedMs = 65L,
+            protocol = "http/1.1",
+            url = "https://cloudrivechery.mychery.com/cheryAppControl/remoteResult/find",
+        )
+        responses.addLast(Result.success(pollResp1008))
+        responses.addLast(Result.success(pollResp1008))
+        responses.addLast(Result.success(pollRespDone))
+        repeat(3) {
+            transport.requestJson(
+                method = "POST",
+                url = "https://cloudrivechery.mychery.com/cheryAppControl/remoteResult/find",
+                headers = emptyMap(),
+                queryParams = emptyMap(),
+                bodyBytes = """{"vin":"LVTD1234567898603","seq":"seq_001"}""".toByteArray(),
+                readTimeoutMs = 10_000L,
+                operation = "dtsp:receipt",
+                allowConnectionRetry = false,
+            )
+        }
+
+        val lines = logger.snapshotLines()
+        val joined = lines.joinToString("\n")
+
+        // 零敏感值泄露断言
+        for (secret in listOf(
+            "TOP_SECRET_SIGN", "SECRET_TOK_999", "UID_888777", "LVTD1234567898603",
+            "SQRF4J20C24081234", "2408", "1234", "mqtt_secret_pw", "mqtt_u1",
+            "MySuperPassword!", "LIVE_ACCESS_XYZ", "LIVE_REFRESH_XYZ", "SECRET_BASIC", "13812345678",
+        )) {
+            assertFalse("HTTP 日志不应泄露 '$secret': $joined", joined.contains(secret))
+        }
+
+        // 关键排障字段完整断言
+        assertTrue(joined.contains("[HTTP_ERR] [GEN2] POST cloudrivechery.mychery.com/cheryAppControl/vehicleCommand/airState"))
+        assertTrue(joined.contains("bizCode=401"))
+        assertTrue(joined.contains("请求参数格式不正确"))
+        assertTrue(joined.contains("hdrKeys=[access_token,sign,userid]"))
+        assertTrue(joined.contains("\"airState\":\"1\""))
+        assertTrue(joined.contains("\"temperature\":\"24\""))
+        assertTrue(joined.contains("[MQTT_CREDS_REDACTED"))
+        assertTrue(joined.contains("[AUTH_REDACTED"))
+        assertTrue(joined.contains("[AUTH_RESP_REDACTED"))
+        assertTrue(joined.contains("vehicleCommand/seatHeating"))
+        assertTrue(joined.contains("http=404"))
+
+        // 轮询去重：2 次相同 1008 只记 1 条，状态变为 200 时记录第 2 条
+        val pollLines = lines.filter { it.contains("remoteResult/find") }
+        assertEquals(2, pollLines.size)
+
+        // 导出报告头部包含「异常与适配问题汇总」
+        val report = logger.buildExportReport(listOf("应用版本: 1.2.10 (10210)"))
+        val summaryIdx = report.indexOf("--- 异常与适配问题汇总")
+        val eventsIdx = report.indexOf("--- 事件记录")
+        assertTrue(summaryIdx in 1 until eventsIdx)
+        assertTrue(report.contains("vehicleCommand/airState"))
+        assertTrue(report.contains("vehicleCommand/seatHeating"))
     }
 }

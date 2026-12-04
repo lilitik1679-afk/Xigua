@@ -110,14 +110,78 @@ class VehicleRepository(
     private val probedZhiyunMenuVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedZhiyunUserInfoVinKeys = ConcurrentHashMap.newKeySet<String>()
     private val probedLegacyV2PermsVinKeys = ConcurrentHashMap.newKeySet<String>()
-    private val probedAirStatusVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val probedLegacyV2TripExportVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val loggedGen2CabinAirSkipVinKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastAirProbeAtMsByVin = ConcurrentHashMap<String, Long>()
     private val airHintsByVin = ConcurrentHashMap<String, AirStatusCabinHints>()
+    private val confirmedCabinOverlayByVin = ConcurrentHashMap<String, ConfirmedCabinOverlay>()
     private val lastRawStatePayloadByVin = ConcurrentHashMap<String, String>()
     @Volatile
     private var lastConnectivitySummary: String? = null
 
+    private fun isCabinControlAction(action: ControlAction): Boolean = when (action) {
+        is ControlAction.SeatThermal,
+        is ControlAction.MultiSeatThermal,
+        is ControlAction.SteeringWheelHeat,
+        is ControlAction.FrontWindshield,
+        is ControlAction.RearWindowDefrost,
+        is ControlAction.Climate,
+        is ControlAction.QuickCool,
+        is ControlAction.QuickHeat,
+        -> true
+        else -> false
+    }
+
+    private fun reconcileWithConfirmedCabinOverlay(
+        vinKey: String,
+        state: VehicleState,
+        source: String,
+    ): VehicleState {
+        val nowMs = System.currentTimeMillis()
+        val overlay = confirmedCabinOverlayByVin[vinKey] ?: return state
+        val (reconciled, remaining, preserved) = reconcileVehicleStateWithCabinOverlay(state, overlay, nowMs)
+        if (remaining == null) {
+            confirmedCabinOverlayByVin.remove(vinKey)
+        } else {
+            confirmedCabinOverlayByVin[vinKey] = remaining
+        }
+        if (preserved.isNotEmpty()) {
+            diagnosticLogger.info(
+                "CABIN_SYNC",
+                "preserved confirmed cabin state against stale $source vin=${state.vinMasked} fields=[${preserved.joinToString(",")}]",
+            )
+        }
+        return reconciled
+    }
+
     private fun describeVehicleForLog(v: VehicleInfo): String =
         "vin=${v.vinMasked} name=${v.vehicleName} platform=${v.platform}(raw=${v.platformRaw}) typeId=${v.vehicleTypeId} supportControl=${v.supportControl} auth=${v.authMethods}"
+
+    private fun describeControlActionForLog(action: ControlAction): String = when (action) {
+        ControlAction.Lock -> "Lock"
+        ControlAction.Unlock -> "Unlock"
+        ControlAction.WindowOpen -> "WindowOpen"
+        ControlAction.WindowClose -> "WindowClose"
+        ControlAction.WindowVent -> "WindowVent"
+        ControlAction.TailgateOpen -> "TailgateOpen"
+        ControlAction.TailgateClose -> "TailgateClose"
+        ControlAction.EngineStop -> "EngineStop"
+        is ControlAction.EngineStart -> "EngineStart(min=${action.minutes})"
+        is ControlAction.FindCar -> "FindCar(extra=${action.extraParams.size})"
+        is ControlAction.Climate -> "Climate(on=${action.turnOn},temp=${action.temperatureC},min=${action.minutes},defrost=${action.frontDefrosting},purify=${action.airPurify},seats=${action.seatThermal.size})"
+        is ControlAction.QuickCool -> "QuickCool(on=${action.turnOn},temp=${action.temperatureC},min=${action.minutes},ventSeats=${action.seatVentPositions.size})"
+        is ControlAction.QuickHeat -> "QuickHeat(on=${action.turnOn},temp=${action.temperatureC},min=${action.minutes},frontDefrost=${action.frontWindshield},rearDefrost=${action.rearDefrost},steer=${action.steeringWheel},heatSeats=${action.seatHeatPositions.size})"
+        is ControlAction.SeatThermal -> "SeatThermal(pos=${action.position.stateKey},mode=${action.mode.name},lv=${action.level},min=${action.minutes},fallback=${action.autoFallbackToAirOnNoPermission})"
+        is ControlAction.MultiSeatThermal -> "MultiSeatThermal(seats=${action.seats.entries.joinToString(",") { "${it.key.first.stateKey}:${it.key.second.name}=${it.value}" }},min=${action.minutes},fallback=${action.autoFallbackToAirOnNoPermission})"
+        is ControlAction.SteeringWheelHeat -> "SteeringWheelHeat(on=${action.turnOn})"
+        is ControlAction.FrontWindshield -> "FrontWindshield(on=${action.turnOn},min=${action.minutes})"
+        is ControlAction.RearWindowDefrost -> "RearWindowDefrost(on=${action.turnOn},min=${action.minutes})"
+        is ControlAction.SentinelMode -> "SentinelMode(on=${action.turnOn})"
+        is ControlAction.ChargeStartStop -> "ChargeStartStop(start=${action.start})"
+        is ControlAction.TripSwitch -> "TripSwitch(enabled=${action.enabled})"
+        is ControlAction.Raw -> "Raw(path=${action.kindOrPath},params=${RuiLogSanitizer.sanitizePayload(action.params, maxChars = 400)})"
+        else -> action.javaClass.simpleName
+    }
 
     private fun platformPriority(v: VehicleInfo): Int = when (v.platform) {
         PlatformKind.NTSP_V3 -> 40
@@ -376,18 +440,18 @@ class VehicleRepository(
                 val nodes = parseLegacyV2Permissions(payload)
                 diagnosticLogger.info(
                     "LEGACY_V2_PERMS",
-                    "vin=${vehicle.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
+                    "vin=${vehicle.vinMasked} typeId=${vehicle.vehicleTypeId} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 8000, maxDepth = 10)}",
                 )
                 diagnosticLogger.info(
                     "LEGACY_V2_PERMS_NODES",
-                    "vin=${vehicle.vinMasked} count=${nodes.size} nodes=[${nodes.take(40).joinToString(",") { "${it.code}:${it.text}" }}]",
+                    "vin=${vehicle.vinMasked} count=${nodes.size} nodes=[${nodes.take(120).joinToString(",") { "${it.code}:${it.text}" }}]",
                 )
                 applyLegacyV2Permissions(vehicle, nodes)
             }.onFailure { err ->
                 probedLegacyV2PermsVinKeys.remove(vehicle.vinKey)
                 diagnosticLogger.warn(
                     "LEGACY_V2_PERMS",
-                    "vin=${vehicle.vinMasked} failed=${RuiLogSanitizer.describeThrowable(err)}",
+                    "vin=${vehicle.vinMasked} typeId=${vehicle.vehicleTypeId} failed=${RuiLogSanitizer.describeThrowable(err)}",
                 )
             }
         }
@@ -436,10 +500,10 @@ class VehicleRepository(
             if (detailPayload != null) {
                 diagnosticLogger.info(
                     "DETAIL",
-                    "detail-simple vin=${vehicle.vinMasked} extracted=$bestName payload=${RuiLogSanitizer.sanitizePayload(detailPayload, maxChars = 700)}",
+                    "detail-simple vin=${vehicle.vinMasked} platform=${vehicle.platform} extracted=$bestName payload=${RuiLogSanitizer.sanitizePayload(detailPayload, maxChars = 2400)}",
                 )
             }
-            if (bestName == null) {
+            if (bestName == null || vehicle.platform == PlatformKind.LEGACY_TSP_V2) {
                 val tspPayload = runCatching {
                     cherySdk.getTspVehicleInfo(vehicle.vin).first
                 }.onFailure { err ->
@@ -449,10 +513,11 @@ class VehicleRepository(
                     )
                 }.getOrNull()
                 if (tspPayload != null) {
-                    bestName = extractBestModelNameFromDetailPayload(tspPayload)
+                    val tspBest = extractBestModelNameFromDetailPayload(tspPayload)
+                    if (bestName == null) bestName = tspBest
                     diagnosticLogger.info(
                         "DETAIL",
-                        "tspVehicleInfo vin=${vehicle.vinMasked} extracted=$bestName payload=${RuiLogSanitizer.sanitizePayload(tspPayload, maxChars = 700)}",
+                        "tspVehicleInfo vin=${vehicle.vinMasked} platform=${vehicle.platform} extracted=$tspBest payload=${RuiLogSanitizer.sanitizePayload(tspPayload, maxChars = 2400)}",
                     )
                 }
             }
@@ -860,8 +925,9 @@ class VehicleRepository(
                 probedZhiyunMenuVinKeys.clear()
                 probedZhiyunUserInfoVinKeys.clear()
                 probedLegacyV2PermsVinKeys.clear()
-                probedAirStatusVinKeys.clear()
+                lastAirProbeAtMsByVin.clear()
                 airHintsByVin.clear()
+                confirmedCabinOverlayByVin.clear()
                 lastUnreadCheckAtMs = 0L
                 rateLimitCooldownUntilMs = 0L
                 foregroundAutoRefreshJob?.cancel()
@@ -1200,6 +1266,7 @@ class VehicleRepository(
             var latestTarget = curSnap.selectedVehicle?.takeIf {
                 it.vinKey == target.vinKey && shouldUpgradeVehicleModelName(target.vehicleName, it.vehicleName)
             } ?: target
+            state = reconcileWithConfirmedCabinOverlay(latestTarget.vinKey, state, source = "refresh")
             if (rawModelCandidate != null && shouldUpgradeVehicleModelName(latestTarget.vehicleName, rawModelCandidate)) {
                 latestTarget = latestTarget.copy(vehicleName = rawModelCandidate)
                 preferencesStore.saveSelectedVehicle(latestTarget)
@@ -1257,7 +1324,7 @@ class VehicleRepository(
             }
             rateLimitCooldownUntilMs = 0L
             preferencesStore.clearRateLimit()
-            if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && !permsFetched && effectivePermissions.isEmpty()) {
+            if (latestTarget.platform == PlatformKind.LEGACY_TSP_V2 && effectivePermissions.isEmpty()) {
                 probeLegacyV2PermissionsAsync(latestTarget)
             }
             if (permsFetched || !keepExistingPerms) {
@@ -1282,11 +1349,11 @@ class VehicleRepository(
             } else {
                 diagnosticLogger.info(
                     "SYNC",
-                    "getVehicleOverview ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} permsFetched=$permsFetched permsErr=${permsErr?.javaClass?.simpleName ?: "ok"} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} overviewErr=${RuiLogSanitizer.sanitizePayload(errorMapSummary, maxChars = 400)}",
+                    "getVehicleOverview ok vin=${latestTarget.vinMasked} platform=${latestTarget.platform} pt=$pt online=${state.online} speed=${state.speedKmh} dataTime=${state.dataTime} soc=${state.socPercent} fuel=${state.fuelPercent} evKm=${state.evRangeDynKm} fuelKm=${state.fuelRangeKm} totalKm=${state.totalRangeKm} odo=${state.odometerKm} avgFuel=${state.avgFuelL100km} cabinT=${state.cabinTempC} hvV=${state.packVoltageV} chg=${state.isCharging} chgKw=${state.dcStationPowerKw ?: state.packPowerKw} packKw=${state.packPowerKw} lock=${state.doorLocked} eng=${state.engineRunning} ac=${state.acOn} win=${state.windowsState} steer=${state.steeringHeatOn} sentinel=${state.sentinelMode} defrost=${state.frontDefrostOn} tyres=${state.tyres.size} perms=${effectivePermissions.size} permsFetched=$permsFetched permsErr=${permsErr?.javaClass?.simpleName ?: "ok"} sdkSrc=${sdkCaps.source} seatRoute=${sdkCaps.seats.routeMode} caps=${controlCaps.supportedSlots.map { it.id }} overviewErr=${RuiLogSanitizer.sanitizePayload(errorMapSummary, maxChars = 600)}",
                 )
                 diagnosticLogger.info(
                     "SDK_CAPS",
-                    "vin=${latestTarget.vinMasked} summary=${RuiLogSanitizer.sanitizePayload(sdkCaps.toSummaryMap(), maxChars = 900)}",
+                    "vin=${latestTarget.vinMasked} summary=${RuiLogSanitizer.sanitizePayload(sdkCaps.toSummaryMap(), maxChars = 1600)}",
                 )
                 if (effectivePermissions.isNotEmpty()) {
                     val permSummary = effectivePermissions.joinToString(",") { "${it.code}:${it.text}" }
@@ -1295,7 +1362,7 @@ class VehicleRepository(
                     diagnosticLogger.info("PERMS", "vin=${latestTarget.vinMasked} [] (empty)")
                 }
                 if (state.rawRedacted.isNotEmpty()) {
-                    val sanitizedRaw = RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 5400)
+                    val sanitizedRaw = RuiLogSanitizer.sanitizePayload(state.rawRedacted, maxChars = 8000)
                     val prevRaw = lastRawStatePayloadByVin.put(latestTarget.vinKey, sanitizedRaw)
                     if (prevRaw == sanitizedRaw) {
                         diagnosticLogger.info("STATE_RAW", "vin=${latestTarget.vinMasked} unchanged")
@@ -1364,12 +1431,18 @@ class VehicleRepository(
         previousJob: Job? = activeControlJob,
         onControlConfirmed: (suspend () -> Unit)? = null,
     ): ControlProgressState? {
-        if (snapshot.controlProgress.inProgress) return null
+        if (snapshot.controlProgress.inProgress) {
+            diagnosticLogger.info(
+                "CTRL_GUARD",
+                "ignored-busy action=${describeControlActionForLog(action)} label=$actionLabel active=${snapshot.controlProgress.actionLabel} platform=${snapshot.selectedVehicle?.platform}",
+            )
+            return null
+        }
         val vehicle = snapshot.selectedVehicle ?: return null
         if (!snapshot.canRemoteControl) {
             diagnosticLogger.warn(
-                "CTRL",
-                "blocked read-only action=${action.javaClass.simpleName} label=$actionLabel vehicle=${describeVehicleForLog(vehicle)}",
+                "CTRL_GUARD",
+                "blocked-readonly action=${describeControlActionForLog(action)} label=$actionLabel perms=${snapshot.permissions.size} vehicle=${describeVehicleForLog(vehicle)}",
             )
             val notice = when (vehicle.platform) {
                 PlatformKind.ZHIYUN_V0300 -> "智云通道仅支持查车况，二代老车请在「我的」改用奇瑞账号登录"
@@ -1393,6 +1466,8 @@ class VehicleRepository(
             activeControlJob = coroutineContext.job
             val preControlState = current.vehicleState
             var appliedOptimistic = false
+            var loggedIntermediate = false
+            val actionDesc = describeControlActionForLog(action)
             try {
                 if (snapshot.isDemoMode) {
                     runDemoControl(action, actionLabel)
@@ -1414,22 +1489,21 @@ class VehicleRepository(
                     )
                 }
                 val wireAction = resolveWireControlAction(vehicle.platform, action)
-                val wireTag = when {
-                    wireAction === action -> action.javaClass.simpleName
-                    wireAction is ControlAction.Raw ->
-                        "${action.javaClass.simpleName}->Raw(${wireAction.kindOrPath}=${wireAction.params})"
-                    else -> "${action.javaClass.simpleName}->${wireAction.javaClass.simpleName}"
+                val wireTag = if (wireAction === action) {
+                    actionDesc
+                } else {
+                    "$actionDesc->${describeControlActionForLog(wireAction)}"
                 }
                 diagnosticLogger.info(
                     "CTRL",
-                    "start action=$wireTag label=$actionLabel vin=${vehicle.vinMasked} platform=${vehicle.platform} online=${preControlState?.online} lock=${preControlState?.doorLocked} eng=${preControlState?.engineRunning}",
+                    "start action=$wireTag label=$actionLabel vin=${vehicle.vinMasked} platform=${vehicle.platform}(raw=${vehicle.platformRaw}) typeId=${vehicle.vehicleTypeId} perms=${current.permissions.size} online=${preControlState?.online} lock=${preControlState?.doorLocked} eng=${preControlState?.engineRunning} ac=${preControlState?.acOn}",
                 )
                 cherySdk.controlFlow(vehicle.vin, wireAction).collect { ev ->
                     when (ev.type) {
                         ControlEventType.ACCEPTED -> {
                             diagnosticLogger.info(
                                 "CTRL",
-                                "ACCEPTED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                                "ACCEPTED action=$actionDesc elapsedMs=${ev.elapsedMs} canQuery=${ev.ticket.canQueryReceipt} platform=${vehicle.platform}",
                             )
                             acceptControl(
                                 action,
@@ -1458,6 +1532,13 @@ class VehicleRepository(
                         }
 
                         ControlEventType.POLLING, ControlEventType.INTERMEDIATE -> {
+                            if (ev.type == ControlEventType.INTERMEDIATE && !loggedIntermediate) {
+                                loggedIntermediate = true
+                                diagnosticLogger.info(
+                                    "CTRL",
+                                    "INTERMEDIATE action=$actionDesc elapsedMs=${ev.elapsedMs} code=${ev.receipt?.resultCode.orEmpty()} msg=${ev.message}",
+                                )
+                            }
                             _uiState.update {
                                 it.copy(
                                     controlProgress = it.controlProgress.copy(
@@ -1478,8 +1559,32 @@ class VehicleRepository(
                         ControlEventType.SUCCESS -> {
                             diagnosticLogger.info(
                                 "CTRL",
-                                "SUCCESS action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs}",
+                                "SUCCESS action=$actionDesc elapsedMs=${ev.elapsedMs}",
                             )
+                            if (isCabinControlAction(action)) {
+                                val nowMs = System.currentTimeMillis()
+                                val overlay = mergeCabinOverlayForControl(
+                                    existing = confirmedCabinOverlayByVin[vehicle.vinKey],
+                                    action = action,
+                                    preState = preControlState,
+                                    nowMs = nowMs,
+                                )
+                                if (overlay != null) {
+                                    confirmedCabinOverlayByVin[vehicle.vinKey] = overlay
+                                    airHintsByVin[vehicle.vinKey]?.let { curHints ->
+                                        patchAirHintsWithCabinOverlay(curHints, overlay, nowMs)?.let { patchedHints ->
+                                            airHintsByVin[vehicle.vinKey] = patchedHints.copy(fetchedAtMs = nowMs)
+                                        }
+                                    }
+                                }
+                                // 座舱控车确认成功后异步延迟回读 /asd/v1/vehicle/air，确保座椅通风/加热/除霜与车端真实态一致
+                                if (vehicle.platform == PlatformKind.NTSP_V3) {
+                                    appScope.launch(Dispatchers.IO) {
+                                        delay(2_500L)
+                                        probeCabinAirStatus(force = true)
+                                    }
+                                }
+                            }
                             _uiState.update {
                                 it.copy(
                                     controlProgress = it.controlProgress.copy(
@@ -1498,12 +1603,12 @@ class VehicleRepository(
                         ControlEventType.STATE_SYNCED -> {
                             diagnosticLogger.info(
                                 "CTRL",
-                                "STATE_SYNCED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} hasState=${ev.state != null}",
+                                "STATE_SYNCED action=$actionDesc elapsedMs=${ev.elapsedMs} hasState=${ev.state != null}",
                             )
                             val rawSynced = ev.state?.let(::sanitizeVehicleState)
                             if (rawSynced != null) {
                                 val prev = _uiState.value.vehicleState
-                                val synced = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
+                                val locMerged = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
                                     rawSynced.copy(
                                         gcj02Lat = prev.gcj02Lat,
                                         gcj02Lon = prev.gcj02Lon,
@@ -1513,6 +1618,12 @@ class VehicleRepository(
                                 } else {
                                     rawSynced
                                 }
+                                val synced = reconcileWithConfirmedCabinOverlay(
+                                    vinKey = vehicle.vinKey,
+                                    state = locMerged,
+                                    source = "STATE_SYNCED",
+                                )
+                                val cachedAirHints = airHintsByVin[vehicle.vinKey]
                                 val curPermissions = _uiState.value.permissions
                                 val sdkCaps = cherySdk.resolveCapabilities(vehicle, curPermissions, synced)
                                 val pt = detectPowertrain(synced, curPermissions, vehicle)
@@ -1529,7 +1640,7 @@ class VehicleRepository(
                                         vehicleState = synced,
                                         powertrain = pt,
                                         sdkCapabilities = sdkCaps,
-                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
+                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort, cachedAirHints),
                                         cabinCapabilities = resolveCabinCapabilities(
                                             state = synced,
                                             permissions = it.permissions,
@@ -1537,7 +1648,7 @@ class VehicleRepository(
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
                                             vehiclePlatform = vehicle.platform,
-                                            airHints = airHintsByVin[vehicle.vinKey],
+                                            airHints = cachedAirHints,
                                             deniedSeatChannels = it.settings.deniedSeatChannels[vehicle.vinKey].orEmpty(),
                                             sdkCapabilities = sdkCaps,
                                         ),
@@ -1565,10 +1676,22 @@ class VehicleRepository(
                             val receiptDenied = ev.receipt?.isPermissionDenied == true
                             val receiptCode = ev.receipt?.reasons?.firstOrNull { it.code.isNotBlank() }?.code
                                 ?: ev.receipt?.resultCode.orEmpty()
+                            val failTag = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) "GEN2_ADAPT" else "CTRL"
                             diagnosticLogger.warn(
-                                "CTRL",
-                                "FAILED action=${action.javaClass.simpleName} elapsedMs=${ev.elapsedMs} denied=$receiptDenied code=$receiptCode msg=${ev.message}",
+                                failTag,
+                                "FAILED action=$actionDesc platform=${vehicle.platform} elapsedMs=${ev.elapsedMs} denied=$receiptDenied code=$receiptCode msg=${ev.message}",
                             )
+                            if (isCabinControlAction(action)) {
+                                confirmedCabinOverlayByVin.remove(vehicle.vinKey)
+                                // 控车失败回滚时同步失效旧 airHints 缓存，避免回显乐观值
+                                airHintsByVin[vehicle.vinKey]?.let { curHints ->
+                                    airHintsByVin[vehicle.vinKey] = curHints.copy(
+                                        seatHeatLevels = emptyMap(),
+                                        seatVentLevels = emptyMap(),
+                                        fetchedAtMs = 0L,
+                                    )
+                                }
+                            }
                             val deniedMsg = recordDeniedSeatIfApplicable(
                                 vehicle = vehicle,
                                 action = action,
@@ -1649,9 +1772,10 @@ class VehicleRepository(
                 // 其余任何超时/断连/缺流水号一律按不确定告警，仅在 canQueryReceipt 为 true 时提供「仅查回执」
                 val canQuery = e.ticket.canQueryReceipt
                 val classified = classifyUncertainControlException(e, action, vehicle.platform)
+                val errTag = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) "GEN2_ADAPT" else "CTRL"
                 diagnosticLogger.warn(
-                    "CTRL",
-                    "uncertain action=${action.javaClass.simpleName} canQueryReceipt=$canQuery unsupported404=${classified.isUnsupportedRoute404} ${RuiLogSanitizer.describeThrowable(e)}",
+                    errTag,
+                    "uncertain action=$actionDesc platform=${vehicle.platform} canQueryReceipt=$canQuery unsupported404=${classified.isUnsupportedRoute404} uiMsg=${classified.userMessage} ${RuiLogSanitizer.describeThrowable(e)}",
                 )
                 _uiState.update {
                     it.copy(
@@ -1668,7 +1792,7 @@ class VehicleRepository(
             } catch (e: RateLimitException) {
                 diagnosticLogger.warn(
                     "CTRL",
-                    "rate-limited action=${action.javaClass.simpleName} retryAfterMs=${e.retryAfterMs}",
+                    "rate-limited action=$actionDesc platform=${vehicle.platform} retryAfterMs=${e.retryAfterMs}",
                 )
                 _uiState.update {
                     it.copy(
@@ -1682,7 +1806,8 @@ class VehicleRepository(
                     )
                 }
             } catch (e: BusinessRejectedException) {
-                diagnosticLogger.error("CTRL", "rejected action=${action.javaClass.simpleName} denied=${e.isPermissionDenied}", e)
+                val errTag = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) "GEN2_ADAPT" else "CTRL"
+                diagnosticLogger.error(errTag, "rejected action=$actionDesc platform=${vehicle.platform} denied=${e.isPermissionDenied}", e)
                 val paramClassified = if (e.code == "401" && e.serverMessage.contains("请求参数格式不正确")) {
                     classifyControlAuthFailure(e, action, vehicle.platform)
                 } else {
@@ -1717,9 +1842,10 @@ class VehicleRepository(
                     )
                 }
             } catch (e: UnsupportedPlatformException) {
+                val errTag = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) "GEN2_ADAPT" else "CTRL"
                 diagnosticLogger.warn(
-                    "CTRL",
-                    "unsupported action=${action.javaClass.simpleName} ${RuiLogSanitizer.describeThrowable(e)}",
+                    errTag,
+                    "unsupported action=$actionDesc platform=${vehicle.platform} ${RuiLogSanitizer.describeThrowable(e)}",
                 )
                 _uiState.update {
                     it.copy(
@@ -1732,8 +1858,13 @@ class VehicleRepository(
                     )
                 }
             } catch (e: AuthExpiredException) {
-                diagnosticLogger.error("CTRL", "auth/param failed action=${action.javaClass.simpleName}", e)
                 val classified = classifyControlAuthFailure(e, action, vehicle.platform)
+                val errTag = if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) "GEN2_ADAPT" else "CTRL"
+                diagnosticLogger.error(
+                    errTag,
+                    "auth/param failed action=$actionDesc platform=${vehicle.platform} paramRejected=${classified.isParamFormatRejected}",
+                    e,
+                )
                 val userMsg = if (!classified.isParamFormatRejected && cherySdk.session.refreshToken.isNotBlank()) {
                     // 仅刷新会话凭证（纯鉴权读操作），严禁自动重发物理车控指令，刷新成功后引导用户再点一次
                     val renewed = runCatching { cherySdk.renewNtspSession(forceAppRefresh = true) }.isSuccess
@@ -1843,7 +1974,7 @@ class VehicleRepository(
                             val vehicle = _uiState.value.selectedVehicle
                             if (rawSynced != null) {
                                 val prev = _uiState.value.vehicleState
-                                val synced = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
+                                val locMerged = if (rawSynced.gcj02Lat == null && rawSynced.wgs84Lat == null && prev != null) {
                                     rawSynced.copy(
                                         gcj02Lat = prev.gcj02Lat,
                                         gcj02Lon = prev.gcj02Lon,
@@ -1853,6 +1984,12 @@ class VehicleRepository(
                                 } else {
                                     rawSynced
                                 }
+                                val synced = if (vehicle != null) {
+                                    reconcileWithConfirmedCabinOverlay(vehicle.vinKey, locMerged, source = "pollReceipt")
+                                } else {
+                                    locMerged
+                                }
+                                val cachedAirHints = vehicle?.vinKey?.let { vk -> airHintsByVin[vk] }
                                 val curPermissions = _uiState.value.permissions
                                 val sdkCaps = vehicle?.let { v -> cherySdk.resolveCapabilities(v, curPermissions, synced) }
                                 val pt = detectPowertrain(synced, curPermissions, vehicle)
@@ -1869,7 +2006,7 @@ class VehicleRepository(
                                         vehicleState = synced,
                                         powertrain = pt,
                                         sdkCapabilities = sdkCaps,
-                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort),
+                                        cabinComfort = syncCabinComfortFromState(synced, it.cabinComfort, cachedAirHints),
                                         cabinCapabilities = resolveCabinCapabilities(
                                             state = synced,
                                             permissions = it.permissions,
@@ -1877,7 +2014,7 @@ class VehicleRepository(
                                             seatOverride = it.settings.seatLayoutOverrides[it.selectedVehicle?.vinKey]
                                                 ?: SeatLayoutOverride.Auto,
                                             vehiclePlatform = vehicle?.platform,
-                                            airHints = vehicle?.vinKey?.let { vk -> airHintsByVin[vk] },
+                                            airHints = cachedAirHints,
                                             deniedSeatChannels = it.settings.deniedSeatChannels[vehicle?.vinKey].orEmpty(),
                                             sdkCapabilities = sdkCaps,
                                         ),
@@ -2143,13 +2280,33 @@ class VehicleRepository(
                 }
                 else -> st
             }
-            val stamped = patched.copy(fetchedAtMs = System.currentTimeMillis())
+            val nowMs = System.currentTimeMillis()
+            val stamped = patched.copy(fetchedAtMs = nowMs)
+            val vinKey = cur.selectedVehicle?.vinKey
+            if (!cur.isDemoMode && vinKey != null && isCabinControlAction(action)) {
+                val overlay = mergeCabinOverlayForControl(
+                    existing = confirmedCabinOverlayByVin[vinKey],
+                    action = action,
+                    preState = st,
+                    nowMs = nowMs,
+                )
+                if (overlay != null) {
+                    confirmedCabinOverlayByVin[vinKey] = overlay
+                    airHintsByVin[vinKey]?.let { curHints ->
+                        patchAirHintsWithCabinOverlay(curHints, overlay, nowMs)?.let { patchedHints ->
+                            airHintsByVin[vinKey] = patchedHints.copy(fetchedAtMs = nowMs)
+                        }
+                    }
+                }
+            }
+            val latestAirHints = vinKey?.let { airHintsByVin[it] }
             cur.copy(
                 controlProgress = progress,
                 vehicleState = stamped,
                 cabinComfort = syncCabinComfortFromState(
                     state = stamped,
                     current = cur.cabinComfort.copy(airPurifyOn = airPurifyNext),
+                    airHints = latestAirHints,
                 ),
             )
         }
@@ -2300,15 +2457,33 @@ class VehicleRepository(
         val snapshot = _uiState.value
         val isLegacyV2 = !snapshot.isDemoMode &&
             snapshot.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
-        if (isLegacyV2 && position != SeatPosition.Driver) return
+        if (isLegacyV2 && position != SeatPosition.Driver) {
+            diagnosticLogger.warn(
+                "GEN2_ADAPT",
+                "seat-blocked non-driver pos=${position.id} mode=$mode lv=$level source=${snapshot.cabinCapabilities.sourceLabel}",
+            )
+            return
+        }
         val cap = snapshot.cabinCapabilities.seat(position)
         val curSeat = snapshot.cabinComfort.seat(position)
         val clampedLevel = if (mode == SeatThermalMode.Off) 0 else level.coerceIn(0, 3)
 
         // 严格尊重本车硬件配置，禁止向未配备的座椅通道发指令
         if (clampedLevel > 0) {
-            if (mode == SeatThermalMode.Heat && !cap.heat) return
-            if (mode == SeatThermalMode.Vent && !cap.vent) return
+            if (mode == SeatThermalMode.Heat && !cap.heat) {
+                diagnosticLogger.warn(
+                    "CTRL_GUARD",
+                    "seat-heat-blocked pos=${position.id} lv=$clampedLevel platform=${snapshot.selectedVehicle?.platform} source=${snapshot.cabinCapabilities.sourceLabel}",
+                )
+                return
+            }
+            if (mode == SeatThermalMode.Vent && !cap.vent) {
+                diagnosticLogger.warn(
+                    "CTRL_GUARD",
+                    "seat-vent-blocked pos=${position.id} lv=$clampedLevel platform=${snapshot.selectedVehicle?.platform} source=${snapshot.cabinCapabilities.sourceLabel}",
+                )
+                return
+            }
         }
 
         if (clampedLevel == 0) {
@@ -2355,7 +2530,14 @@ class VehicleRepository(
     }
 
     fun toggleSteeringHeat(turnOn: Boolean) {
-        if (!_uiState.value.cabinCapabilities.steeringHeat) return
+        val snap = _uiState.value
+        if (!snap.cabinCapabilities.steeringHeat) {
+            diagnosticLogger.warn(
+                "CTRL_GUARD",
+                "steering-heat-blocked turnOn=$turnOn platform=${snap.selectedVehicle?.platform} source=${snap.cabinCapabilities.sourceLabel}",
+            )
+            return
+        }
         executeControl(
             action = ControlAction.SteeringWheelHeat(turnOn = turnOn),
             actionLabel = if (turnOn) "开启方向盘加热" else "关闭方向盘加热",
@@ -2363,7 +2545,14 @@ class VehicleRepository(
     }
 
     fun toggleFrontWindshield(turnOn: Boolean, minutes: Int = 15) {
-        if (!_uiState.value.cabinCapabilities.frontDefrost) return
+        val snap = _uiState.value
+        if (!snap.cabinCapabilities.frontDefrost) {
+            diagnosticLogger.warn(
+                "CTRL_GUARD",
+                "front-defrost-blocked turnOn=$turnOn platform=${snap.selectedVehicle?.platform} source=${snap.cabinCapabilities.sourceLabel}",
+            )
+            return
+        }
         executeControl(
             action = ControlAction.FrontWindshield(turnOn = turnOn, minutes = minutes),
             actionLabel = if (turnOn) "开启前挡除霜" else "关闭前挡除霜",
@@ -2371,7 +2560,14 @@ class VehicleRepository(
     }
 
     fun toggleRearDefrost(turnOn: Boolean) {
-        if (!_uiState.value.cabinCapabilities.rearDefrost) return
+        val snap = _uiState.value
+        if (!snap.cabinCapabilities.rearDefrost) {
+            diagnosticLogger.warn(
+                "CTRL_GUARD",
+                "rear-defrost-blocked turnOn=$turnOn platform=${snap.selectedVehicle?.platform} source=${snap.cabinCapabilities.sourceLabel}",
+            )
+            return
+        }
         executeControl(
             action = ControlAction.RearWindowDefrost(turnOn = turnOn, minutes = 15),
             actionLabel = if (turnOn) "开启后挡除霜" else "关闭后挡除霜",
@@ -2520,8 +2716,20 @@ class VehicleRepository(
     fun probeCabinAirStatus(force: Boolean = false) {
         val snap = _uiState.value
         val vehicle = snap.selectedVehicle ?: return
-        if (snap.isDemoMode || vehicle.platform != PlatformKind.NTSP_V3) return
-        if (!force && !probedAirStatusVinKeys.add(vehicle.vinKey)) return
+        if (snap.isDemoMode) return
+        if (vehicle.platform != PlatformKind.NTSP_V3) {
+            if (vehicle.platform == PlatformKind.LEGACY_TSP_V2 && loggedGen2CabinAirSkipVinKeys.add(vehicle.vinKey)) {
+                diagnosticLogger.info(
+                    "GEN2_ADAPT",
+                    "cabin-air-probe skipped on LEGACY_TSP_V2 vin=${vehicle.vinMasked} source=${snap.cabinCapabilities.sourceLabel} heat=${snap.cabinCapabilities.seats.filterValues { it.heat }.keys.map { it.id }} vent=${snap.cabinCapabilities.seats.filterValues { it.vent }.keys.map { it.id }} steer=${snap.cabinCapabilities.steeringHeat}",
+                )
+            }
+            return
+        }
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val prevProbeAt = lastAirProbeAtMsByVin[vehicle.vinKey] ?: 0L
+        if (!force && prevProbeAt > 0L && nowElapsed - prevProbeAt < 12_000L) return
+        lastAirProbeAtMsByVin[vehicle.vinKey] = nowElapsed
         appScope.launch(Dispatchers.IO) {
             val (airResult, originResult) = coroutineScope {
                 val airJob = async { runCatching { cherySdk.getAirStatus(vehicle.vin).first } }
@@ -2537,26 +2745,50 @@ class VehicleRepository(
             }
             val payload = airResult.getOrNull()
             if (payload == null) {
-                probedAirStatusVinKeys.remove(vehicle.vinKey)
+                lastAirProbeAtMsByVin.remove(vehicle.vinKey)
                 val err = airResult.exceptionOrNull()
                 if (err != null) {
                     diagnosticLogger.warn("CABIN_AIR", "getAirStatus failed ${RuiLogSanitizer.describeThrowable(err)}")
                 }
                 return@launch
             }
-            val hints = parseAirStatusCabinSnapshot(payload)
+            val nowMs = System.currentTimeMillis()
+            val rawHints = parseAirStatusCabinSnapshot(payload, fetchedAtMs = nowMs)
+            val overlay = confirmedCabinOverlayByVin[vehicle.vinKey]
+            val hints = patchAirHintsWithCabinOverlay(rawHints, overlay, nowMs) ?: rawHints
             airHintsByVin[vehicle.vinKey] = hints
             diagnosticLogger.info(
                 "CABIN_AIR",
-                "vin=${vehicle.vinMasked} heat=${hints.seatHeatPresent.map { it.id }} vent=${hints.seatVentPresent.map { it.id }} steer=${hints.steeringHeatPresent} purify=${hints.airPurifyPresent} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 600)}",
+                "vin=${vehicle.vinMasked} heat=${hints.seatHeatLevels.entries.joinToString(",") { "${it.key.id}=${it.value}" }} vent=${hints.seatVentLevels.entries.joinToString(",") { "${it.key.id}=${it.value}" }} steer=${hints.steeringHeatOn} purify=${hints.airPurifyOn} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 1200)}",
             )
+            var mergedStateForWidget: VehicleState? = null
             _uiState.update { cur ->
                 if (cur.selectedVehicle?.vinKey != vehicle.vinKey) return@update cur
                 val seatOverride = cur.settings.seatLayoutOverrides[vehicle.vinKey] ?: SeatLayoutOverride.Auto
+                val curState = cur.vehicleState
+                val updatedState = if (curState != null && (hints.seatHeatLevels.isNotEmpty() || hints.seatVentLevels.isNotEmpty())) {
+                    val hMut = curState.seatHeating.toMutableMap()
+                    val vMut = curState.seatVentilating.toMutableMap()
+                    hints.seatHeatLevels.forEach { (pos, lv) -> hMut[pos.sdkPosition.stateKey] = lv }
+                    hints.seatVentLevels.forEach { (pos, lv) -> vMut[pos.sdkPosition.stateKey] = lv }
+                    curState.copy(
+                        seatHeating = hMut.toMap(),
+                        seatVentilating = vMut.toMap(),
+                        steeringHeatOn = hints.steeringHeatOn ?: curState.steeringHeatOn,
+                        frontDefrostOn = hints.frontDefrostOn ?: curState.frontDefrostOn,
+                        rearDefrostOn = hints.rearDefrostOn ?: curState.rearDefrostOn,
+                    )
+                } else {
+                    curState
+                }
+                if (updatedState != null && updatedState != curState) {
+                    mergedStateForWidget = updatedState
+                }
                 cur.copy(
-                    cabinComfort = syncCabinComfortFromState(cur.vehicleState, cur.cabinComfort, hints),
+                    vehicleState = updatedState,
+                    cabinComfort = syncCabinComfortFromState(updatedState, cur.cabinComfort, hints),
                     cabinCapabilities = resolveCabinCapabilities(
-                        state = cur.vehicleState,
+                        state = updatedState,
                         permissions = cur.permissions,
                         isDemoMode = cur.isDemoMode,
                         seatOverride = seatOverride,
@@ -2566,6 +2798,17 @@ class VehicleRepository(
                         sdkCapabilities = cur.sdkCapabilities,
                     ),
                 )
+            }
+            mergedStateForWidget?.let { st ->
+                val latest = _uiState.value
+                preferencesStore.saveLastVehicleState(
+                    latest.selectedVehicle,
+                    st,
+                    latest.settings,
+                    isDemo = false,
+                    permissions = latest.permissions,
+                )
+                scheduleWidgetRefresh()
             }
         }
     }
@@ -3851,6 +4094,10 @@ class VehicleRepository(
         val vehicle = snap.selectedVehicle ?: return
         if (_tripFootprint.value.isTogglingSwitch) return
         if (vehicle.platform == PlatformKind.LEGACY_TSP_V2) {
+            diagnosticLogger.warn(
+                "GEN2_ADAPT",
+                "trip-switch-blocked enabled=$enabled vin=${vehicle.vinMasked} reason=gateway_401_param_unadapted",
+            )
             _tripFootprint.update {
                 it.copy(actionFeedback = "二代平台行程开关参数待适配，请在奇瑞官方 App 中设置")
             }
@@ -3959,7 +4206,13 @@ class VehicleRepository(
         val isLegacyV2 = !stateSnap.isDemoMode &&
             stateSnap.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         // 二代平台（platform=1）无一键极速降温与自定义温度映射，不误发自定义 18°C 空调
-        if (isLegacyV2 || !caps.quickCool) return
+        if (isLegacyV2 || !caps.quickCool) {
+            diagnosticLogger.warn(
+                if (isLegacyV2) "GEN2_ADAPT" else "CTRL_GUARD",
+                "quick-cool-blocked turnOn=$turnOn isLegacyV2=$isLegacyV2 capQuickCool=${caps.quickCool} platform=${stateSnap.selectedVehicle?.platform}",
+            )
+            return
+        }
         executeControl(
             action = ControlAction.QuickCool(
                 turnOn = turnOn,
@@ -3974,7 +4227,13 @@ class VehicleRepository(
     fun triggerQuickHeat(turnOn: Boolean = true, minutes: Int = 15) {
         val stateSnap = _uiState.value
         val caps = stateSnap.cabinCapabilities
-        if (!caps.quickHeat) return
+        if (!caps.quickHeat) {
+            diagnosticLogger.warn(
+                "CTRL_GUARD",
+                "quick-heat-blocked turnOn=$turnOn capQuickHeat=false platform=${stateSnap.selectedVehicle?.platform}",
+            )
+            return
+        }
         val isLegacyV2 = !stateSnap.isDemoMode &&
             stateSnap.selectedVehicle?.platform == PlatformKind.LEGACY_TSP_V2
         executeControl(
@@ -4067,48 +4326,127 @@ class VehicleRepository(
         val selected = _uiState.value.selectedVehicle ?: return
         if (selected.vin.isBlank()) return
         if (selected.platform == PlatformKind.LEGACY_TSP_V2 && cherySdk.session.hasNtspSdk) {
-            if (probedLegacyV2PermsVinKeys.add(selected.vinKey)) {
-                val extra = buildMap<String, Any?> {
-                    put("appRoleTypeList", listOf(1))
-                    if (selected.vehicleTypeId.isNotBlank()) {
-                        put("vehicleTypeId", selected.vehicleTypeId)
+            coroutineScope {
+                val permJob = async {
+                    if (!probedLegacyV2PermsVinKeys.add(selected.vinKey)) return@async
+                    val extra = buildMap<String, Any?> {
+                        put("appRoleTypeList", listOf(1))
+                        if (selected.vehicleTypeId.isNotBlank()) {
+                            put("vehicleTypeId", selected.vehicleTypeId)
+                        }
+                    }
+                    val permOutcome = withTimeoutOrNull(4_000L) {
+                        runCatching {
+                            cherySdk.callLegacyV2Data(
+                                "/cheryAppData/baseData/vehicle/permissionList",
+                                selected.vin,
+                                extra,
+                            ).first
+                        }
+                    }
+                    when {
+                        permOutcome == null -> {
+                            probedLegacyV2PermsVinKeys.remove(selected.vinKey)
+                            diagnosticLogger.warn("LEGACY_V2_PERMS", "vin=${selected.vinMasked} typeId=${selected.vehicleTypeId} export-probe timeout")
+                        }
+                        permOutcome.isSuccess -> {
+                            val payload = permOutcome.getOrNull()
+                            val nodes = parseLegacyV2Permissions(payload)
+                            diagnosticLogger.info(
+                                "LEGACY_V2_PERMS",
+                                "vin=${selected.vinMasked} typeId=${selected.vehicleTypeId} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 8000, maxDepth = 10)}",
+                            )
+                            diagnosticLogger.info(
+                                "LEGACY_V2_PERMS_NODES",
+                                "vin=${selected.vinMasked} count=${nodes.size} nodes=[${nodes.take(120).joinToString(",") { "${it.code}:${it.text}" }}]",
+                            )
+                            applyLegacyV2Permissions(selected, nodes)
+                        }
+                        else -> {
+                            probedLegacyV2PermsVinKeys.remove(selected.vinKey)
+                            diagnosticLogger.warn(
+                                "LEGACY_V2_PERMS",
+                                "vin=${selected.vinMasked} typeId=${selected.vehicleTypeId} failed=${permOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                            )
+                        }
                     }
                 }
-                val permOutcome = withTimeoutOrNull(4_000L) {
-                    runCatching {
-                        cherySdk.callLegacyV2Data(
-                            "/cheryAppData/baseData/vehicle/permissionList",
-                            selected.vin,
-                            extra,
-                        ).first
+                val detailJob = async {
+                    if (!enrichedDetailVinKeys.add(selected.vinKey)) return@async
+                    withTimeoutOrNull(4_000L) {
+                        val detailRes = runCatching { cherySdk.getVehicleDetailSimple(selected.vin).first }
+                        detailRes.onSuccess { payload ->
+                            val extracted = extractBestModelNameFromDetailPayload(payload)
+                            diagnosticLogger.info(
+                                "DETAIL",
+                                "export-probe detail-simple vin=${selected.vinMasked} extracted=$extracted payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 2400)}",
+                            )
+                        }.onFailure { err ->
+                            diagnosticLogger.warn("DETAIL", "export-probe detail-simple failed vin=${selected.vinMasked} ${RuiLogSanitizer.describeThrowable(err)}")
+                        }
+                        val tspRes = runCatching { cherySdk.getTspVehicleInfo(selected.vin).first }
+                        tspRes.onSuccess { payload ->
+                            val extracted = extractBestModelNameFromDetailPayload(payload)
+                            diagnosticLogger.info(
+                                "DETAIL",
+                                "export-probe tspVehicleInfo vin=${selected.vinMasked} extracted=$extracted payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 2400)}",
+                            )
+                        }.onFailure { err ->
+                            diagnosticLogger.warn("DETAIL", "export-probe tspVehicleInfo failed vin=${selected.vinMasked} ${RuiLogSanitizer.describeThrowable(err)}")
+                        }
                     }
                 }
-                when {
-                    permOutcome == null -> {
-                        probedLegacyV2PermsVinKeys.remove(selected.vinKey)
-                        diagnosticLogger.warn("LEGACY_V2_PERMS", "vin=${selected.vinMasked} export-probe timeout")
+                val tripJob = async {
+                    if (!probedLegacyV2TripExportVinKeys.add(selected.vinKey)) return@async
+                    val today = currentChinaDateKey()
+                    val tripRes = withTimeoutOrNull(4_000L) {
+                        runCatching { cherySdk.getDailyDriveRecords(selected.vin, today).first }
                     }
-                    permOutcome.isSuccess -> {
-                        val payload = permOutcome.getOrNull()
-                        val nodes = parseLegacyV2Permissions(payload)
-                        diagnosticLogger.info(
-                            "LEGACY_V2_PERMS",
-                            "vin=${selected.vinMasked} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 5600, maxDepth = 10)}",
-                        )
-                        diagnosticLogger.info(
-                            "LEGACY_V2_PERMS_NODES",
-                            "vin=${selected.vinMasked} count=${nodes.size} nodes=[${nodes.take(40).joinToString(",") { "${it.code}:${it.text}" }}]",
-                        )
-                        applyLegacyV2Permissions(selected, nodes)
-                    }
-                    else -> {
-                        probedLegacyV2PermsVinKeys.remove(selected.vinKey)
-                        diagnosticLogger.warn(
-                            "LEGACY_V2_PERMS",
-                            "vin=${selected.vinMasked} failed=${permOutcome.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
-                        )
+                    when {
+                        tripRes == null -> {
+                            probedLegacyV2TripExportVinKeys.remove(selected.vinKey)
+                            diagnosticLogger.warn("GEN2_ADAPT", "export-probe tripOneDay timeout day=$today")
+                        }
+                        tripRes.isSuccess -> {
+                            val payload = tripRes.getOrNull()
+                            val parsed = payload?.let { parseTripRecords(it, defaultCanDelete = false, fallbackDateKey = today) }.orEmpty()
+                            diagnosticLogger.info(
+                                "GEN2_ADAPT",
+                                "export-probe tripOneDay ok day=$today count=${parsed.size} payload=${RuiLogSanitizer.sanitizePayload(payload, maxChars = 2400)}",
+                            )
+                        }
+                        else -> {
+                            probedLegacyV2TripExportVinKeys.remove(selected.vinKey)
+                            diagnosticLogger.warn(
+                                "GEN2_ADAPT",
+                                "export-probe tripOneDay failed day=$today err=${tripRes.exceptionOrNull()?.let(RuiLogSanitizer::describeThrowable)}",
+                            )
+                        }
                     }
                 }
+                permJob.await()
+                detailJob.await()
+                tripJob.await()
+            }
+            // 无论之前是否清过日志，导出前均补充一份二代能力矩阵与原始遥测字段基线
+            val latestUi = _uiState.value
+            val latestSt = latestUi.vehicleState
+            val deniedChannels = latestUi.settings.deniedSeatChannels[selected.vinKey].orEmpty()
+            val rawKeys = latestSt?.rawRedacted?.keys?.sorted().orEmpty()
+            val cabin = latestUi.cabinCapabilities
+            val ctl = latestUi.controlCapabilities
+            diagnosticLogger.info(
+                "GEN2_ADAPT",
+                "snapshot ${describeVehicleForLog(selected)} canCtl=${latestUi.canRemoteControl} pt=${latestUi.powertrain} perms=${latestUi.permissions.size} " +
+                    "ctlSlots=${ctl.supportedSlots.map { it.id }} " +
+                    "cabin(src=${cabin.sourceLabel},customTemp=${cabin.supportsCustomClimateTemp},qCool=${cabin.quickCool},qHeat=${cabin.quickHeat},fDefrost=${cabin.frontDefrost},rDefrost=${cabin.rearDefrost},purify=${cabin.airPurify},steer=${cabin.steeringHeat},denied=$deniedChannels) " +
+                    "sdkCaps=${RuiLogSanitizer.sanitizePayload(latestUi.sdkCapabilities?.toSummaryMap(), maxChars = 1600)} " +
+                    "rawKeys(${rawKeys.size})=[${rawKeys.take(120).joinToString(",")}]",
+            )
+            if (latestSt != null && latestSt.rawRedacted.isNotEmpty() && lastRawStatePayloadByVin[selected.vinKey] == null) {
+                val sanitizedRaw = RuiLogSanitizer.sanitizePayload(latestSt.rawRedacted, maxChars = 8000)
+                lastRawStatePayloadByVin[selected.vinKey] = sanitizedRaw
+                diagnosticLogger.info("STATE_RAW", "vin=${selected.vinMasked} raw=$sanitizedRaw")
             }
             return
         }
@@ -4244,10 +4582,10 @@ class VehicleRepository(
             )
             val hasModelOverride = ui.selectedVehicle?.vinKey?.let { it in ui.settings.carModelOverrides } == true
             add(
-                "外观与设置: model=${resolvedModel.id}(override=$hasModelOverride) paint=${ui.settings.carPaint.name} theme=${ui.settings.themeMode.name}/${ui.settings.colorPaletteMode.name}/oled=${ui.settings.pureBlackDark} hero=${ui.settings.carHeroDisplayMode.name} rangeStd=${ui.settings.rangeStandard.name} customNames=${ui.settings.customVehicleNames.size}",
+                "外观与设置: model=${resolvedModel.id}(override=$hasModelOverride) paint=${ui.settings.carPaint.name} theme=${ui.settings.themeMode.name}/${ui.settings.colorPaletteMode.name}/oled=${ui.settings.pureBlackDark} hero=${ui.settings.carHeroDisplayMode.name} widgetStyle=${ui.settings.widgetSurfaceStyle.name}/${ui.settings.widgetOpacityPercent}%/${ui.settings.widgetTextTone.name} rangeStd=${ui.settings.rangeStandard.name} customNames=${ui.settings.customVehicleNames.size}",
             )
             add(
-                "会话状态: loggedIn=${ui.isLoggedIn} demo=${ui.isDemoMode} hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} phone=${ui.accountPhoneMasked.ifBlank { "(none)" }}",
+                "会话状态: loggedIn=${ui.isLoggedIn} demo=${ui.isDemoMode} hasNtsp=${session.hasNtspSdk} hasZhiyun=${session.hasZhiyun} hasRefresh=${session.refreshToken.isNotBlank()} legacyGw=${session.zhiyunUseLegacyGateway} hasPhone=${session.phone.isNotBlank()}",
             )
             add("车辆数量: ${ui.vehicles.size}")
             ui.vehicles.forEachIndexed { idx, v ->
@@ -4299,9 +4637,12 @@ class VehicleRepository(
 
     fun clearDiagnosticLogs() {
         diagnosticLogger.clear()
+        enrichedDetailVinKeys.clear()
         probedZhiyunMenuVinKeys.clear()
         probedZhiyunUserInfoVinKeys.clear()
         probedLegacyV2PermsVinKeys.clear()
+        probedLegacyV2TripExportVinKeys.clear()
+        loggedGen2CabinAirSkipVinKeys.clear()
         lastRawStatePayloadByVin.clear()
         lastConnectivitySummary = null
         diagnosticLogger.info("DIAG", "logs cleared by user")
