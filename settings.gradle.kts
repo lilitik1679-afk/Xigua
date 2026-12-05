@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "瑞行"
+rootProject.name = "西瓜"
 include(":app")
