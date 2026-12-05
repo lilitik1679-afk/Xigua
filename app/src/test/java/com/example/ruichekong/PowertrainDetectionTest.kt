@@ -31,16 +31,22 @@ import com.example.ruichekong.data.classifyUncertainControlException
 import com.example.ruichekong.data.detectPowertrain
 import com.example.ruichekong.data.effectiveTyreBar
 import com.example.ruichekong.data.effectiveWidgetSlots
+import com.example.ruichekong.data.evaluatePostControlSyncMessage
 import com.example.ruichekong.data.extractBestModelNameFromDetailPayload
 import com.example.ruichekong.data.extractVehicleModelName
 import com.example.ruichekong.data.extractVehicleModelYear
 import com.example.ruichekong.data.formatControlFailureMessage
 import com.example.ruichekong.data.formatRelativeSyncTime
+import com.example.ruichekong.data.formatSdkTokenExpiryHint
 import com.example.ruichekong.data.formatVehicleSyncStatus
 import com.example.ruichekong.data.inferPowertrainHintFromVehicle
+import com.example.ruichekong.data.isLegacyV2TailgateUnavailable
 import com.example.ruichekong.data.isRemoteControlSupported
 import com.example.ruichekong.data.matchCarModelPreset
+import com.example.ruichekong.data.needsDetailModelEnrichment
+import com.example.ruichekong.data.parseJwtExpiryEpochMs
 import com.example.ruichekong.data.parseLegacyV2Permissions
+import com.example.ruichekong.data.parseLegacyV2SunroofLabel
 import com.example.ruichekong.data.parseZhiyunAuthorityPermissions
 import com.example.ruichekong.data.primaryRangeKm
 import com.example.ruichekong.data.resolvedEvRangeStandard
@@ -1287,14 +1293,14 @@ class PowertrainDetectionTest {
             ),
         )
         assertEquals(
-            "二代平台空调协议参数待适配，暂无法远程开启",
+            "二代平台空调协议参数待适配，请暂用奇瑞官方 App",
             formatControlFailureMessage(
                 "开启空调 22.0°C",
                 "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确",
             ),
         )
         assertEquals(
-            "二代平台远程启停协议参数待适配，暂无法执行",
+            "二代平台远程启停协议参数待适配，请暂用奇瑞官方 App",
             formatControlFailureMessage(
                 "远程熄火",
                 "dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/engineState 令牌失效 (401): 请求参数格式不正确",
@@ -1886,5 +1892,146 @@ class PowertrainDetectionTest {
         val tripSwitchFailure = classifyControlAuthFailure(tripSwitchErr, ControlAction.TripSwitch(true), PlatformKind.LEGACY_TSP_V2)
         assertTrue(tripSwitchFailure.isParamFormatRejected)
         assertTrue(tripSwitchFailure.userMessage.contains("行程开关参数待适配"))
+    }
+
+    @Test
+    fun enhancesGen2TelemetryFilteringEnrichmentSkippingAndPostControlVerification() {
+        // 1. 三厢艾瑞泽 8（M1E）遥测 liftgateState/liftgateOperateState=0xFF -> 自动隐藏尾门入口；
+        //    瑞虎 9 / 瑞虎 8 Plus 上报 0 / 2 -> 正常保留尾门入口
+        val m1eState = sanitizeVehicleState(
+            VehicleState(
+                vinKey = "vk_m1e_9156",
+                vinMasked = "LVVD*********9156",
+                platform = PlatformKind.LEGACY_TSP_V2,
+                dataTime = "2026-12-04 16:39:21",
+                fetchedAtMs = 1_796_373_565_000L,
+                doorLocked = true,
+                engineRunning = false,
+                acOn = null,
+                acTargetTempC = null,
+                seatHeating = mapOf("driver" to 0, "passenger" to 0),
+                seatVentilating = mapOf("driver" to 0, "passenger" to 0),
+                rawRedacted = mapOf(
+                    "liftgateState" to "0xFF",
+                    "liftgateOperateState" to "0xFF",
+                    "frontLeftWindowState" to "2",
+                    "frontRightWindowState" to "1",
+                    "backLeftWindowState" to "3",
+                    "backRightWindowState" to "2",
+                    "sunroofState" to "9",
+                    "lAreaTemp" to "24.0",
+                    "rAreaTemp" to "24.0",
+                    "airState" to "0",
+                    "hood" to "1",
+                    "trunkDoor" to "0",
+                ),
+            ),
+        )
+        assertTrue(isLegacyV2TailgateUnavailable(m1eState))
+        assertEquals(24.0, m1eState.acTargetTempC!!, 0.01)
+        assertEquals(true, m1eState.acOn)
+        assertEquals("closed", m1eState.windowsState["fl"])
+        assertEquals("vent", m1eState.windowsState["fr"])
+        assertEquals("open", m1eState.windowsState["rl"])
+        assertEquals("closed", m1eState.windowsState["rr"])
+        assertEquals(true, m1eState.doorsOpen["hood"])
+        assertEquals(false, m1eState.doorsOpen["trunk"])
+        assertEquals("翘起", parseLegacyV2SunroofLabel(m1eState.rawRedacted))
+        assertEquals("关闭", parseLegacyV2SunroofLabel(mapOf("sunroofState" to "1")))
+        assertEquals("开启", parseLegacyV2SunroofLabel(mapOf("sunroofState" to "2")))
+        assertEquals("翘起", parseLegacyV2SunroofLabel(mapOf("sunroofState" to "12")))
+        assertNull(parseLegacyV2SunroofLabel(mapOf("sunroofState" to "0xFF")))
+
+        val m1eControlCaps = resolveVehicleControlCapabilities(
+            state = m1eState,
+            permissions = emptyList(),
+            powertrain = PowertrainType.ICE,
+            isDemoMode = false,
+            vehiclePlatform = PlatformKind.LEGACY_TSP_V2,
+        )
+        assertFalse(m1eControlCaps.tailgate)
+
+        // 无座椅权限树且遥测全 0 的二代车：不再展示必返 HTTP 404 的座椅按钮
+        val m1eCabinCaps = resolveCabinCapabilities(
+            state = m1eState,
+            permissions = emptyList(),
+            isDemoMode = false,
+            vehiclePlatform = PlatformKind.LEGACY_TSP_V2,
+        )
+        assertFalse(m1eCabinCaps.hasAnySeatThermal)
+        assertEquals("二代未开放座椅远控", m1eCabinCaps.sourceLabel)
+
+        // 瑞虎 8 Plus（T1D）上报 liftgateOperateState=2 / liftgateState=0 -> 保留尾门入口
+        val t1dState = m1eState.copy(
+            vinKey = "vk_t1d_6336",
+            rawRedacted = m1eState.rawRedacted + mapOf(
+                "liftgateState" to "0",
+                "liftgateOperateState" to "2",
+                "airState" to "1",
+            ),
+            acOn = null,
+        ).let(::sanitizeVehicleState)
+        assertFalse(isLegacyV2TailgateUnavailable(t1dState))
+        assertEquals(false, t1dState.acOn)
+        val t1dControlCaps = resolveVehicleControlCapabilities(
+            state = t1dState,
+            permissions = emptyList(),
+            powertrain = PowertrainType.ICE,
+            isDemoMode = false,
+            vehiclePlatform = PlatformKind.LEGACY_TSP_V2,
+        )
+        assertTrue(t1dControlCaps.tailgate)
+
+        // 2. 二代已能本地识别的工程代号无需再调 detail-simple 触发 400 refresh-token；未知代号与三代保持原逻辑
+        val t26 = VehicleInfo("LVTD0000000008603", "vk_t26", "LVTD*********8603", "T26MY_F4J20C_7DCT400标准型", "1", PlatformKind.LEGACY_TSP_V2, supportControl = true)
+        val t1d = VehicleInfo("LVTD0000000006336", "vk_t1d", "LVTD*********6336", "T1D舒适型", "1", PlatformKind.LEGACY_TSP_V2, supportControl = true)
+        val unknownV2 = VehicleInfo("LVTD0000000000000", "vk_unk", "LVTD*********0000", "X99ZZZ", "1", PlatformKind.LEGACY_TSP_V2, supportControl = true)
+        val gen3 = VehicleInfo("LNNB0000000000001", "vk_g3", "LNNB*********0001", "风云A9L", "3", PlatformKind.NTSP_V3, supportControl = true)
+        assertFalse(needsDetailModelEnrichment(t26))
+        assertFalse(needsDetailModelEnrichment(t1d))
+        assertTrue(needsDetailModelEnrichment(unknownV2))
+        assertTrue(needsDetailModelEnrichment(gen3))
+
+        // 3. JWT 过期时间只读解析（支持 NTSP 前缀）与剩余时长格式化
+        val expSec = 1_800_000_000L
+        val payloadB64 = java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString("{\"exp\":$expSec}".toByteArray(Charsets.UTF_8))
+        val parsedExp = parseJwtExpiryEpochMs("NTSPheader.$payloadB64.sig")
+        assertEquals(expSec * 1000L, parsedExp)
+        assertEquals("expired", formatSdkTokenExpiryHint(expSec * 1000L, nowMs = expSec * 1000L + 1000L))
+        assertEquals("12h", formatSdkTokenExpiryHint(expSec * 1000L, nowMs = expSec * 1000L - 12 * 3_600_000L))
+        assertEquals("3d2h", formatSdkTokenExpiryHint(expSec * 1000L, nowMs = expSec * 1000L - (3 * 24 + 2) * 3_600_000L))
+
+        // 4. 二代控车 STATE_SYNCED 实车状态复核（匹配确认 vs 未生效提醒）
+        val lockOk = evaluatePostControlSyncMessage(PlatformKind.LEGACY_TSP_V2, ControlAction.Lock, "锁闭车门", m1eState.copy(doorLocked = true))
+        assertFalse(lockOk.mismatch)
+        assertEquals("锁闭车门已确认生效", lockOk.message)
+
+        val lockMismatch = evaluatePostControlSyncMessage(PlatformKind.LEGACY_TSP_V2, ControlAction.Lock, "锁闭车门", m1eState.copy(doorLocked = false))
+        assertTrue(lockMismatch.mismatch)
+        assertTrue(lockMismatch.message.contains("仍显示未闭锁"))
+
+        val winMismatch = evaluatePostControlSyncMessage(
+            PlatformKind.LEGACY_TSP_V2,
+            ControlAction.WindowClose,
+            "一键关窗",
+            m1eState.copy(windowsState = mapOf("fl" to "vent", "fr" to "closed", "rl" to "closed", "rr" to "closed")),
+        )
+        assertTrue(winMismatch.mismatch)
+        assertTrue(winMismatch.message.contains("尚未更新为全闭"))
+
+        val gen3Sync = evaluatePostControlSyncMessage(PlatformKind.NTSP_V3, ControlAction.Lock, "锁闭车门", m1eState.copy(doorLocked = false))
+        assertFalse(gen3Sync.mismatch)
+        assertEquals("车况快照已更新", gen3Sync.message)
+
+        // 5. 二代空调 401 文案不再误导用户去点同样报 401 的远程启动
+        val ac401 = classifyControlAuthFailure(
+            AuthExpiredException("dtsp:/cheryAppControl/vehicleRemoteControl/vehicleCommand/airState 令牌失效 (401): 请求参数格式不正确"),
+            ControlAction.Climate(true),
+            PlatformKind.LEGACY_TSP_V2,
+        )
+        assertTrue(ac401.userMessage.contains("空调协议参数待适配"))
+        assertFalse(ac401.userMessage.contains("远程启动"))
+        assertTrue(ac401.userMessage.contains("奇瑞官方 App"))
     }
 }

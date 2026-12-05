@@ -16,6 +16,7 @@ import com.chery.sdk.VehicleState
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Base64
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -170,6 +171,129 @@ internal fun summarizeTyresState(tyres: Map<String, TyreSnapshot>): TyreSummary 
     return TyreSummary(bars.minOrNull(), bars.maxOrNull(), alert)
 }
 
+private fun isHexOrNumericSentinel(raw: Any?): Boolean {
+    if (raw == null) return false
+    if (raw is Number) {
+        val d = raw.toDouble()
+        return d == 255.0 || d == 65535.0
+    }
+    val s = raw.toString().trim().lowercase(Locale.ROOT)
+    return s == "0xff" || s == "0xffff" || s == "ff" || s == "ffff" || s == "255" || s == "65535"
+}
+
+private fun parseNormalizedTelemetryIntCode(raw: Any?): Int? {
+    if (raw == null || raw is Boolean || isHexOrNumericSentinel(raw)) return null
+    val num = when (raw) {
+        is Number -> raw.toDouble()
+        is String -> raw.trim().toDoubleOrNull()
+        else -> null
+    } ?: return null
+    if (!num.isFinite()) return null
+    val asInt = num.toInt()
+    return if (kotlin.math.abs(num - asInt.toDouble()) < 1e-6) asInt else null
+}
+
+/**
+ * 判定二代车辆遥测是否明确上报「无电动尾门硬件」：
+ * 如三厢艾瑞泽 8（M1E）在 cloudrivechery 上持续回报 `liftgateState="0xFF"`、`liftgateOperateState="0xFF"`，
+ * 而配备电尾门的瑞虎 9 / 瑞虎 8 Plus 回报 `"0"` / `"2"`。
+ */
+internal fun isLegacyV2TailgateUnavailable(state: VehicleState?): Boolean {
+    if (state == null || state.platform != PlatformKind.LEGACY_TSP_V2 || state.rawRedacted.isEmpty()) return false
+    val present = listOfNotNull(
+        state.rawRedacted["liftgateOperateState"],
+        state.rawRedacted["liftgateState"],
+    )
+    return present.isNotEmpty() && present.all(::isHexOrNumericSentinel)
+}
+
+/**
+ * 依据二代实车验证状态码解析天窗文案（1=关闭、2=开启、9/12=翘起，过滤 0xFF/255 哨兵）。
+ */
+internal fun parseLegacyV2SunroofLabel(rawRedacted: Map<String, Any?>): String? {
+    val code = parseNormalizedTelemetryIntCode(rawRedacted["sunroofState"]) ?: return null
+    return when (code) {
+        1 -> "关闭"
+        2 -> "开启"
+        9, 12 -> "翘起"
+        else -> if (code > 0) "开启" else null
+    }
+}
+
+/**
+ * 提取二代遥测左右分区设定温度（`lAreaTemp` / `rAreaTemp`，合法区间 14..35°C，排除 0xFF/255/65535 哨兵），
+ * 用于在 SDK 未填充 `acTargetTempC` 时补全目标温度。
+ */
+internal fun parseLegacyV2AreaTempC(rawRedacted: Map<String, Any?>): Double? {
+    for (key in listOf("lAreaTemp", "rAreaTemp")) {
+        val raw = rawRedacted[key] ?: continue
+        if (isHexOrNumericSentinel(raw)) continue
+        val n = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        } ?: continue
+        if (n.isFinite() && n in 14.0..35.0) return n
+    }
+    return null
+}
+
+/**
+ * 依据二代实车验证状态码解析空调开关（`airState`: 0=开启、1=关闭），仅作 SDK `acOn == null` 兜底。
+ */
+internal fun parseLegacyV2AirOn(rawRedacted: Map<String, Any?>): Boolean? =
+    when (parseNormalizedTelemetryIntCode(rawRedacted["airState"])) {
+        0 -> true
+        1 -> false
+        else -> null
+    }
+
+/**
+ * 解析 JWT（支持 `NTSP` / `Bearer ` 前缀）的 `exp` 过期时间戳（毫秒），仅用于只读有效期诊断，绝不输出令牌内容。
+ */
+internal fun parseJwtExpiryEpochMs(token: String?): Long? {
+    val cleaned = token?.trim().orEmpty()
+        .removePrefix("Bearer ")
+        .removePrefix("bearer ")
+        .removePrefix("NTSP")
+        .trim()
+    val parts = cleaned.split('.')
+    if (parts.size < 2 || parts[1].isBlank()) return null
+    return runCatching {
+        val decoded = Base64.getUrlDecoder().decode(parts[1]).toString(Charsets.UTF_8)
+        val match = Regex("\"exp\"\\s*:\\s*(\\d{9,13})").find(decoded) ?: return null
+        val raw = match.groupValues[1].toLongOrNull() ?: return null
+        if (raw < 100_000_000_000L) raw * 1000L else raw
+    }.getOrNull()
+}
+
+internal fun formatSdkTokenExpiryHint(expireMs: Long?, nowMs: Long = System.currentTimeMillis()): String? {
+    if (expireMs == null || expireMs <= 0L) return null
+    val remainMs = expireMs - nowMs
+    if (remainMs <= 0L) return "expired"
+    val totalHours = remainMs / 3_600_000L
+    return if (totalHours < 48L) {
+        "${totalHours.coerceAtLeast(1L)}h"
+    } else {
+        val days = totalHours / 24L
+        val remHours = totalHours % 24L
+        "${days}d${remHours}h"
+    }
+}
+
+/**
+ * 判断是否仍需向奇瑞 BFF 拉取 `detail-simple` / `tspVehicleInfo` 补全车系名：
+ * 二代车（platform=1）在 `detail-simple` 中车系名字段常全为 null，且 UAA refresh_token 在官方 App 登录切换后易失活；
+ * 若本地工程代号表已将车名精准解析为正式中文车系（如 T26MY -> 瑞虎 9、M1E -> 艾瑞泽 8、T1D -> 瑞虎 8 PLUS），直接跳过以避免无意义的 400 刷新报错。
+ */
+internal fun needsDetailModelEnrichment(vehicle: VehicleInfo): Boolean {
+    if (vehicle.platform != PlatformKind.LEGACY_TSP_V2) return true
+    val resolved = extractVehicleModelName(vehicle.vehicleName, fallback = "")
+    if (resolved.isBlank() || resolved == "奇瑞汽车") return true
+    val hasChinese = resolved.any { it in '\u4E00'..'\u9FFF' }
+    return !hasChinese
+}
+
 /**
  * 统一清洗来自 NTSP / 智云（911/910）的车况遥测，拦截 CAN 占位哨兵值与单位异常：
  * - 胎压支持 kPa/bar 自动归一化，剔除休眠 0.0 与全 255 无效值；
@@ -208,6 +332,52 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         state.windowsState.forEach { (k, v) ->
             val low = v.trim().lowercase(Locale.ROOT)
             if (low in setOf("open", "vent", "closed")) put(k, low)
+        }
+        // 二代车窗实车验证状态码兜底（2=关闭、1=通风、3=完全开启，排除 0xFF/255 哨兵）
+        if (state.rawRedacted.isNotEmpty()) {
+            val windowAliases = listOf(
+                "fl" to listOf("frontLeftWindowState", "flWindowState"),
+                "fr" to listOf("frontRightWindowState", "frWindowState"),
+                "rl" to listOf("backLeftWindowState", "blWindowState"),
+                "rr" to listOf("backRightWindowState", "brWindowState"),
+            )
+            for ((slot, keys) in windowAliases) {
+                if (containsKey(slot)) continue
+                for (rawKey in keys) {
+                    val code = parseNormalizedTelemetryIntCode(state.rawRedacted[rawKey]) ?: continue
+                    val mapped = when (code) {
+                        2 -> "closed"
+                        1 -> "vent"
+                        3 -> "open"
+                        else -> null
+                    }
+                    if (mapped != null) {
+                        put(slot, mapped)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    val cleanedDoorsOpen = buildMap {
+        putAll(state.doorsOpen)
+        if (state.rawRedacted.isNotEmpty()) {
+            val doorAliases = listOf(
+                "fl" to "frontLeftDoor",
+                "fr" to "frontRightDoor",
+                "rl" to "backLeftDoor",
+                "rr" to "backRightDoor",
+                "trunk" to "trunkDoor",
+                "hood" to "hood",
+            )
+            for ((slot, rawKey) in doorAliases) {
+                if (containsKey(slot)) continue
+                val code = parseNormalizedTelemetryIntCode(state.rawRedacted[rawKey]) ?: continue
+                if (code == 0 || code == 1) {
+                    put(slot, code == 1)
+                }
+            }
         }
     }
 
@@ -322,6 +492,9 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
     val cleanedAfterCharge = state.afterChargeKm?.takeIf { it.isFinite() && it > 0.0 && it <= 50_000.0 }
     val cleanedCabinTemp = state.cabinTempC?.takeIf { it.isFinite() && it in -35.0..75.0 }
     val cleanedAcTargetTemp = state.acTargetTempC?.takeIf { it.isFinite() && it in 14.0..35.0 }
+        ?: parseLegacyV2AreaTempC(state.rawRedacted)
+    val cleanedAcOn = state.acOn
+        ?: if (state.platform == PlatformKind.LEGACY_TSP_V2) parseLegacyV2AirOn(state.rawRedacted) else null
     val cleanedBatteryTemp = state.batteryTempC?.takeIf { it.isFinite() && it in -35.0..80.0 }
     // 奇瑞车况原始载荷常直接下发官方口径充电功率（chargingPower，如交流慢充 "6.4" kW），
     // SDK 默认仅按母线 totalVoltage*totalCurrent 折算 packPowerKw（含 OBC 损耗会低 0.2~0.4 kW），充电中优先采用车端直报功率对齐官方 App。
@@ -413,7 +586,9 @@ fun sanitizeVehicleState(state: VehicleState): VehicleState {
         afterChargeKm = cleanedAfterCharge,
         afterOilKm = cleanedAfterOil,
         engineRunning = cleanedEngineRunning,
+        doorsOpen = cleanedDoorsOpen,
         windowsState = cleanedWindows,
+        acOn = cleanedAcOn,
         seatHeating = cleanedSeatHeating,
         seatVentilating = cleanedSeatVentilating,
         cabinTempC = cleanedCabinTemp,
@@ -1043,6 +1218,9 @@ fun resolveCabinCapabilities(
                 if (!state.seatHeating.containsKey(key)) return@filter false
                 val live = (state.seatHeating[key] ?: 0) > 0
                 if (live) return@filter true
+                // 二代车在无座椅权限树时，dSeatHeatingState="0" 仅为被动 CAN 遥测占位，且 seatHeating 网关常返 HTTP 404；
+                // 绝不凭被动 0 误显必报错的座椅控制按钮（显式权限树或实车运行态 >0 与手动校准不受影响）。
+                if (isLegacyV2) return@filter false
                 if (!isDemoMode && pos == SeatPosition.RearCenter) return@filter false
                 if (heatTemplateFlood && pos !in frontPositions) return@filter false
                 true
@@ -1055,6 +1233,7 @@ fun resolveCabinCapabilities(
                 if (!state.seatVentilating.containsKey(key)) return@filter false
                 val live = (state.seatVentilating[key] ?: 0) > 0
                 if (live) return@filter true
+                if (isLegacyV2) return@filter false
                 if (!isDemoMode && pos !in frontPositions) return@filter false
                 if (ventTemplateFlood && pos !in frontPositions) return@filter false
                 true
@@ -1080,6 +1259,7 @@ fun resolveCabinCapabilities(
                 useAirHeat || useAirVent -> "空调状态校验"
                 filteredTemplate -> "前排遥测（已滤除模板占位）"
                 finalHeatSet.isNotEmpty() || finalVentSet.isNotEmpty() -> "实车车况遥测"
+                isLegacyV2 -> "二代未开放座椅远控"
                 else -> "未检出座椅权限"
             }
         }
@@ -2088,6 +2268,7 @@ fun resolveVehicleControlCapabilities(
     } == true
 
     val isLegacyV2 = !isDemoMode && (state?.platform ?: vehiclePlatform) == PlatformKind.LEGACY_TSP_V2
+    val legacyTailgateUnavailable = isLegacyV2 && isLegacyV2TailgateUnavailable(state)
 
     if (!isDemoMode && sdkCapabilities != null && sdkCapabilities.source == CapabilitySource.PERMISSION_TREE) {
         val trustTelemetryForOptional = powertrain != PowertrainType.ICE
@@ -2116,7 +2297,11 @@ fun resolveVehicleControlCapabilities(
         return VehicleControlCapabilities(
             lock = sdkOk(ControlAction.Lock, sdkCapabilities.lock) || lockPerm || state?.doorLocked != null,
             climate = sdkOk(ControlAction.Climate(turnOn = true), sdkCapabilities.climate) || climatePerm || state?.acOn != null,
-            tailgate = sdkOk(ControlAction.TailgateOpen, sdkCapabilities.tailgate) || tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
+            tailgate = (!legacyTailgateUnavailable || tailgatePerm) && (
+                sdkOk(ControlAction.TailgateOpen, sdkCapabilities.tailgate) ||
+                    tailgatePerm ||
+                    (trustTelemetryForOptional && state?.trunkLocked != null)
+                ),
             findCar = sdkOk(ControlAction.FindCar(), sdkCapabilities.findCar) || findCarPerm || sdkCapabilities.lock || lockPerm,
             windows = hasWindows,
             windowVent = hasWindowVent,
@@ -2158,7 +2343,8 @@ fun resolveVehicleControlCapabilities(
         return VehicleControlCapabilities(
             lock = lockPerm || state?.doorLocked != null,
             climate = climatePerm || state?.acOn != null,
-            tailgate = tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null),
+            tailgate = (!legacyTailgateUnavailable || tailgatePerm) &&
+                (tailgatePerm || (trustTelemetryForOptional && state?.trunkLocked != null)),
             findCar = findCarPerm || lockPerm,
             windows = hasWindows,
             windowVent = hasWindows,
@@ -2183,7 +2369,7 @@ fun resolveVehicleControlCapabilities(
     return VehicleControlCapabilities(
         lock = true,
         climate = true,
-        tailgate = true,
+        tailgate = !legacyTailgateUnavailable || tailgatePerm,
         findCar = true,
         windows = fallbackWindows,
         windowVent = fallbackWindows,

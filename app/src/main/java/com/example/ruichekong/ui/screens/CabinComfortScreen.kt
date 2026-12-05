@@ -1013,7 +1013,7 @@ private fun CabinClimatePane(
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = if (isLegacyV2) {
-                            "二代平台空调协议参数待适配，建议优先用首页「远程启动」"
+                            "二代平台空调协议参数待适配，请暂用奇瑞官方 App"
                         } else {
                             "当前平台支持远程一键开关空调"
                         },
